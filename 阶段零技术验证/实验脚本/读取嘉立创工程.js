@@ -11,6 +11,13 @@ if (document?.uuid !== uuid || document.documentType !== acceptedType) {
     throw new Error(`Unexpected active document: ${JSON.stringify(document)}`);
 }
 
+const toAsciiEnvelope = payload => ({
+    __boardguard_ascii_json__: JSON.stringify(payload).replace(
+        /[^\x00-\x7f]/g,
+        ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`,
+    ),
+});
+
 if (kind === 'schematic') {
     const ready = await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 25000 });
     if (!ready?.ok) throw new Error(`Schematic state not settled: ${JSON.stringify(ready)}`);
@@ -19,7 +26,7 @@ if (kind === 'schematic') {
     const netlist = JSON.parse(await result.text());
     const drc = await eda.sch_Drc.check(true, false, true);
     if (!Array.isArray(drc)) throw new Error('Schematic DRC did not return details');
-    return { document, netlist, drc };
+    return toAsciiEnvelope({ document, netlist, drc });
 }
 
 const netlist = JSON.parse(await eda.pcb_Net.getNetlist('JLCEDA'));
@@ -43,4 +50,4 @@ const lines = (await eda.pcb_PrimitiveLine.getAll()).map(line => ({
 }));
 const drc = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
 if (!drc || !Array.isArray(drc.violations)) throw new Error('PCB DRC did not return details');
-return { document, netlist, components, lines, drc };
+return toAsciiEnvelope({ document, netlist, components, lines, drc });

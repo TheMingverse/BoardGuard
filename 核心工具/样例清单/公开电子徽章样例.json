@@ -1,0 +1,15 @@
+{
+  "name": "嘉立创公开电子徽章样例",
+  "repository": "https://github.com/easyeda/using-easyeda-cli-to-design-pcb-with-ai",
+  "commit": "84560a02a06ae3804fc7fb548f816f890463e947",
+  "base_path": "board/rev3-4layer",
+  "raw_base_url": "https://raw.githubusercontent.com/easyeda/using-easyeda-cli-to-design-pcb-with-ai/84560a02a06ae3804fc7fb548f816f890463e947/board/rev3-4layer",
+  "license_note": "上游固定提交未包含许可证文件；本仓库仅跟踪清单与脚本，由用户从官方来源本地下载复跑。",
+  "files": {
+    "prompt-badge-4layer.eprj3": "eba66527fe7da35f4ed1c98c41ff2b30c3366ef10e3890b9925cd1e041615cb3",
+    "sch/Schematic1/P1.esch2": "0c718e85bf852c3bbc1a85151d45428a8e1d5aeb25afb103c7c3e02baaf72d62",
+    "sch/Schematic1/Schematic1.ecfg": "8c368a1c5d5e299d6002368ae8c33f7dd6f5db066a7a97331b17e41029152b13",
+    "pcb/PCB1.epcb2": "0536f385f9fd4093fc865629a34dd69347afbb7f13863bf1e8d77bb8db64d7e0",
+    "panel/Panel1.epan2": "f92103c51948700b235ffbeaa6ade9ad94c019cb0a7483291b55acb31bc70a88"
+  }
+}

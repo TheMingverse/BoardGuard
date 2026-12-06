@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "designator": "U2",
+  "field": "Description",
+  "before": "开关频率:-;通道数:1;拓扑结构:-;",
+  "after": "开关频率:-;通道数:1;拓扑结构:-; [BoardGuard Phase 0]"
+}

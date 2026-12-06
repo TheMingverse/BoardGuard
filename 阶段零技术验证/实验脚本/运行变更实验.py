@@ -109,9 +109,22 @@ class Client:
 
     def call(self, name, *args):
         work = subprocess.run([self.exe, *map(str, args)], capture_output=True, encoding="utf-8", timeout=95)
-        (self.evidence / f"{name}.json").write_text(work.stdout, encoding="utf-8")
         (self.evidence / f"{name}.exit.txt").write_text(f"{work.returncode}\n{work.stderr}", encoding="utf-8")
-        response = json.loads(work.stdout)
+        try:
+            response = json.loads(work.stdout)
+        except json.JSONDecodeError:
+            (self.evidence / f"{name}.json").write_text(work.stdout, encoding="utf-8")
+            raise
+        value = response.get("value")
+        if (
+            isinstance(value, dict)
+            and set(value) == {"__boardguard_ascii_json__"}
+            and isinstance(value["__boardguard_ascii_json__"], str)
+        ):
+            response = {**response, "value": json.loads(value["__boardguard_ascii_json__"])}
+            (self.evidence / f"{name}.json").write_text(json.dumps(response, ensure_ascii=False), encoding="utf-8")
+        else:
+            (self.evidence / f"{name}.json").write_text(work.stdout, encoding="utf-8")
         if not response.get("ok") or (work.returncode and args[:2] != ("format", "validate")):
             raise RuntimeError(f"{name}: {response.get('error')}, exit code {work.returncode}")
         return response["value"]
