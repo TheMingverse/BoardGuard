@@ -165,10 +165,34 @@ def get_attribute_step(task_dir, component_id, field, cli=None, use_eda_probe=Tr
     """步骤 2（只读查询）：根据器件 ID 查询目标属性和当前值，并与嘉立创原生网表核对。"""
     task_root, task = _load_task(task_dir)
     args_record = {"component_id": component_id, "field": field, "use_eda_probe": use_eda_probe}
+    q1_path = task_root / "01_find_component.json"
     try:
+        if not q1_path.is_file():
+            raise BoardGuardError(
+                "MISSING_PREREQUISITE",
+                "查询属性前必须先在当前任务中完成 find-component 器件查找",
+            )
+        q1 = read_json(q1_path)
+        expected_component_id = q1.get("component_id")
+        if not isinstance(expected_component_id, str) or not expected_component_id.strip():
+            raise BoardGuardError(
+                "MISSING_PREREQUISITE",
+                "当前任务的 find-component 结果缺少有效 component_id，请重新查找器件",
+            )
+        requested_component_id = component_id.strip() if isinstance(component_id, str) else ""
+        if requested_component_id != expected_component_id:
+            raise BoardGuardError(
+                "QUERY_CHAIN_MISMATCH",
+                f"传入的 component_id（{requested_component_id or component_id}）与最近一次 find-component 返回的器件 ID（{expected_component_id}）不一致",
+                details={
+                    "find_component_id": expected_component_id,
+                    "find_designator": q1.get("designator"),
+                    "requested_component_id": requested_component_id or component_id,
+                },
+            )
         _assert_original_unchanged(task)
         # 先在源码快速校验器件 ID 与字段存在性，缺件或缺字段立即返回明确原因。
-        source_result = get_component_attribute(task["project_path"], component_id, field, probe=None)
+        source_result = get_component_attribute(task["project_path"], requested_component_id, field, probe=None)
         if use_eda_probe:
             probe_dir = task_root / "evidence" / "baseline-probe"
             probe_file = probe_dir / "baseline-schematic.json"
@@ -177,7 +201,7 @@ def get_attribute_step(task_dir, component_id, field, cli=None, use_eda_probe=Tr
             else:
                 resolved_cli = resolve_cli(cli or task.get("cli"))
                 probe = read_schematic_probe(resolved_cli, task["project_path"], probe_dir, label="baseline")
-            result = get_component_attribute(task["project_path"], component_id, field, probe=probe)
+            result = get_component_attribute(task["project_path"], requested_component_id, field, probe=probe)
         else:
             result = source_result
     except BoardGuardError as exc:
@@ -335,8 +359,16 @@ def execute_and_verify_step(task_dir, cli=None):
         plan = read_json(plan_path)
         confirmation = read_json(confirm_path)
         contract = read_json(contract_path)
+        if plan.get("project_path") != task["project_path"]:
+            raise BoardGuardError(
+                "PLAN_TAMPERED",
+                "计划中的工程路径与任务记录的原工程路径不一致",
+                details={"task_project_path": task["project_path"], "plan_project_path": plan.get("project_path")},
+            )
         current_manifest = compute_manifest(task["project_path"])
-        verify_frozen_contract(plan, confirmation, contract, current_manifest)
+        _, verified_contract_sha = verify_frozen_contract(plan, confirmation, contract, current_manifest)
+        approved_operation = plan["operation"]
+        approved_target = plan["target"]
         resolved_cli = resolve_cli(cli or task.get("cli"))
     except BoardGuardError as exc:
         _append_tool_call(task_root, "execute-and-verify", args_record, ok=False, error=exc.to_dict())
@@ -358,15 +390,15 @@ def execute_and_verify_step(task_dir, cli=None):
         native_write = execute_whitelisted_edit(
             cli=resolved_cli,
             candidate_copy=candidate_copy,
-            operation=confirmation["frozen_operation"],
-            target=confirmation["frozen_target"],
+            operation=approved_operation,
+            target=approved_target,
             evidence_dir=write_evidence_dir,
         )
         execution_record = {
             "executed_at": _utc_now(),
             "cli": resolved_cli,
             "eda_doctor": doctor_info,
-            "operation": confirmation["frozen_operation"],
+            "operation": approved_operation,
             "baseline_snapshot": str(baseline_snapshot),
             "candidate_copy": str(candidate_copy),
             "native_write": native_write,
@@ -400,7 +432,7 @@ def execute_and_verify_step(task_dir, cli=None):
     _append_tool_call(
         task_root,
         step="execute-and-verify",
-        arguments={"cli": resolved_cli, "operation": confirmation["frozen_operation"]},
+        arguments={"cli": resolved_cli, "operation": approved_operation},
         ok=(overall_status == "PASS"),
         output_artifact="07_audit_summary.json",
         summary={
@@ -427,7 +459,7 @@ def execute_and_verify_step(task_dir, cli=None):
         "plan": plan,
         "confirmation": confirmation,
         "frozen_contract": contract,
-        "contract_sha256": confirmation["contract_sha256"],
+        "contract_sha256": verified_contract_sha,
         "native_write": native_write,
         "verification": {
             "status": verdict,

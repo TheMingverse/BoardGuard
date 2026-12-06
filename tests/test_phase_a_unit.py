@@ -6,12 +6,14 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from boardguard.adapters.easyeda import execute_whitelisted_edit
+from boardguard.core.contract import canonical_sha256
 from boardguard.core.errors import BoardGuardError
 from boardguard.core.project import find_component, get_component_attribute
 from boardguard.workflow.session import (
@@ -26,6 +28,16 @@ from boardguard.workflow.session import (
 
 def _rec(meta, body):
     return json.dumps(meta, ensure_ascii=False) + "||" + json.dumps(body, ensure_ascii=False) + "|\n"
+
+
+def _make_verified_cli_sentinel(tmp_dir: Path):
+    flag = tmp_dir / "cli-called.flag"
+    sentinel = tmp_dir / "cli-sentinel.cmd"
+    sentinel.write_bytes(b'@echo called > "%~dp0cli-called.flag"\r\n@exit /b 99\r\n')
+    control = subprocess.run([str(sentinel)], capture_output=True, timeout=10)
+    assert control.returncode == 99 and flag.is_file(), "CLI 探针正例校验失败"
+    flag.unlink()
+    return sentinel, flag
 
 
 def _create_synthetic_project(root: Path, *, duplicate_r1=False, omit_description=False, multi_sheet=False):
@@ -69,6 +81,27 @@ def _create_synthetic_project(root: Path, *, duplicate_r1=False, omit_descriptio
                 },
             )
         )
+    # 第二个有效器件 R2，用于验证跨器件查询链路拦截和独立查询。
+    lines.extend(
+        [
+            _rec({"type": "COMPONENT", "ticket": 8, "id": "comp-r2-a"}, {"x": 300, "y": 100}),
+            _rec({"type": "ATTR", "ticket": 9, "id": "attr-r2-ref-a"}, {"parentId": "comp-r2-a", "key": "Designator", "value": "R2"}),
+            _rec(
+                {"type": "ATTR", "ticket": 10, "id": "attr-r2-desc-a"},
+                {
+                    "parentId": "comp-r2-a",
+                    "key": "Description",
+                    "value": "第二个电阻说明",
+                    "x": None,
+                    "y": None,
+                    "rotation": None,
+                    "keyVisible": None,
+                    "valueVisible": None,
+                    "zIndex": 15,
+                },
+            ),
+        ]
+    )
     if duplicate_r1:
         lines.extend(
             [
@@ -269,6 +302,188 @@ class PhaseAUnitTests(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["result"]["component_id"], "comp-r1-a")
+
+    def _prepare_confirmed_task(self, tmp_dir: Path):
+        project = _create_synthetic_project(tmp_dir / "proj")
+        task_dir = tmp_dir / "task"
+        init_task(project, "只修改 R1 的说明字段", model_id="unit-test-model", task_dir=task_dir)
+        q1 = find_component_step(task_dir, "R1")["result"]
+        get_attribute_step(task_dir, q1["component_id"], "Description", use_eda_probe=False)
+        plan = create_plan_step(task_dir, "原始电阻说明 [已批准]")["plan"]
+        confirm_plan_step(task_dir, confirmed_by="user", expected_plan_sha256=plan["plan_sha256"])
+        return project, task_dir
+
+    def test_tampered_confirmation_rejected_before_copy_or_cli(self):
+        with TemporaryDirectory(prefix="BoardGuard-确认篡改-") as tmp:
+            tmp_dir = Path(tmp)
+            _, task_dir = self._prepare_confirmed_task(tmp_dir)
+            sentinel, flag = _make_verified_cli_sentinel(tmp_dir)
+
+            confirm_path = task_dir / "04_confirmation.json"
+            original_confirmation = json.loads(confirm_path.read_text(encoding="utf-8"))
+
+            # 1. 改动确认记录里的目标新值，保留原计划和契约不变。
+            tampered_target = json.loads(json.dumps(original_confirmation))
+            tampered_target["frozen_target"]["new_value"] = "被篡改的说明"
+            confirm_path.write_text(json.dumps(tampered_target, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            with mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as mock_edit:
+                with self.assertRaises(BoardGuardError) as ctx:
+                    execute_and_verify_step(task_dir, cli=str(sentinel))
+            self.assertEqual(ctx.exception.code, "CONFIRMATION_MISMATCH")
+            self.assertIn("frozen_target", ctx.exception.details.get("mismatched_fields", []))
+            mock_edit.assert_not_called()
+            self.assertFalse(flag.exists())
+            self.assertFalse((task_dir / "05_candidate_copy").exists())
+            self.assertFalse((task_dir / "05_baseline_snapshot").exists())
+
+            calls = json.loads((task_dir / "tool_calls.json").read_text(encoding="utf-8"))
+            self.assertEqual(calls[-1]["step"], "execute-and-verify")
+            self.assertFalse(calls[-1]["ok"])
+            self.assertEqual(calls[-1]["error"]["error_code"], "CONFIRMATION_MISMATCH")
+
+            # 2. 确认记录里其余四项重复保存字段不一致时同样返回 CONFIRMATION_MISMATCH。
+            for field_name, mutated in (
+                ("frozen_operation", "other_op"),
+                ("project_path", str(tmp_dir / "other-proj")),
+                ("baseline_files", {"demo.eprj3": "0" * 64}),
+                ("allowed_scope", {"allowed_operations": ["other"]}),
+            ):
+                candidate_conf = json.loads(json.dumps(original_confirmation))
+                candidate_conf[field_name] = mutated
+                confirm_path.write_text(json.dumps(candidate_conf, ensure_ascii=False, indent=2), encoding="utf-8")
+                with mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as mock_edit:
+                    with self.assertRaises(BoardGuardError) as ctx_field:
+                        execute_and_verify_step(task_dir, cli=str(sentinel))
+                self.assertEqual(ctx_field.exception.code, "CONFIRMATION_MISMATCH")
+                self.assertIn(field_name, ctx_field.exception.details.get("mismatched_fields", []))
+                mock_edit.assert_not_called()
+                self.assertFalse(flag.exists())
+                self.assertFalse((task_dir / "05_candidate_copy").exists())
+
+    def test_tampered_contract_with_resigned_sha256_rejected_before_copy_or_cli(self):
+        with TemporaryDirectory(prefix="BoardGuard-契约重签篡改-") as tmp:
+            tmp_dir = Path(tmp)
+            _, task_dir = self._prepare_confirmed_task(tmp_dir)
+            sentinel, flag = _make_verified_cli_sentinel(tmp_dir)
+
+            contract_path = task_dir / "04_contract.json"
+            confirm_path = task_dir / "04_confirmation.json"
+
+            # 改动契约目标值，并同步更新确认记录中的 contract_sha256。
+            contract = json.loads(contract_path.read_text(encoding="utf-8"))
+            contract["after"] = "被同步重签篡改的目标值"
+            contract_path.write_text(json.dumps(contract, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+            confirmation = json.loads(confirm_path.read_text(encoding="utf-8"))
+            confirmation["contract_sha256"] = canonical_sha256(contract)
+            confirm_path.write_text(json.dumps(confirmation, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+            with mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as mock_edit:
+                with self.assertRaises(BoardGuardError) as ctx:
+                    execute_and_verify_step(task_dir, cli=str(sentinel))
+            self.assertEqual(ctx.exception.code, "CONTRACT_TAMPERED")
+            mock_edit.assert_not_called()
+            self.assertFalse(flag.exists())
+            self.assertFalse((task_dir / "05_candidate_copy").exists())
+            self.assertFalse((task_dir / "05_baseline_snapshot").exists())
+
+            calls = json.loads((task_dir / "tool_calls.json").read_text(encoding="utf-8"))
+            self.assertEqual(calls[-1]["step"], "execute-and-verify")
+            self.assertFalse(calls[-1]["ok"])
+            self.assertEqual(calls[-1]["error"]["error_code"], "CONTRACT_TAMPERED")
+
+    def test_tampered_plan_body_rejected_before_copy_or_cli(self):
+        with TemporaryDirectory(prefix="BoardGuard-计划篡改-") as tmp:
+            tmp_dir = Path(tmp)
+            _, task_dir = self._prepare_confirmed_task(tmp_dir)
+            sentinel, flag = _make_verified_cli_sentinel(tmp_dir)
+
+            plan_path = task_dir / "03_plan.json"
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            plan["target"]["new_value"] = "被改动但指纹未改"
+            plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            with mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as mock_edit:
+                with self.assertRaises(BoardGuardError) as ctx:
+                    execute_and_verify_step(task_dir, cli=str(sentinel))
+            self.assertEqual(ctx.exception.code, "PLAN_TAMPERED")
+            mock_edit.assert_not_called()
+            self.assertFalse(flag.exists())
+            self.assertFalse((task_dir / "05_candidate_copy").exists())
+
+    def test_task_get_attribute_enforces_query_order_before_read_or_cli(self):
+        with TemporaryDirectory(prefix="BoardGuard-查询顺序-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            task_dir = tmp_dir / "task"
+            sentinel, flag = _make_verified_cli_sentinel(tmp_dir)
+            init_task(project, "修改 R1 的说明字段", model_id="unit-test-model", task_dir=task_dir)
+
+            # 1. 新任务未执行 find-component 直接查属性 -> MISSING_PREREQUISITE，未读属性且未调用嘉立创。
+            with mock.patch("boardguard.workflow.session.get_component_attribute") as mock_get_attr:
+                with self.assertRaises(BoardGuardError) as ctx_missing:
+                    get_attribute_step(task_dir, "comp-r1-a", "Description", cli=str(sentinel), use_eda_probe=True)
+            self.assertEqual(ctx_missing.exception.code, "MISSING_PREREQUISITE")
+            mock_get_attr.assert_not_called()
+            self.assertFalse(flag.exists())
+            self.assertFalse((task_dir / "02_get_attribute.json").exists())
+
+            # 2. 先查找 R1（comp-r1-a），再拿第二个有效器件 R2 的 ID（comp-r2-a）查属性 -> QUERY_CHAIN_MISMATCH，未读属性且未调用嘉立创。
+            q1 = find_component_step(task_dir, "R1")["result"]
+            self.assertEqual(q1["component_id"], "comp-r1-a")
+            with mock.patch("boardguard.workflow.session.get_component_attribute") as mock_get_attr:
+                with self.assertRaises(BoardGuardError) as ctx_mismatch:
+                    get_attribute_step(task_dir, "comp-r2-a", "Description", cli=str(sentinel), use_eda_probe=True)
+            self.assertEqual(ctx_mismatch.exception.code, "QUERY_CHAIN_MISMATCH")
+            mock_get_attr.assert_not_called()
+            self.assertFalse(flag.exists())
+            self.assertFalse((task_dir / "02_get_attribute.json").exists())
+
+            calls = json.loads((task_dir / "tool_calls.json").read_text(encoding="utf-8"))
+            self.assertEqual(calls[1]["step"], "get-attribute")
+            self.assertEqual(calls[1]["error"]["error_code"], "MISSING_PREREQUISITE")
+            self.assertEqual(calls[3]["step"], "get-attribute")
+            self.assertEqual(calls[3]["error"]["error_code"], "QUERY_CHAIN_MISMATCH")
+
+            # 3. 切换查找目标后，不能用上一个器件的属性结果生成计划。
+            get_attribute_step(task_dir, "comp-r1-a", "Description", use_eda_probe=False)
+            q1_r2 = find_component_step(task_dir, "R2")["result"]
+            self.assertEqual(q1_r2["component_id"], "comp-r2-a")
+            with self.assertRaises(BoardGuardError) as ctx_stale:
+                create_plan_step(task_dir, "用旧属性结果生成计划")
+            self.assertEqual(ctx_stale.exception.code, "QUERY_CHAIN_MISMATCH")
+
+    def test_standalone_get_attribute_with_project_preserved(self):
+        with TemporaryDirectory(prefix="BoardGuard-独立只读-") as tmp:
+            project = _create_synthetic_project(Path(tmp) / "proj")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-X",
+                    "utf8",
+                    "-m",
+                    "boardguard",
+                    "get-attribute",
+                    "--project",
+                    str(project),
+                    "--component-id",
+                    "comp-r2-a",
+                    "--field",
+                    "Description",
+                    "--no-eda-probe",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["result"]["designator"], "R2")
+            self.assertEqual(payload["result"]["current_value"], "第二个电阻说明")
 
 
 if __name__ == "__main__":

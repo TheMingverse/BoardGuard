@@ -109,9 +109,54 @@ def build_plan(user_task, baseline_manifest, query1_result, query2_result, new_v
 
 def compute_plan_sha256(plan):
     """重新计算计划正文（去除状态与时间戳后）的 SHA-256，防止计划被篡改。"""
+    if not isinstance(plan, dict):
+        raise BoardGuardError("PLAN_TAMPERED", "计划文件内容不是有效的 JSON 对象")
     core_keys = ("plan_version", "operation", "user_task", "project_path", "baseline_files", "target", "allowed_scope")
+    missing = [key for key in core_keys if key not in plan]
+    if missing:
+        raise BoardGuardError(
+            "PLAN_TAMPERED",
+            f"计划文件缺少必要字段: {', '.join(missing)}",
+            details={"missing_fields": missing},
+        )
     body = {key: plan[key] for key in core_keys}
     return canonical_sha256(body)
+
+
+def derive_contract_from_plan(plan):
+    """从已校验的计划推导 V1 独立验收契约（与 核心工具/独立验收.py 契约格式一致）。"""
+    if not isinstance(plan, dict):
+        raise BoardGuardError("PLAN_TAMPERED", "计划文件内容不是有效的 JSON 对象")
+    operation = plan.get("operation")
+    target = plan.get("target")
+    if operation not in OPERATION_WHITELIST:
+        raise BoardGuardError(
+            "UNSUPPORTED_OPERATION",
+            f"计划中的操作 {operation} 不在白名单内；当前白名单仅允许: {sorted(OPERATION_WHITELIST)}",
+            details={"operation": operation, "allowed_operations": sorted(OPERATION_WHITELIST)},
+        )
+    if not isinstance(target, dict):
+        raise BoardGuardError("PLAN_TAMPERED", "计划文件缺少有效的 target 结构")
+    expected_field = OPERATION_WHITELIST[operation]["field"]
+    actual_field = target.get("field")
+    if actual_field != expected_field or expected_field not in WHITELIST_FIELDS:
+        raise BoardGuardError(
+            "UNSUPPORTED_WRITE_FIELD",
+            f"计划中的字段 {actual_field} 不在白名单内，操作 {operation} 仅允许 {expected_field}",
+            details={"operation": operation, "expected_field": expected_field, "actual_field": actual_field},
+        )
+    designator = target.get("designator")
+    before = target.get("current_value")
+    after = target.get("new_value")
+    if any(not isinstance(val, str) or not val.strip() for val in (designator, before, after)) or before == after:
+        raise BoardGuardError("PLAN_TAMPERED", "计划中的位号、当前值或目标新值无效")
+    return {
+        "version": 1,
+        "designator": designator,
+        "field": expected_field,
+        "before": before,
+        "after": after,
+    }
 
 
 def freeze_contract(plan, current_baseline_manifest, confirmed_by, note="", expected_plan_sha256=None):
@@ -135,19 +180,8 @@ def freeze_contract(plan, current_baseline_manifest, confirmed_by, note="", expe
             "原工程在计划生成后已发生变化，请重新读取工程并生成新计划后再确认",
         )
 
-    operation = plan["operation"]
-    target = plan["target"]
-    if operation not in OPERATION_WHITELIST or target["field"] != OPERATION_WHITELIST[operation]["field"]:
-        raise BoardGuardError("UNSUPPORTED_OPERATION", f"计划中的操作 {operation} 或字段 {target['field']} 不在白名单内")
-
     # 严格兼容 核心工具/独立验收.py 的 V1 验收契约格式。
-    contract = {
-        "version": 1,
-        "designator": target["designator"],
-        "field": target["field"],
-        "before": target["current_value"],
-        "after": target["new_value"],
-    }
+    contract = derive_contract_from_plan(plan)
     contract_sha = canonical_sha256(contract)
     confirmation = {
         "status": "CONFIRMED_AND_FROZEN",
@@ -156,37 +190,68 @@ def freeze_contract(plan, current_baseline_manifest, confirmed_by, note="", expe
         "confirmation_note": (note or "").strip(),
         "plan_sha256": actual_plan_sha,
         "contract_sha256": contract_sha,
-        "frozen_operation": operation,
+        "frozen_operation": plan["operation"],
         "project_path": plan["project_path"],
         "baseline_files": plan["baseline_files"],
-        "frozen_target": target,
+        "frozen_target": plan["target"],
         "allowed_scope": plan["allowed_scope"],
     }
     return contract, confirmation
 
 
 def verify_frozen_contract(plan, confirmation, contract, current_baseline_manifest):
-    """执行前核对：计划已确认、契约未被篡改、操作在白名单内、原工程仍匹配基线。"""
-    if not confirmation or confirmation.get("status") != "CONFIRMED_AND_FROZEN":
+    """执行前核对：计划、确认记录与契约完全一致，操作在白名单内，且原工程仍匹配计划基线。"""
+    if not isinstance(confirmation, dict) or confirmation.get("status") != "CONFIRMED_AND_FROZEN":
         raise BoardGuardError("PLAN_NOT_CONFIRMED", "计划尚未经用户确认并冻结，禁止执行写入")
 
     plan_sha = compute_plan_sha256(plan)
+    if plan_sha != plan.get("plan_sha256"):
+        raise BoardGuardError("PLAN_TAMPERED", "计划文件内容与其保存的 plan_sha256 不一致")
     if plan_sha != confirmation.get("plan_sha256"):
-        raise BoardGuardError("PLAN_TAMPERED", "冻结确认记录与当前计划不一致")
+        raise BoardGuardError("PLAN_TAMPERED", "冻结确认记录中的 plan_sha256 与当前计划不一致")
 
-    contract_sha = canonical_sha256(contract)
-    if contract_sha != confirmation.get("contract_sha256"):
-        raise BoardGuardError("CONTRACT_TAMPERED", "冻结的验收契约文件已被修改")
+    # 核对确认记录中重复保存的五项核心字段必须与已批准计划完全一致。
+    mismatched_fields = [
+        conf_key
+        for conf_key, plan_key in (
+            ("frozen_operation", "operation"),
+            ("frozen_target", "target"),
+            ("project_path", "project_path"),
+            ("baseline_files", "baseline_files"),
+            ("allowed_scope", "allowed_scope"),
+        )
+        if confirmation.get(conf_key) != plan.get(plan_key)
+    ]
+    if mismatched_fields:
+        raise BoardGuardError(
+            "CONFIRMATION_MISMATCH",
+            f"确认记录与已批准计划不一致（差异字段: {', '.join(mismatched_fields)}）",
+            details={"mismatched_fields": mismatched_fields},
+        )
 
-    operation = confirmation.get("frozen_operation")
-    if operation not in OPERATION_WHITELIST:
-        raise BoardGuardError("UNSUPPORTED_OPERATION", f"冻结操作 {operation} 不在白名单内")
-    expected_field = OPERATION_WHITELIST[operation]["field"]
-    if contract.get("field") != expected_field or confirmation["frozen_target"].get("field") != expected_field:
-        raise BoardGuardError("UNSUPPORTED_WRITE_FIELD", f"冻结契约字段仅允许 {expected_field}")
+    # 用同一套规则从已批准计划重新推导预期契约，并与磁盘契约及校验值比对。
+    expected_contract = derive_contract_from_plan(plan)
+    expected_contract_sha = canonical_sha256(expected_contract)
+    if (
+        not isinstance(contract, dict)
+        or contract != expected_contract
+        or canonical_sha256(contract) != expected_contract_sha
+        or confirmation.get("contract_sha256") != expected_contract_sha
+    ):
+        raise BoardGuardError(
+            "CONTRACT_TAMPERED",
+            "冻结的验收契约与已批准计划推导出的契约或校验值不一致",
+            details={
+                "expected_contract_sha256": expected_contract_sha,
+                "actual_contract_sha256": canonical_sha256(contract) if isinstance(contract, dict) else None,
+                "confirmation_contract_sha256": confirmation.get("contract_sha256"),
+            },
+        )
 
-    if current_baseline_manifest != confirmation["baseline_files"]:
+    if current_baseline_manifest != plan["baseline_files"]:
         raise BoardGuardError(
             "BASELINE_CHANGED",
-            "执行前核对发现原工程文件已变化，与确认时的基线指纹不匹配，已中止执行",
+            "执行前核对发现原工程文件已变化，与计划中的基线指纹不匹配，已中止执行",
         )
+
+    return expected_contract, expected_contract_sha
