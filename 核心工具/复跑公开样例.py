@@ -228,14 +228,18 @@ def run_checksum_mismatch_regression(verified_baseline, manifest):
     target_rel = "panel/Panel1.epan2"
     if target_rel not in manifest["files"]:
         target_rel = sorted(manifest["files"])[0]
-    with TemporaryDirectory(prefix="BoardGuard-checksum-check-") as tmp:
+    with TemporaryDirectory(prefix="BoardGuard-中文路径校验-") as tmp:
         tmp_dir = Path(tmp)
         tampered = shutil.copytree(verified_baseline, tmp_dir / "tampered-sample")
         target_file = tampered / Path(target_rel)
         target_file.write_bytes(target_file.read_bytes() + b"X")
         flag_file = tmp_dir / "cli-invoked.flag"
         sentinel = tmp_dir / "cli-sentinel.cmd"
-        sentinel.write_text(f'@echo called > "{flag_file}"\r\n@exit /b 99\r\n', encoding="ascii")
+        # 由 cmd 在执行时定位脚本所在目录，脚本内容本身只包含 ASCII。
+        sentinel.write_bytes(b'@echo called > "%~dp0cli-invoked.flag"\r\n@exit /b 99\r\n')
+        control = subprocess.run([str(sentinel)], capture_output=True, timeout=10)
+        probe_works = control.returncode == 99 and flag_file.is_file()
+        flag_file.unlink(missing_ok=True)
         command = [
             sys.executable,
             "-B",
@@ -251,15 +255,17 @@ def run_checksum_mismatch_regression(verified_baseline, manifest):
         cli_invoked = flag_file.exists()
         combined = "\n".join(part for part in (process.stdout.strip(), process.stderr.strip()) if part)
         passed = (
-            process.returncode != 0
+            probe_works
+            and process.returncode == 2
             and not cli_invoked
             and target_rel in combined
             and "SHA-256" in combined
         )
         return {
-            "description": "样例校验值不匹配时在调用嘉立创 CLI 之前停止并报出具体文件",
+            "description": "在中文临时路径验证探针可用，样例校验不匹配时在调用嘉立创 CLI 之前停止",
             "tampered_file": target_rel,
             "exit_code": process.returncode,
+            "probe_works": probe_works,
             "cli_invoked": cli_invoked,
             "message": combined,
             "passed": passed,
