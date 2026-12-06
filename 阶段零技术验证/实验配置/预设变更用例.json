@@ -1,0 +1,32 @@
+{
+  "value": {
+    "kind": "schematic",
+    "edit": ["ATTR", "b76e2e34f8615bec", {"value": "330kΩ"}],
+    "expect_files": [["ATTR", "b76e2e34f8615bec"]],
+    "expect_changes": {"fields": [["R6", "Value", "270kΩ", "330kΩ"]]}
+  },
+  "disconnect": {
+    "kind": "schematic",
+    "edit": ["LINE", "f909b9b155e8c37f", null],
+    "expect_files": [["LINE", "f909b9b155e8c37f"]],
+    "expect_changes": {"pins": [["R6", "2", "SLOW", ""]]}
+  },
+  "delete": {
+    "kind": "schematic",
+    "edit": ["COMPONENT", "0ffd6967916cdf66", null],
+    "remove_children": true,
+    "expect_changes": {"removed": ["C1"]}
+  },
+  "move": {
+    "kind": "pcb",
+    "edit": ["COMPONENT", "3ec4f4c6fa0c0f23", {"x": 601.9685}],
+    "expect_files": [["COMPONENT", "3ec4f4c6fa0c0f23"]],
+    "expect_changes": {"placement": [["C1", [501.9685, 403.5433, 180, 1], [601.9685, 403.5433, 180, 1]]]}
+  },
+  "no-op": {
+    "kind": "schematic",
+    "edit": ["ATTR", "b76e2e34f8615bec", {}],
+    "expect_files": [],
+    "expect_changes": {}
+  }
+}
