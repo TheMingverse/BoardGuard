@@ -1,0 +1,240 @@
+"""复用 Phase 0 已验证的嘉立创EDA专业版 CLI 会话、受限写入与独立验收器。"""
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import sleep
+
+from boardguard.core.contract import OPERATION_WHITELIST
+from boardguard.core.errors import BoardGuardError
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_CORE_TOOLS = REPO_ROOT / "核心工具"
+_PHASE0_SCRIPTS = REPO_ROOT / "阶段零技术验证" / "实验脚本"
+for _dir in (_CORE_TOOLS, _PHASE0_SCRIPTS):
+    if str(_dir) not in sys.path:
+        sys.path.insert(0, str(_dir))
+
+from 独立验收 import read_json, resolve_attribute  # noqa: E402
+from 运行变更实验 import Client, hashes, only, source  # noqa: E402
+
+WRITE_SCRIPT = _CORE_TOOLS / "修改原理图属性.js"
+VERIFIER_SCRIPT = _CORE_TOOLS / "独立验收.py"
+
+# 严格映射白名单操作到仓库内固定脚本，绝不接受模型生成的脚本或命令。
+_WHITELIST_SCRIPTS = {
+    "update_schematic_description": WRITE_SCRIPT,
+}
+
+
+def resolve_cli(cli_arg=None):
+    """查找并返回可用的嘉立创EDA专业版 CLI 路径。"""
+    if cli_arg:
+        candidate = Path(cli_arg)
+        if candidate.is_file():
+            return str(candidate.resolve())
+        found = shutil.which(cli_arg)
+        if found:
+            return found
+        raise BoardGuardError("CLI_NOT_FOUND", f"指定的嘉立创 CLI 不可用: {cli_arg}", exit_code=2)
+    found = shutil.which("lceda-pro")
+    if not found:
+        raise BoardGuardError(
+            "CLI_NOT_FOUND",
+            "未在 PATH 中找到 lceda-pro，请安装嘉立创EDA专业版或通过 --cli 指定 lceda-pro.exe 路径",
+            exit_code=2,
+        )
+    return found
+
+
+def query_doctor(cli, evidence_dir):
+    """查询并留存本机嘉立创EDA CLI 的版本与连接诊断。"""
+    evidence_dir = Path(evidence_dir)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    client = Client(cli, evidence_dir)
+    try:
+        return client.call("eda-doctor", "doctor")
+    except Exception as exc:
+        raise BoardGuardError("EDA_CONNECTION_ERROR", f"嘉立创 CLI 诊断失败: {exc}", exit_code=2) from exc
+
+
+def read_schematic_probe(cli, project_path, evidence_dir, label="baseline"):
+    """复制工程到临时目录并用隐藏会话读取原理图网表与 DRC，确保不触碰原工程。"""
+    source_root = Path(project_path).resolve()
+    evidence_dir = Path(evidence_dir)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    before_hashes = hashes(source_root)
+    client = Client(cli, evidence_dir)
+    try:
+        with TemporaryDirectory(prefix="BoardGuard-probe-") as work:
+            copy_dir = shutil.copytree(source_root, Path(work) / label)
+            if hashes(copy_dir) != before_hashes:
+                raise BoardGuardError("INPUT_CHANGED", "工程在复制期间发生变化", exit_code=2)
+            probe = client.read_project(label, copy_dir, ["schematic"])["schematic"]
+            if hashes(copy_dir) != before_hashes:
+                raise BoardGuardError("PROBE_MUTATED_COPY", "只读探针执行期间工程副本发生变化", exit_code=2)
+    except BoardGuardError:
+        raise
+    except Exception as exc:
+        raise BoardGuardError("EDA_READ_FAILED", f"嘉立创读取原理图失败: {exc}", exit_code=2) from exc
+    if hashes(source_root) != before_hashes:
+        raise BoardGuardError("INPUT_CHANGED", "只读查询期间原工程发生变化", exit_code=2)
+    return probe
+
+
+def native_modify_attribute(cli, project_path, designator, field, new_value, evidence_dir, script_path=WRITE_SCRIPT):
+    """在指定独立副本上调用嘉立创EDA修改单个原理图属性并保存，随后关闭并销毁会话。"""
+    project = Path(project_path).resolve()
+    evidence_dir = Path(evidence_dir)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    eprj_path = only(project.glob("*.eprj3"))
+    _, _, sheet_uuid = source(project, "schematic")
+    _, _, (attr_type, attr_id), old_body = resolve_attribute(project, designator, field)
+    before_hashes = hashes(project)
+    client = Client(cli, evidence_dir)
+    session = client.call("native-edit-open", "open", "--path", eprj_path, "--headless", "true")
+    session_id = session["sessionId"]
+    if not session.get("headless") or Path(session["path"]).resolve() != eprj_path.resolve():
+        raise RuntimeError("嘉立创 CLI 未按预期在隐藏会话打开独立副本")
+    args_json = json.dumps(
+        {"path": str(eprj_path), "uuid": sheet_uuid, "id": attr_id, "newValue": new_value},
+        ensure_ascii=False,
+    )
+    invoke_result = None
+    try:
+        for attempt in range(5):
+            name = "native-edit-write"
+            try:
+                invoke_result = client.call(
+                    name,
+                    "invoke",
+                    "--session",
+                    session_id,
+                    "--code-file",
+                    script_path,
+                    "--args",
+                    args_json,
+                )
+                break
+            except RuntimeError as exc:
+                if "Project not ready" not in str(exc) or attempt == 4:
+                    raise
+                for suffix in (".json", ".exit.txt"):
+                    (evidence_dir / (name + suffix)).rename(evidence_dir / f"{name}-retry-{attempt + 1}{suffix}")
+                sleep(1)
+    finally:
+        client.call("native-edit-close", "session", "close", "--session", session_id, "--destroy", "true")
+    if not isinstance(invoke_result, dict) or invoke_result.get("ok") is not True or invoke_result.get("saved") is not True:
+        raise RuntimeError(f"嘉立创原生修改保存未确认成功: {invoke_result}")
+    after_hashes = hashes(project)
+    changed_files = sorted(
+        path for path in before_hashes.keys() | after_hashes.keys() if before_hashes.get(path) != after_hashes.get(path)
+    )
+    _, _, _, new_body = resolve_attribute(project, designator, field)
+    return {
+        "designator": designator,
+        "field": field,
+        "sheet_uuid": sheet_uuid,
+        "attribute_key": [attr_type, attr_id],
+        "before_z_index": old_body.get("zIndex"),
+        "after_z_index": new_body.get("zIndex"),
+        "invoke_result": invoke_result,
+        "changed_files": changed_files,
+        "evidence_dir": evidence_dir.name,
+    }
+
+
+def execute_whitelisted_edit(cli, candidate_copy, operation, target, evidence_dir):
+    """白名单受限执行器：核对操作类型与副本目标对象后，仅调用内置固定脚本。"""
+    if operation not in OPERATION_WHITELIST or operation not in _WHITELIST_SCRIPTS:
+        raise BoardGuardError(
+            "UNSUPPORTED_OPERATION",
+            f"受限执行器拒绝未在白名单内的操作: {operation}",
+            details={"operation": operation, "allowed_operations": sorted(_WHITELIST_SCRIPTS)},
+        )
+    expected_field = OPERATION_WHITELIST[operation]["field"]
+    field = target.get("field")
+    if field != expected_field:
+        raise BoardGuardError(
+            "UNSUPPORTED_WRITE_FIELD",
+            f"受限执行器拒绝字段 {field}；操作 {operation} 仅允许 {expected_field}",
+        )
+
+    copy_root = Path(candidate_copy).resolve()
+    _, _, live_sheet_uuid = source(copy_root, "schematic")
+    _, _, live_attr_key, live_body = resolve_attribute(copy_root, target["designator"], field)
+
+    if live_sheet_uuid != target["sheet_uuid"]:
+        raise BoardGuardError(
+            "PLAN_TARGET_MISMATCH",
+            "副本原理图页 UUID 与冻结计划不匹配",
+            details={"expected": target["sheet_uuid"], "actual": live_sheet_uuid},
+        )
+    if list(live_attr_key) != list(target["attribute_key"]):
+        raise BoardGuardError(
+            "PLAN_TARGET_MISMATCH",
+            "副本目标属性 ID 与冻结计划不匹配",
+            details={"expected": target["attribute_key"], "actual": list(live_attr_key)},
+        )
+    if live_body.get("parentId") != target["component_id"]:
+        raise BoardGuardError(
+            "PLAN_TARGET_MISMATCH",
+            "副本目标器件 ID 与冻结计划不匹配",
+            details={"expected": target["component_id"], "actual": live_body.get("parentId")},
+        )
+    if live_body.get("value") not in (None, "", target["current_value"]):
+        raise BoardGuardError(
+            "PLAN_TARGET_MISMATCH",
+            "副本当前属性值与冻结计划原值不匹配",
+            details={"expected": target["current_value"], "actual": live_body.get("value")},
+        )
+
+    try:
+        return native_modify_attribute(
+            cli=cli,
+            project_path=copy_root,
+            designator=target["designator"],
+            field=field,
+            new_value=target["new_value"],
+            evidence_dir=evidence_dir,
+            script_path=_WHITELIST_SCRIPTS[operation],
+        )
+    except BoardGuardError:
+        raise
+    except Exception as exc:
+        raise BoardGuardError("EDA_WRITE_FAILED", f"嘉立创白名单写入失败: {exc}", exit_code=2) from exc
+
+
+def run_independent_verifier(cli, baseline_dir, candidate_dir, contract_path, output_dir):
+    """调用现有独立验收器（核心工具/独立验收.py）重新打开并核验候选工程。"""
+    output_dir = Path(output_dir).resolve()
+    command = [
+        sys.executable,
+        "-B",
+        "-X",
+        "utf8",
+        str(VERIFIER_SCRIPT),
+        "--baseline",
+        str(Path(baseline_dir).resolve()),
+        "--candidate",
+        str(Path(candidate_dir).resolve()),
+        "--contract",
+        str(Path(contract_path).resolve()),
+        "--output",
+        str(output_dir),
+        "--cli",
+        str(cli),
+    ]
+    process = subprocess.run(command, capture_output=True, encoding="utf-8")
+    report_path = output_dir / "验收报告.json"
+    if not report_path.is_file():
+        raise BoardGuardError(
+            "VERIFIER_NO_REPORT",
+            f"独立验收器未生成报告（退出码 {process.returncode}）: {process.stderr.strip() or process.stdout.strip()}",
+            exit_code=2,
+        )
+    report = read_json(report_path)
+    return process.returncode, report, report_path

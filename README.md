@@ -1,6 +1,6 @@
 # BoardGuard
 
-BoardGuard 是面向嘉立创EDA工程的 AI 受控改版工具，核心是可独立复跑的工程验收。当前已实现本地单页工程的独立验收命令，通过嘉立创EDA专业版重新打开并核验实际工程。
+BoardGuard 是面向嘉立创EDA工程的 AI 受控改版工具，核心是可独立复跑的工程验收。当前已实现 A 阶段共用工具、Codex Skill 与本地单页工程独立验收，通过嘉立创EDA专业版重新打开并核验实际工程。
 
 参赛话题 `#嘉立创EDA AI生态热身赛`
 
@@ -14,6 +14,53 @@ BoardGuard 是面向嘉立创EDA工程的 AI 受控改版工具，核心是可�
 - **Python**：Python 3（仅使用标准库，实测 `3.13`）
 - **嘉立创EDA专业版与 CLI**：本机已安装嘉立创EDA专业版（已实测 `4.1.126`），内置 CLI `lceda-pro` 可在 `PATH` 中调用，或通过 `--cli` 指定 `lceda-pro.exe` 路径
 - **样例来源**：可访问 GitHub 自动下载官方公开样例，或手动下载固定提交样例后通过 `--sample-dir` 指定本地目录
+
+## A 阶段：受控改版工具与 Codex Skill
+
+首版受控写入仅支持本地单板单页 `.eprj3` 工程的原理图器件实例说明字段 `Description`（白名单操作 `update_schematic_description`）。工具包 `boardguard/` 供 Codex Skill 与后续 B 桌面版共用。
+
+### Skill 安装与运行（Codex）
+
+1. 将仓库中的 [skills/boardguard](skills/boardguard/SKILL.md) 复制到 Codex 技能目录：
+
+   ```powershell
+   Copy-Item -Recurse -Force 'skills/boardguard' "$env:USERPROFILE\.codex\skills\boardguard"
+   ```
+
+2. 新开一个全新的 Codex 会话，只向模型提供目标工程路径和自然语言改版要求（若会话不在本仓库根目录，设置 `$env:PYTHONPATH = "<BoardGuard仓库路径>"` 即可调用 `-m boardguard`）。
+3. 模型按 Skill 协议顺序执行两步只读查询、输出结构化计划并等待用户确认；确认后自动冻结验收规则、在独立副本调用嘉立创EDA 修改保存，并由独立验收器重开复验，完整证据保存在 `阶段零技术验证/运行归档/A阶段任务-<时间戳>/07_audit_summary.json`。
+
+### 共用命令行步骤
+
+```powershell
+# 1. 初始化任务并锁存原件指纹
+python -B -X utf8 -m boardguard init-task --project "<工程目录>" --task "<用户原始要求>" --model "<模型标识>"
+
+# 2. 只读查询 1：按位号查找器件（返回 component_id）
+python -B -X utf8 -m boardguard find-component --task-dir "<task_dir>" --designator "<位号>"
+
+# 3. 只读查询 2：按 component_id 查询 Description 与当前值
+python -B -X utf8 -m boardguard get-attribute --task-dir "<task_dir>" --component-id "<component_id>" --field Description
+
+# 4. 生成待确认计划（输出 plan_sha256）
+python -B -X utf8 -m boardguard create-plan --task-dir "<task_dir>" --new-value "<目标说明文本>"
+
+# 5. 用户确认后冻结验收契约
+python -B -X utf8 -m boardguard confirm-plan --task-dir "<task_dir>" --confirmed-by user --plan-sha256 "<plan_sha256>"
+
+# 6. 执行白名单修改并独立重开验收
+python -B -X utf8 -m boardguard execute-and-verify --task-dir "<task_dir>"
+```
+
+### 单元测试与真实编辑器集成测试
+
+```powershell
+# 离线单元测试（查询异常、未确认拦截、基线变化拦截、白名单门禁）
+python -B -X utf8 -m unittest tests/test_phase_a_unit.py -v
+
+# 真实嘉立创EDA 端到端集成测试（在公开电子徽章样例的独立副本上修改非 U2 器件）
+python -B -X utf8 tests/test_phase_a_integration.py
+```
 
 ## 公开样例复跑
 

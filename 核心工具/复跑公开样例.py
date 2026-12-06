@@ -9,22 +9,23 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from 独立验收 import read_json, resolve_attribute, schematic_issues, write_json
-from 运行变更实验 import Client, hashes, inject, only, project_state, source
-
-
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from boardguard.adapters.easyeda import VERIFIER_SCRIPT, native_modify_attribute, resolve_cli  # noqa: E402
+from 独立验收 import read_json, resolve_attribute, schematic_issues, write_json  # noqa: E402
+from 运行变更实验 import hashes, inject, only, project_state, source  # noqa: E402
+
+
 ARCHIVE = REPO / "阶段零技术验证" / "运行归档"
 MANIFEST_PATH = ROOT / "样例清单" / "公开电子徽章样例.json"
 RULE_PATH = ROOT / "规则样例" / "U2说明字段验收规则.json"
-WRITE_SCRIPT = ROOT / "修改原理图属性.js"
-VERIFIER_SCRIPT = ROOT / "独立验收.py"
 
 
 class SampleError(RuntimeError):
@@ -93,21 +94,6 @@ def materialize_sample(target_dir, loaded_files, expected_files):
     return actual_hashes
 
 
-def resolve_cli(cli_arg):
-    if cli_arg:
-        candidate = Path(cli_arg)
-        if candidate.is_file():
-            return str(candidate.resolve())
-        found = shutil.which(cli_arg)
-        if found:
-            return found
-        raise RuntimeError(f"指定的嘉立创 CLI 不可用: {cli_arg}")
-    found = shutil.which("lceda-pro")
-    if not found:
-        raise RuntimeError("未在 PATH 中找到 lceda-pro，请安装嘉立创EDA专业版或通过 --cli 指定 lceda-pro.exe 路径")
-    return found
-
-
 def resolve_component(project, designator):
     _, _, _, _, records = project_state(project, "schematic")
     ref = only(
@@ -119,65 +105,6 @@ def resolve_component(project, designator):
     if ("COMPONENT", parent) not in records:
         raise ValueError(f"位号 {designator} 未关联有效器件")
     return "COMPONENT", parent
-
-
-def native_modify_attribute(cli, project, designator, field, new_value, evidence_dir):
-    evidence_dir.mkdir(parents=True, exist_ok=True)
-    eprj_path = only(project.glob("*.eprj3"))
-    _, _, sheet_uuid = source(project, "schematic")
-    _, _, (attr_type, attr_id), old_body = resolve_attribute(project, designator, field)
-    before_hashes = hashes(project)
-    client = Client(cli, evidence_dir)
-    session = client.call("native-edit-open", "open", "--path", eprj_path, "--headless", "true")
-    session_id = session["sessionId"]
-    if not session.get("headless") or Path(session["path"]).resolve() != eprj_path.resolve():
-        raise RuntimeError("嘉立创 CLI 未按预期在隐藏会话打开独立副本")
-    args_json = json.dumps(
-        {"path": str(eprj_path), "uuid": sheet_uuid, "id": attr_id, "newValue": new_value},
-        ensure_ascii=False,
-    )
-    invoke_result = None
-    try:
-        for attempt in range(5):
-            name = "native-edit-write"
-            try:
-                invoke_result = client.call(
-                    name,
-                    "invoke",
-                    "--session",
-                    session_id,
-                    "--code-file",
-                    WRITE_SCRIPT,
-                    "--args",
-                    args_json,
-                )
-                break
-            except RuntimeError as exc:
-                if "Project not ready" not in str(exc) or attempt == 4:
-                    raise
-                for suffix in (".json", ".exit.txt"):
-                    (evidence_dir / (name + suffix)).rename(evidence_dir / f"{name}-retry-{attempt + 1}{suffix}")
-                sleep(1)
-    finally:
-        client.call("native-edit-close", "session", "close", "--session", session_id, "--destroy", "true")
-    if not isinstance(invoke_result, dict) or invoke_result.get("ok") is not True or invoke_result.get("saved") is not True:
-        raise RuntimeError(f"嘉立创原生修改保存未确认成功: {invoke_result}")
-    after_hashes = hashes(project)
-    changed_files = sorted(
-        path for path in before_hashes.keys() | after_hashes.keys() if before_hashes.get(path) != after_hashes.get(path)
-    )
-    _, _, _, new_body = resolve_attribute(project, designator, field)
-    return {
-        "designator": designator,
-        "field": field,
-        "sheet_uuid": sheet_uuid,
-        "attribute_key": [attr_type, attr_id],
-        "before_z_index": old_body.get("zIndex"),
-        "after_z_index": new_body.get("zIndex"),
-        "invoke_result": invoke_result,
-        "changed_files": changed_files,
-        "evidence_dir": evidence_dir.name,
-    }
 
 
 def run_drc_merged_regression():

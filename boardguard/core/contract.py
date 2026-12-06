@@ -1,0 +1,192 @@
+"""白名单操作定义、结构化修改计划与冻结验收契约。"""
+
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+
+from boardguard.core.errors import BoardGuardError
+from boardguard.core.project import FIELD_TO_OPERATION, WHITELIST_FIELDS
+
+OPERATION_WHITELIST = {
+    "update_schematic_description": {
+        "field": "Description",
+        "scope": "schematic_instance_attribute",
+        "description": "仅修改单个原理图器件实例的 Description 说明字段",
+    }
+}
+
+
+def canonical_json_bytes(data):
+    return (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def canonical_sha256(data):
+    return sha256(canonical_json_bytes(data)).hexdigest()
+
+
+def build_plan(user_task, baseline_manifest, query1_result, query2_result, new_value, operation="update_schematic_description"):
+    """根据两次只读查询结果生成待用户确认的结构化修改计划。"""
+    if operation not in OPERATION_WHITELIST:
+        raise BoardGuardError(
+            "UNSUPPORTED_OPERATION",
+            f"不支持的写入操作 {operation}；当前白名单仅允许: {sorted(OPERATION_WHITELIST)}",
+            details={"operation": operation, "allowed_operations": sorted(OPERATION_WHITELIST)},
+        )
+
+    expected_field = OPERATION_WHITELIST[operation]["field"]
+    actual_field = query2_result.get("field")
+    if actual_field != expected_field or actual_field not in WHITELIST_FIELDS:
+        raise BoardGuardError(
+            "UNSUPPORTED_WRITE_FIELD",
+            f"操作 {operation} 仅允许修改 {expected_field} 字段，当前查询字段为 {actual_field}",
+            details={"operation": operation, "expected_field": expected_field, "actual_field": actual_field},
+        )
+
+    if query1_result.get("component_id") != query2_result.get("component_id"):
+        raise BoardGuardError(
+            "QUERY_CHAIN_MISMATCH",
+            "第二次属性查询的 component_id 与第一次器件查找结果不一致",
+            details={
+                "find_component_id": query1_result.get("component_id"),
+                "get_attribute_component_id": query2_result.get("component_id"),
+            },
+        )
+
+    current_value = query2_result.get("current_value")
+    if not isinstance(current_value, str) or not current_value.strip():
+        raise BoardGuardError(
+            "EMPTY_CURRENT_VALUE",
+            f"器件 {query2_result.get('designator')} 的 {actual_field} 当前值为空，V1 验收规则要求非空原值",
+            details={"current_value": current_value},
+        )
+
+    if not isinstance(new_value, str) or not new_value.strip():
+        raise BoardGuardError("INVALID_NEW_VALUE", "目标新值必须为非空字符串")
+    if new_value == current_value:
+        raise BoardGuardError("NO_OP_PLAN", "目标新值与当前值相同，无需生成修改计划")
+
+    designator = query2_result["designator"]
+    sheet_uuid = query2_result["sheet_uuid"]
+    schematic_path = query2_result["schematic_path"]
+    index_path = query2_result["index_path"]
+
+    plan_body = {
+        "plan_version": 1,
+        "operation": operation,
+        "user_task": user_task,
+        "project_path": query2_result["project_path"],
+        "baseline_files": baseline_manifest,
+        "target": {
+            "designator": designator,
+            "component_id": query2_result["component_id"],
+            "sheet_uuid": sheet_uuid,
+            "schematic_path": schematic_path,
+            "field": actual_field,
+            "attribute_key": query2_result["attribute_key"],
+            "attribute_id": query2_result["attribute_id"],
+            "current_value": current_value,
+            "new_value": new_value,
+            "value_source": query2_result.get("value_source"),
+        },
+        "allowed_scope": {
+            "allowed_operations": [operation],
+            "allowed_files": sorted({schematic_path, index_path}),
+            "allowed_change": f"仅修改原理图页 {sheet_uuid} 中器件 {designator} ({query2_result['component_id']}) 的 {actual_field} 实例属性",
+            "protected_scope": (
+                "其余器件的存在与属性、引脚与网络连接、PCB/面板等受保护文件、工程结构均禁止改动，"
+                "且不得引入新的原理图规则告警"
+            ),
+        },
+    }
+    plan_sha256 = canonical_sha256(plan_body)
+    return {
+        **plan_body,
+        "status": "PENDING_CONFIRMATION",
+        "plan_sha256": plan_sha256,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def compute_plan_sha256(plan):
+    """重新计算计划正文（去除状态与时间戳后）的 SHA-256，防止计划被篡改。"""
+    core_keys = ("plan_version", "operation", "user_task", "project_path", "baseline_files", "target", "allowed_scope")
+    body = {key: plan[key] for key in core_keys}
+    return canonical_sha256(body)
+
+
+def freeze_contract(plan, current_baseline_manifest, confirmed_by, note="", expected_plan_sha256=None):
+    """用户确认计划后冻结独立验收契约与确认记录。"""
+    if not isinstance(confirmed_by, str) or not confirmed_by.strip():
+        raise BoardGuardError("INVALID_CONFIRMATION", "必须记录确认人信息（confirmed_by）")
+
+    actual_plan_sha = compute_plan_sha256(plan)
+    if actual_plan_sha != plan.get("plan_sha256"):
+        raise BoardGuardError("PLAN_TAMPERED", "计划文件内容与其 plan_sha256 不一致，请重新生成计划")
+    if expected_plan_sha256 and expected_plan_sha256.strip() != actual_plan_sha:
+        raise BoardGuardError(
+            "PLAN_HASH_MISMATCH",
+            "待确认的 plan_sha256 与当前计划不匹配，请先向用户展示最新计划后再确认",
+            details={"expected": expected_plan_sha256.strip(), "actual": actual_plan_sha},
+        )
+
+    if current_baseline_manifest != plan["baseline_files"]:
+        raise BoardGuardError(
+            "BASELINE_CHANGED",
+            "原工程在计划生成后已发生变化，请重新读取工程并生成新计划后再确认",
+        )
+
+    operation = plan["operation"]
+    target = plan["target"]
+    if operation not in OPERATION_WHITELIST or target["field"] != OPERATION_WHITELIST[operation]["field"]:
+        raise BoardGuardError("UNSUPPORTED_OPERATION", f"计划中的操作 {operation} 或字段 {target['field']} 不在白名单内")
+
+    # 严格兼容 核心工具/独立验收.py 的 V1 验收契约格式。
+    contract = {
+        "version": 1,
+        "designator": target["designator"],
+        "field": target["field"],
+        "before": target["current_value"],
+        "after": target["new_value"],
+    }
+    contract_sha = canonical_sha256(contract)
+    confirmation = {
+        "status": "CONFIRMED_AND_FROZEN",
+        "confirmed_at": datetime.now(timezone.utc).isoformat(),
+        "confirmed_by": confirmed_by.strip(),
+        "confirmation_note": (note or "").strip(),
+        "plan_sha256": actual_plan_sha,
+        "contract_sha256": contract_sha,
+        "frozen_operation": operation,
+        "project_path": plan["project_path"],
+        "baseline_files": plan["baseline_files"],
+        "frozen_target": target,
+        "allowed_scope": plan["allowed_scope"],
+    }
+    return contract, confirmation
+
+
+def verify_frozen_contract(plan, confirmation, contract, current_baseline_manifest):
+    """执行前核对：计划已确认、契约未被篡改、操作在白名单内、原工程仍匹配基线。"""
+    if not confirmation or confirmation.get("status") != "CONFIRMED_AND_FROZEN":
+        raise BoardGuardError("PLAN_NOT_CONFIRMED", "计划尚未经用户确认并冻结，禁止执行写入")
+
+    plan_sha = compute_plan_sha256(plan)
+    if plan_sha != confirmation.get("plan_sha256"):
+        raise BoardGuardError("PLAN_TAMPERED", "冻结确认记录与当前计划不一致")
+
+    contract_sha = canonical_sha256(contract)
+    if contract_sha != confirmation.get("contract_sha256"):
+        raise BoardGuardError("CONTRACT_TAMPERED", "冻结的验收契约文件已被修改")
+
+    operation = confirmation.get("frozen_operation")
+    if operation not in OPERATION_WHITELIST:
+        raise BoardGuardError("UNSUPPORTED_OPERATION", f"冻结操作 {operation} 不在白名单内")
+    expected_field = OPERATION_WHITELIST[operation]["field"]
+    if contract.get("field") != expected_field or confirmation["frozen_target"].get("field") != expected_field:
+        raise BoardGuardError("UNSUPPORTED_WRITE_FIELD", f"冻结契约字段仅允许 {expected_field}")
+
+    if current_baseline_manifest != confirmation["baseline_files"]:
+        raise BoardGuardError(
+            "BASELINE_CHANGED",
+            "执行前核对发现原工程文件已变化，与确认时的基线指纹不匹配，已中止执行",
+        )
