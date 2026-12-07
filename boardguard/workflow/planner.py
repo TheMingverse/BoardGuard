@@ -490,7 +490,7 @@ def run_desktop_planning(
                     operation="update_schematic_description",
                 )
                 plan = plan_out["plan"]
-                tool_payload = {
+                local_result = {
                     "ok": True,
                     "status": "PENDING_CONFIRMATION",
                     "plan_sha256": plan["plan_sha256"],
@@ -501,7 +501,7 @@ def run_desktop_planning(
                     "name": tool_name,
                     "arguments": {"new_value": new_value},
                     "ok": True,
-                    "result_sent_to_model": tool_payload,
+                    "local_result": local_result,
                 }
                 _notify(on_progress, "awaiting_confirmation", "等待确认")
                 return _persist_exchange_and_summary(

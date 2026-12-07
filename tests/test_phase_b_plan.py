@@ -261,17 +261,48 @@ class PhaseBPlannerFakeModelTests(unittest.TestCase):
             self.assertFalse((task_dir / "05_execution.json").exists())
             self.assertFalse((task_dir / "05_candidate_copy").exists())
 
-            # 验证发给模型的消息中没有泄露本地工程路径，且按序拼接 tool_call_id。
+            # 验证发给模型的消息中没有泄露本地工程路径，严格保持 3 次模型请求，且按序拼接 tool_call_id。
+            self.assertEqual(len(fake.seen_requests), 3)
             all_sent_text = json.dumps(fake.seen_requests, ensure_ascii=False)
             self.assertNotIn(str(project), all_sent_text)
             self.assertEqual(fake.seen_requests[1]["messages"][-1]["role"], "tool")
             self.assertEqual(fake.seen_requests[1]["messages"][-1]["tool_call_id"], "call_find")
+            self.assertEqual(fake.seen_requests[2]["messages"][-1]["role"], "tool")
             self.assertEqual(fake.seen_requests[2]["messages"][-1]["tool_call_id"], "call_attr")
 
-            # 验证脱敏往返记录完整保留了响应 ID、模型标识与三轮工具记录。
+            # 验证脱敏往返记录：前两轮有 result_sent_to_model 且与下一轮请求一致；第三轮只有 local_result 且无第四次请求。
             exchange = json.loads((task_dir / "03_model_exchange.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(exchange["rounds"]), 3)
             self.assertEqual([r["response_id"] for r in exchange["rounds"]], ["resp-1", "resp-2", "resp-3"])
-            self.assertEqual([r["executed_tool"]["name"] for r in exchange["rounds"]], ["find_component", "get_attribute", "propose_description"])
+            self.assertEqual(
+                [r["executed_tool"]["name"] for r in exchange["rounds"]],
+                ["find_component", "get_attribute", "propose_description"],
+            )
+
+            r1_exec = exchange["rounds"][0]["executed_tool"]
+            r2_exec = exchange["rounds"][1]["executed_tool"]
+            r3_exec = exchange["rounds"][2]["executed_tool"]
+
+            self.assertIn("result_sent_to_model", r1_exec)
+            self.assertNotIn("local_result", r1_exec)
+            self.assertEqual(json.loads(fake.seen_requests[1]["messages"][-1]["content"]), r1_exec["result_sent_to_model"])
+
+            self.assertIn("result_sent_to_model", r2_exec)
+            self.assertNotIn("local_result", r2_exec)
+            self.assertEqual(json.loads(fake.seen_requests[2]["messages"][-1]["content"]), r2_exec["result_sent_to_model"])
+
+            self.assertIn("local_result", r3_exec)
+            self.assertNotIn("result_sent_to_model", r3_exec)
+            self.assertEqual(
+                r3_exec["local_result"],
+                {
+                    "ok": True,
+                    "status": "PENDING_CONFIRMATION",
+                    "plan_sha256": summary["plan"]["plan_sha256"],
+                    "designator": "R2",
+                    "field": "Description",
+                },
+            )
             self.assertIn("awaiting_confirmation", [s for s, _ in stages])
 
     def test_fake_model_skips_first_step_rejected_without_plan_or_cli(self):
@@ -518,6 +549,127 @@ class PhaseBPlannerFakeModelTests(unittest.TestCase):
                 self.assertEqual(app.old_value_text.get("1.0", tk.END).strip(), "")
                 self.assertEqual(app.new_value_text.get("1.0", tk.END).strip(), "")
                 self.assertEqual(str(app.generate_btn.cget("state")), "normal")
+            finally:
+                root.destroy()
+
+    def test_small_window_920x668_scrollable_plan_and_reset_to_top(self):
+        from tkinter import font as tkfont
+
+        with TemporaryDirectory(prefix="BoardGuard-B阶段小窗口-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            eprj = project / "demo.eprj3"
+            task_dir = tmp_dir / "ui-small-task"
+
+            multiline_new = (
+                "第二个电阻说明；第一行：功率62.5mW，精度±1%，温度系数±100ppm/℃。\n"
+                "第二行：用于核对小窗口下的多行中文自动换行与完整阅读体验。\n"
+                "第三行：超出三行高度的内容可以在文本框内部继续垂直滚动。\n"
+                "第四行：末尾追加 [B阶段小窗口计划测试]。"
+            )
+
+            def _mock_planner(*, project_input, user_task, api_key, env, cli, on_progress):
+                fake = FakeModelClient(
+                    [
+                        _tool_response("c1", "find_component", {"designator": "R2"}),
+                        _tool_response("c2", "get_attribute", {"component_id": "comp-r2-a", "field": "Description"}),
+                        _tool_response("c3", "propose_description", {"new_value": multiline_new}),
+                    ]
+                )
+                return run_desktop_planning(
+                    project_input=project_input,
+                    user_task=user_task,
+                    model_client=fake,
+                    task_dir=task_dir if not task_dir.exists() else tmp_dir / "ui-small-task-2",
+                    use_eda_probe=False,
+                    on_progress=on_progress,
+                )
+
+            root = tk.Tk()
+            # 需真实映射窗口让 Windows 按 920x668 计算控件几何，透明显示避免干扰桌面。
+            try:
+                root.attributes("-alpha", 0.0)
+            except tk.TclError:
+                pass
+            try:
+                app = BoardGuardDesktopApp(
+                    root,
+                    initial_project=str(eprj),
+                    initial_task="只在原理图 R2 说明末尾追加多行中文备注。",
+                    planner_fn=_mock_planner,
+                    env={},
+                )
+                root.geometry("920x668")
+                root.update_idletasks()
+                root.update()
+                self.assertEqual(root.winfo_width(), 920)
+                self.assertEqual(root.winfo_height(), 668)
+
+                self.assertTrue(app.start_planning())
+                deadline = time.time() + 5.0
+                while app._running and time.time() < deadline:
+                    root.update()
+                    time.sleep(0.02)
+                root.update_idletasks()
+                root.update()
+
+                text_font = tkfont.Font(font=app.old_value_text.cget("font"))
+                min_three_lines = text_font.metrics("linespace") * 3
+
+                # 三个只读文字框各自保持至少三行显示高度，不被小窗口压扁。
+                self.assertGreaterEqual(app.old_value_text.winfo_height(), min_three_lines)
+                self.assertGreaterEqual(app.new_value_text.winfo_height(), min_three_lines)
+                self.assertGreaterEqual(app.scope_text.winfo_height(), min_three_lines)
+
+                # 顶部「等待确认」和底部「打开目录」均在 920x668 窗口可见范围内，且按钮可点击。
+                win_y = root.winfo_rooty()
+                win_h = root.winfo_height()
+                badge_top = app.plan_status_badge.winfo_rooty() - win_y
+                badge_bottom = badge_top + app.plan_status_badge.winfo_height()
+                btn_bottom = (app.open_dir_btn.winfo_rooty() - win_y) + app.open_dir_btn.winfo_height()
+                self.assertEqual(app.plan_status_var.get(), "等待确认")
+                self.assertGreaterEqual(badge_top, 0)
+                self.assertLessEqual(badge_bottom, win_h)
+                self.assertLessEqual(btn_bottom, win_h)
+                self.assertEqual(str(app.open_dir_btn.cget("state")), "normal")
+
+                # 小窗口下正文区支持垂直滚动，且长内容文本框自身也可继续滚动。
+                canvas_top, canvas_bottom = app.plan_body_canvas.yview()
+                self.assertEqual(canvas_top, 0.0)
+                self.assertLess(canvas_bottom, 1.0)
+                app.plan_body_canvas.yview_moveto(1.0)
+                root.update_idletasks()
+                self.assertGreater(app.plan_body_canvas.yview()[0], 0.0)
+
+                _, new_text_bottom = app.new_value_text.yview()
+                self.assertLess(new_text_bottom, 1.0)
+                app.new_value_text.yview_moveto(1.0)
+                root.update_idletasks()
+                self.assertGreater(app.new_value_text.yview()[0], 0.0)
+
+                # 生成新计划时应自动滚回正文顶部。
+                self.assertTrue(app.start_planning())
+                deadline = time.time() + 5.0
+                while app._running and time.time() < deadline:
+                    root.update()
+                    time.sleep(0.02)
+                root.update_idletasks()
+                root.update()
+                self.assertEqual(app.plan_body_canvas.yview()[0], 0.0)
+                self.assertEqual(app.new_value_text.yview()[0], 0.0)
+
+                # 恢复默认窗口尺寸后，仍能完整显示三个文字框和底部目录按钮。
+                app._fit_window_geometry()
+                root.update_idletasks()
+                root.update()
+                win_y = root.winfo_rooty()
+                win_h = root.winfo_height()
+                btn_bottom_default = (app.open_dir_btn.winfo_rooty() - win_y) + app.open_dir_btn.winfo_height()
+                self.assertLessEqual(btn_bottom_default, win_h)
+                self.assertEqual(app.plan_body_canvas.yview(), (0.0, 1.0))
+                self.assertGreaterEqual(app.old_value_text.winfo_height(), min_three_lines)
+                self.assertGreaterEqual(app.new_value_text.winfo_height(), min_three_lines)
+                self.assertGreaterEqual(app.scope_text.winfo_height(), min_three_lines)
             finally:
                 root.destroy()
 

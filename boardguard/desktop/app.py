@@ -82,14 +82,18 @@ class BoardGuardDesktopApp:
 
     def _fit_window_geometry(self):
         self.root.update_idletasks()
+        body_req_h = self.plan_body_frame.winfo_reqheight()
+        base_req_w = self.root.winfo_reqwidth()
+        base_req_h = self.root.winfo_reqheight()
         screen_w = max(800, self.root.winfo_screenwidth())
         screen_h = max(600, self.root.winfo_screenheight())
-        req_w = self.root.winfo_reqwidth()
-        req_h = self.root.winfo_reqheight()
-        width = min(max(920, req_w + 24), screen_w - 80)
-        height = min(max(760, req_h + 24), screen_h - 100)
+        # Canvas 自身请求高度保持极小（height=1），默认窗口高度按正文完整展示所需高度计算；
+        # 当用户把窗口拉矮（例如 920x668）时，外层滚动区域会平滑收缩并保持底部按钮可见。
+        width = min(max(960, base_req_w + 24), screen_w - 80)
+        height = min(max(780, base_req_h + body_req_h + 16), screen_h - 100)
         self.root.geometry(f"{width}x{height}")
-        self.root.minsize(min(760, width), min(640, height))
+        self.root.minsize(min(760, width), min(560, height))
+        self._sync_plan_scrollregion()
 
     def _setup_styles(self):
         style = ttk.Style(self.root)
@@ -99,83 +103,72 @@ class BoardGuardDesktopApp:
             pass
         base_font = ("Microsoft YaHei UI", 10)
         bold_font = ("Microsoft YaHei UI", 10, "bold")
-        title_font = ("Microsoft YaHei UI", 13, "bold")
         style.configure(".", font=base_font)
         style.configure("App.TFrame", background="#F5F7FA")
-        style.configure("HeaderTitle.TLabel", font=title_font, background="#F5F7FA", foreground="#111827")
-        style.configure("HeaderSub.TLabel", font=("Microsoft YaHei UI", 9), background="#F5F7FA", foreground="#4B5563")
-        style.configure("Card.TLabelframe", background="#FFFFFF", padding=(12, 8))
+        style.configure("Card.TLabelframe", background="#FFFFFF", padding=(10, 6))
         style.configure("Card.TLabelframe.Label", font=bold_font, background="#F5F7FA", foreground="#1F2937")
         style.configure("CardInner.TFrame", background="#FFFFFF")
         style.configure("FieldLabel.TLabel", font=bold_font, background="#FFFFFF", foreground="#374151")
         style.configure("ValueText.TLabel", font=base_font, background="#FFFFFF", foreground="#111827")
         style.configure("Hint.TLabel", font=("Microsoft YaHei UI", 9), background="#FFFFFF", foreground="#6B7280")
-        style.configure("Primary.TButton", font=bold_font, padding=(14, 6))
+        style.configure("Primary.TButton", font=bold_font, padding=(12, 4))
 
     def _build_layout(self, *, initial_task):
-        outer = ttk.Frame(self.root, style="App.TFrame", padding=(16, 12))
+        outer = ttk.Frame(self.root, style="App.TFrame", padding=(12, 8))
         outer.pack(fill=tk.BOTH, expand=True)
         outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(4, weight=1)
+        outer.rowconfigure(3, weight=1)
 
-        # 顶部说明
-        header = ttk.Frame(outer, style="App.TFrame")
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        ttk.Label(header, text="BoardGuard · AI 受控改版工作台", style="HeaderTitle.TLabel").pack(anchor="w")
-        ttk.Label(
-            header,
-            text="首版支持本地单板单页 .eprj3 工程的原理图 Description 说明字段；本轮仅生成待确认计划，不执行写入。",
-            style="HeaderSub.TLabel",
-        ).pack(anchor="w", pady=(2, 0))
-
-        # 1. 模型区域
+        # 1. 模型区域（紧凑单行展示模型与密码框，给小窗口留出充足的计划正文空间）
         model_frame = ttk.LabelFrame(outer, text="1. 模型", style="Card.TLabelframe")
-        model_frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
-        model_frame.columnconfigure(1, weight=1)
+        model_frame.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        model_frame.columnconfigure(3, weight=1)
 
-        ttk.Label(model_frame, text="模型服务：", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
+        ttk.Label(model_frame, text="服务：", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 4), pady=2)
         ttk.Label(model_frame, text=f"DeepSeek · {DEEPSEEK_MODEL}", style="ValueText.TLabel").grid(
-            row=0, column=1, sticky="w", pady=3
+            row=0, column=1, sticky="w", padx=(0, 16), pady=2
         )
-
-        ttk.Label(model_frame, text="API 凭证：", style="FieldLabel.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
+        ttk.Label(model_frame, text="API 凭证：", style="FieldLabel.TLabel").grid(row=0, column=2, sticky="w", padx=(0, 4), pady=2)
         self.api_key_entry = ttk.Entry(model_frame, textvariable=self.api_key_var, show="*")
-        self.api_key_entry.grid(row=1, column=1, sticky="ew", pady=3)
+        self.api_key_entry.grid(row=0, column=3, sticky="ew", pady=2)
 
         has_env_key = bool(str(self.env.get(API_KEY_ENV_NAME, "")).strip())
         env_hint = (
-            f"已检测到本机环境变量 {API_KEY_ENV_NAME}（上方留空时自动使用）；凭证仅在本次运行内存中使用，绝不写入日志或配置。"
+            f"已检测到环境变量 {API_KEY_ENV_NAME}（留空自动使用）；凭证仅在本次运行内存中使用，不落盘。"
             if has_env_key
-            else f"优先使用上方输入的凭证，留空时读取环境变量 {API_KEY_ENV_NAME}（当前未检测到）；凭证仅在本次运行中使用。"
+            else f"优先使用窗口凭证，留空读环境变量 {API_KEY_ENV_NAME}（未检测到）；凭证仅在本次运行使用。"
         )
-        ttk.Label(model_frame, text=env_hint, style="Hint.TLabel", wraplength=760).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(2, 0)
+        self.env_hint_label = ttk.Label(model_frame, text=env_hint, style="Hint.TLabel", wraplength=820)
+        self.env_hint_label.grid(row=1, column=0, columnspan=4, sticky="w", pady=(1, 0))
+        model_frame.bind(
+            "<Configure>",
+            lambda event: self.env_hint_label.configure(wraplength=max(320, event.width - 28)),
         )
 
         # 2. 工程与需求区域
         input_frame = ttk.LabelFrame(outer, text="2. 工程与需求", style="Card.TLabelframe")
-        input_frame.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        input_frame.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         input_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(input_frame, text="工程文件：", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Label(input_frame, text="工程文件：", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
         self.project_entry = ttk.Entry(input_frame, textvariable=self.project_var)
-        self.project_entry.grid(row=0, column=1, sticky="ew", pady=4)
+        self.project_entry.grid(row=0, column=1, sticky="ew", pady=2)
         self.browse_btn = ttk.Button(input_frame, text="选择 .eprj3...", command=self._choose_project_file)
-        self.browse_btn.grid(row=0, column=2, sticky="e", padx=(8, 0), pady=4)
+        self.browse_btn.grid(row=0, column=2, sticky="e", padx=(8, 0), pady=2)
 
-        ttk.Label(input_frame, text="改版要求：", style="FieldLabel.TLabel").grid(row=1, column=0, sticky="nw", padx=(0, 8), pady=4)
+        ttk.Label(input_frame, text="改版要求：", style="FieldLabel.TLabel").grid(row=1, column=0, sticky="nw", padx=(0, 8), pady=2)
         self.task_text = tk.Text(
             input_frame,
-            width=56,
-            height=3,
+            width=54,
+            height=2,
             wrap=tk.WORD,
             font=("Microsoft YaHei UI", 10),
             relief=tk.SOLID,
             borderwidth=1,
             padx=6,
-            pady=4,
+            pady=3,
         )
-        self.task_text.grid(row=1, column=1, sticky="ew", pady=4)
+        self.task_text.grid(row=1, column=1, sticky="ew", pady=2)
         if initial_task:
             self.task_text.insert("1.0", initial_task)
 
@@ -185,11 +178,11 @@ class BoardGuardDesktopApp:
             style="Primary.TButton",
             command=self.start_planning,
         )
-        self.generate_btn.grid(row=1, column=2, sticky="ns", padx=(8, 0), pady=4)
+        self.generate_btn.grid(row=1, column=2, sticky="ns", padx=(8, 0), pady=2)
 
         # 3. 当前进度区域
         progress_frame = ttk.LabelFrame(outer, text="3. 当前进度", style="Card.TLabelframe")
-        progress_frame.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        progress_frame.grid(row=2, column=0, sticky="ew", pady=(0, 6))
         progress_frame.columnconfigure(1, weight=1)
 
         self.stage_badge = tk.Label(
@@ -199,9 +192,9 @@ class BoardGuardDesktopApp:
             fg="#FFFFFF",
             bg="#4B5563",
             padx=10,
-            pady=3,
+            pady=2,
         )
-        self.stage_badge.grid(row=0, column=0, sticky="w", padx=(0, 10), pady=2)
+        self.stage_badge.grid(row=0, column=0, sticky="w", padx=(0, 10), pady=1)
 
         self.progress_label = ttk.Label(
             progress_frame,
@@ -209,21 +202,23 @@ class BoardGuardDesktopApp:
             style="ValueText.TLabel",
             wraplength=700,
         )
-        self.progress_label.grid(row=0, column=1, sticky="w", pady=2)
+        self.progress_label.grid(row=0, column=1, sticky="w", pady=1)
+        progress_frame.bind(
+            "<Configure>",
+            lambda event: self.progress_label.configure(wraplength=max(260, event.width - 140)),
+        )
 
         self.progress_bar = ttk.Progressbar(progress_frame, mode="indeterminate")
-        self.progress_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.progress_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
 
-        # 4. 修改计划区域
+        # 4. 修改计划区域：顶部状态栏和底部证据目录固定，中间正文放入可垂直滚动区域。
         plan_frame = ttk.LabelFrame(outer, text="4. 修改计划", style="Card.TLabelframe")
-        plan_frame.grid(row=4, column=0, sticky="nsew")
-        plan_frame.columnconfigure(1, weight=1)
-        plan_frame.rowconfigure(2, weight=1)
-        plan_frame.rowconfigure(3, weight=1)
-        plan_frame.rowconfigure(4, weight=1)
+        plan_frame.grid(row=3, column=0, sticky="nsew")
+        plan_frame.columnconfigure(0, weight=1)
+        plan_frame.rowconfigure(1, weight=1)
 
         summary_row = ttk.Frame(plan_frame, style="CardInner.TFrame")
-        summary_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        summary_row.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         ttk.Label(summary_row, text="状态：", style="FieldLabel.TLabel").pack(side=tk.LEFT)
         self.plan_status_badge = tk.Label(
             summary_row,
@@ -240,23 +235,71 @@ class BoardGuardDesktopApp:
         ttk.Label(summary_row, text="字段：", style="FieldLabel.TLabel").pack(side=tk.LEFT)
         ttk.Label(summary_row, textvariable=self.plan_field_var, style="ValueText.TLabel").pack(side=tk.LEFT, padx=(2, 16))
 
-        ttk.Label(plan_frame, text="对象标识：", style="FieldLabel.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=2)
-        ttk.Label(plan_frame, textvariable=self.plan_meta_var, style="Hint.TLabel").grid(row=1, column=1, sticky="w", pady=2)
+        # 可滚动正文容器：Canvas height=1 确保小窗口下由外层滚动承接，绝不挤出底部证据目录，也不压缩内部文本框高度。
+        scroll_container = ttk.Frame(plan_frame, style="CardInner.TFrame")
+        scroll_container.grid(row=1, column=0, sticky="nsew")
+        scroll_container.columnconfigure(0, weight=1)
+        scroll_container.rowconfigure(0, weight=1)
 
-        ttk.Label(plan_frame, text="旧值：", style="FieldLabel.TLabel").grid(row=2, column=0, sticky="nw", padx=(0, 8), pady=4)
-        self.old_value_text = self._make_readonly_text(plan_frame, height=3)
-        self.old_value_text.grid(row=2, column=1, sticky="nsew", pady=4)
+        self.plan_body_canvas = tk.Canvas(
+            scroll_container,
+            bg="#FFFFFF",
+            height=1,
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        self.plan_body_scrollbar = ttk.Scrollbar(
+            scroll_container,
+            orient=tk.VERTICAL,
+            command=self.plan_body_canvas.yview,
+        )
+        self.plan_body_canvas.configure(yscrollcommand=self.plan_body_scrollbar.set)
+        self.plan_body_canvas.grid(row=0, column=0, sticky="nsew")
+        self.plan_body_scrollbar.grid(row=0, column=1, sticky="ns")
 
-        ttk.Label(plan_frame, text="拟改值：", style="FieldLabel.TLabel").grid(row=3, column=0, sticky="nw", padx=(0, 8), pady=4)
-        self.new_value_text = self._make_readonly_text(plan_frame, height=3)
-        self.new_value_text.grid(row=3, column=1, sticky="nsew", pady=4)
+        self.plan_body_frame = ttk.Frame(self.plan_body_canvas, style="CardInner.TFrame", padding=(0, 2, 6, 4))
+        self.plan_body_frame.columnconfigure(1, weight=1)
+        self._plan_body_window = self.plan_body_canvas.create_window(
+            (0, 0),
+            window=self.plan_body_frame,
+            anchor="nw",
+        )
+        self.plan_body_frame.bind("<Configure>", self._sync_plan_scrollregion)
+        self.plan_body_canvas.bind("<Configure>", self._on_plan_canvas_configure)
 
-        ttk.Label(plan_frame, text="允许范围：", style="FieldLabel.TLabel").grid(row=4, column=0, sticky="nw", padx=(0, 8), pady=4)
-        self.scope_text = self._make_readonly_text(plan_frame, height=3)
-        self.scope_text.grid(row=4, column=1, sticky="nsew", pady=4)
+        meta_label = ttk.Label(self.plan_body_frame, text="对象标识：", style="FieldLabel.TLabel")
+        meta_label.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
+        self.plan_meta_label = ttk.Label(self.plan_body_frame, textvariable=self.plan_meta_var, style="Hint.TLabel", wraplength=640)
+        self.plan_meta_label.grid(row=0, column=1, sticky="w", pady=2)
+
+        old_label = ttk.Label(self.plan_body_frame, text="旧值：", style="FieldLabel.TLabel")
+        old_label.grid(row=1, column=0, sticky="nw", padx=(0, 8), pady=3)
+        old_box, self.old_value_text = self._make_readonly_text(self.plan_body_frame, height=3)
+        old_box.grid(row=1, column=1, sticky="ew", pady=3)
+
+        new_label = ttk.Label(self.plan_body_frame, text="拟改值：", style="FieldLabel.TLabel")
+        new_label.grid(row=2, column=0, sticky="nw", padx=(0, 8), pady=3)
+        new_box, self.new_value_text = self._make_readonly_text(self.plan_body_frame, height=3)
+        new_box.grid(row=2, column=1, sticky="ew", pady=3)
+
+        scope_label = ttk.Label(self.plan_body_frame, text="允许范围：", style="FieldLabel.TLabel")
+        scope_label.grid(row=3, column=0, sticky="nw", padx=(0, 8), pady=3)
+        scope_box, self.scope_text = self._make_readonly_text(self.plan_body_frame, height=3)
+        scope_box.grid(row=3, column=1, sticky="ew", pady=3)
+
+        for widget in (
+            self.plan_body_canvas,
+            self.plan_body_frame,
+            meta_label,
+            self.plan_meta_label,
+            old_label,
+            new_label,
+            scope_label,
+        ):
+            widget.bind("<MouseWheel>", self._on_plan_canvas_mousewheel)
 
         ev_row = ttk.Frame(plan_frame, style="CardInner.TFrame")
-        ev_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ev_row.grid(row=2, column=0, sticky="ew", pady=(6, 0))
         ev_row.columnconfigure(1, weight=1)
         ttk.Label(ev_row, text="证据目录：", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8))
         self.evidence_entry = ttk.Entry(ev_row, textvariable=self.evidence_dir_var, state="readonly")
@@ -264,10 +307,48 @@ class BoardGuardDesktopApp:
         self.open_dir_btn = ttk.Button(ev_row, text="打开目录", command=self._open_evidence_dir, state=tk.DISABLED)
         self.open_dir_btn.grid(row=0, column=2, sticky="e", padx=(8, 0))
 
+    def _sync_plan_scrollregion(self, _event=None):
+        bbox = self.plan_body_canvas.bbox("all")
+        if bbox is not None:
+            self.plan_body_canvas.configure(scrollregion=bbox)
+
+    def _on_plan_canvas_configure(self, event):
+        self.plan_body_canvas.itemconfigure(self._plan_body_window, width=event.width)
+        self.plan_meta_label.configure(wraplength=max(260, event.width - 110))
+        self._sync_plan_scrollregion()
+
+    def _on_plan_canvas_mousewheel(self, event):
+        if event.delta == 0:
+            return
+        step = -1 if event.delta > 0 else 1
+        self.plan_body_canvas.yview_scroll(step, "units")
+        return "break"
+
+    def _on_readonly_text_mousewheel(self, widget, event):
+        if event.delta == 0:
+            return
+        first, last = widget.yview()
+        scrolling_up = event.delta > 0
+        # 文本框内部还有可滚动内容时由文本框自身滚动，否则交由外层计划正文滚动。
+        if (scrolling_up and first > 0.0) or (not scrolling_up and last < 1.0):
+            widget.yview_scroll(-1 if scrolling_up else 1, "units")
+            return "break"
+        return self._on_plan_canvas_mousewheel(event)
+
+    def scroll_plan_to_top(self):
+        """将计划正文与各只读文字框滚回顶部。"""
+        self._sync_plan_scrollregion()
+        self.plan_body_canvas.yview_moveto(0.0)
+        for widget in (self.old_value_text, self.new_value_text, self.scope_text):
+            widget.yview_moveto(0.0)
+
     def _make_readonly_text(self, parent, height):
+        container = ttk.Frame(parent, style="CardInner.TFrame")
+        container.columnconfigure(0, weight=1)
+        container.rowconfigure(0, weight=1)
         widget = tk.Text(
-            parent,
-            width=56,
+            container,
+            width=54,
             height=height,
             wrap=tk.WORD,
             font=("Microsoft YaHei UI", 10),
@@ -279,7 +360,12 @@ class BoardGuardDesktopApp:
             pady=4,
             state=tk.DISABLED,
         )
-        return widget
+        scrollbar = ttk.Scrollbar(container, orient=tk.VERTICAL, command=widget.yview)
+        widget.configure(yscrollcommand=scrollbar.set)
+        widget.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        widget.bind("<MouseWheel>", lambda event, w=widget: self._on_readonly_text_mousewheel(w, event))
+        return container, widget
 
     @staticmethod
     def _set_text(widget, text):
@@ -319,6 +405,7 @@ class BoardGuardDesktopApp:
         self._set_text(self.new_value_text, "")
         self._set_text(self.scope_text, "")
         self.open_dir_btn.configure(state=tk.DISABLED)
+        self.scroll_plan_to_top()
 
     def _set_controls_busy(self, busy):
         self._running = busy
@@ -450,6 +537,8 @@ class BoardGuardDesktopApp:
             self.evidence_dir_var.set(task_dir)
             if task_dir and Path(task_dir).is_dir():
                 self.open_dir_btn.configure(state=tk.NORMAL)
+            self.root.update_idletasks()
+            self.scroll_plan_to_top()
             return
 
         if status == "NEEDS_CLARIFICATION":
