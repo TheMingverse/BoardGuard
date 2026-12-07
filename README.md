@@ -57,12 +57,27 @@ python -B -X utf8 -m boardguard execute-and-verify --task-dir "<task_dir>"
 ### 单元测试与真实编辑器集成测试
 
 ```powershell
-# 离线单元测试（查询异常、未确认拦截、基线变化拦截、白名单门禁）
+# A 阶段离线单元测试（查询异常、未确认拦截、基线变化拦截、白名单门禁）
 python -B -X utf8 -m unittest tests/test_phase_a_unit.py -v
+
+# B 阶段第一步离线测试（假模型多轮工具编排、负例拦截与桌面窗口状态）
+python -B -X utf8 -m unittest tests/test_phase_b_plan.py -v
 
 # 真实嘉立创EDA 端到端集成测试（在公开电子徽章样例的独立副本上修改非 U2 器件）
 python -B -X utf8 tests/test_phase_a_integration.py
 ```
+
+## B 阶段第一步：Windows 桌面规划窗口
+
+桌面单窗口基于 Python `Tkinter/ttk`，通过 DeepSeek（`deepseek-flash`，非流式，关闭思考模式）多轮工具调用驱动本地两步查询，并在窗口展示待确认计划（本轮仅生成待确认计划，不执行确认与写入）。
+
+```powershell
+python -B -X utf8 -m boardguard.desktop
+```
+
+- **模型凭证**：在窗口密码框输入 DeepSeek API Key，或预先设置本机环境变量 `DEEPSEEK_API_KEY`（窗口输入优先；凭证仅在本次运行内存中使用，不写入日志与配置）。
+- **操作流程**：选择本地 `.eprj3` 工程文件、输入中文改版要求、点击「生成计划」。任务在后台执行，依次显示连接模型、查找器件、读取说明、等待确认。
+- **证据位置**：每次运行在 `阶段零技术验证/运行归档/B阶段计划-<时间戳>/` 下保存查询记录、`03_plan.json`、`03_model_exchange.json`（脱敏模型往返记录）和 `03_desktop_plan_summary.json`。
 
 ## 公开样例复跑
 
