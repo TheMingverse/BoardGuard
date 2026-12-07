@@ -19,6 +19,8 @@ BoardGuard 是面向嘉立创EDA工程的 AI 受控改版工具，核心是可�
 
 首版受控写入仅支持本地单板单页 `.eprj3` 工程的原理图器件实例说明字段 `Description`（白名单操作 `update_schematic_description`）。工具包 `boardguard/` 供 Codex Skill 与后续 B 桌面版共用。
 
+**T7-A 已通过。** 新 Codex 会话使用 `gpt-6.2-sol`，在用户确认后为公开电子徽章工程的 C1 说明追加备注。嘉立创保存副本，重开后独立验收通过。[T7-A 实测记录](项目文档/技术调研报告.md#t7-a-实测记录)
+
 ### Skill 安装与运行（Codex）
 
 1. 将仓库中的 [skills/boardguard](skills/boardguard/SKILL.md) 复制到 Codex 技能目录：
