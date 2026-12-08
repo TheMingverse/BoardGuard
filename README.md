@@ -77,7 +77,7 @@ python -B -X utf8 tests/test_phase_b2_integration.py
 
 桌面单窗口基于 Python `Tkinter/ttk`，通过 DeepSeek（`deepseek-flash`，非流式，关闭思考模式）驱动两步只读查询并生成待确认计划；用户点击「确认执行」后，由本地白名单调用嘉立创EDA修改独立副本、保存并独立重开验收，通过后复核候选指纹再打开候选工程。
 
-**B 阶段第一步已通过真实服务验收。** Windows 窗口通过 DeepSeek API 查询公开电子徽章工程中的 R2，用嘉立创EDA读回原说明，生成准确的追加计划并停在「等待确认」，样例原件 5 个文件指纹一致。**B2 确认执行与独立验收已完成实现与模拟模型联调，T7-B 真实会话验收待执行。**
+**T7-B 已通过。** 在一个新建的 Windows 桌面任务中，`deepseek-flash` 动态查询公开电子徽章工程的 R3 并生成说明修改计划。用户确认后，嘉立创EDA 保存工程副本，独立验收重开核对通过，原件 5 个文件指纹一致。通过验收的副本已在嘉立创EDA 窗口打开。[T7-B 实测记录](项目文档/技术调研报告.md#t7-b-实测记录)
 
 ```powershell
 python -B -X utf8 -m boardguard.desktop
