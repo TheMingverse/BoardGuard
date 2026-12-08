@@ -12,6 +12,10 @@ from boardguard.workflow.planner import (
     resolve_project_directory,
     run_desktop_planning,
 )
+from boardguard.workflow.review import (
+    format_standalone_review_result,
+    run_standalone_review,
+)
 from boardguard.workflow.session import (
     confirm_plan_step,
     create_plan_step,
@@ -29,6 +33,7 @@ __all__ = [
     "create_plan_step",
     "execute_and_verify_step",
     "find_component_step",
+    "format_standalone_review_result",
     "format_verification_result_text",
     "get_attribute_step",
     "get_task_status",
@@ -37,5 +42,6 @@ __all__ = [
     "resolve_project_directory",
     "run_desktop_confirm_and_execute",
     "run_desktop_planning",
+    "run_standalone_review",
     "verify_and_open_candidate",
 ]

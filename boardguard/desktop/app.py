@@ -19,6 +19,7 @@ from boardguard.adapters.deepseek import API_KEY_ENV_NAME, DEEPSEEK_MODEL
 from boardguard.adapters.easyeda import open_project_in_gui
 from boardguard.core.errors import BoardGuardError
 from boardguard.core.project import compute_manifest
+from boardguard.desktop.review_dialog import StandaloneReviewDialog, show_json_report_window
 from boardguard.workflow.desktop_actions import (
     format_verification_result_text,
     is_candidate_delivery_eligible,
@@ -26,6 +27,7 @@ from boardguard.workflow.desktop_actions import (
     verify_and_open_candidate,
 )
 from boardguard.workflow.planner import run_desktop_planning
+from boardguard.workflow.review import run_standalone_review
 
 STAGE_LABELS = {
     "idle": ("空闲", "#4B5563"),
@@ -76,6 +78,7 @@ class BoardGuardDesktopApp:
         confirm_execute_fn=run_desktop_confirm_and_execute,
         open_candidate_fn=open_project_in_gui,
         open_report_fn=None,
+        review_fn=run_standalone_review,
         on_close_blocked=None,
         env=None,
     ):
@@ -85,6 +88,7 @@ class BoardGuardDesktopApp:
         self.confirm_execute_fn = confirm_execute_fn
         self.open_candidate_fn = open_candidate_fn
         self.open_report_fn = open_report_fn
+        self.review_fn = review_fn
         self.on_close_blocked = on_close_blocked
         self.env = os.environ if env is None else env
 
@@ -99,6 +103,7 @@ class BoardGuardDesktopApp:
         self._current_report_path = ""
         self._delivery_blocked = False
         self._report_window = None
+        self._review_dialog = None
         self._suppress_input_watch = False
 
         self.root.title("BoardGuard · 嘉立创EDA 工程 AI 受控改版与验收")
@@ -159,14 +164,31 @@ class BoardGuardDesktopApp:
         style.configure("Primary.TButton", font=bold_font, padding=(12, 4))
 
     def _build_layout(self, *, initial_task):
-        outer = ttk.Frame(self.root, style="App.TFrame", padding=(12, 8))
+        outer = ttk.Frame(self.root, style="App.TFrame", padding=(12, 6))
         outer.pack(fill=tk.BOTH, expand=True)
         outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(3, weight=1)
+        outer.rowconfigure(4, weight=1)
+
+        # 顶部快捷入口栏：提供独立「审查已有改版」入口（无需 DeepSeek 密钥），不改变下方 AI 改版操作流程。
+        top_bar = ttk.Frame(outer, style="App.TFrame")
+        top_bar.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(
+            top_bar,
+            text="AI 受控改版工作台",
+            font=("Microsoft YaHei UI", 10, "bold"),
+            background="#F5F7FA",
+            foreground="#1F2937",
+        ).pack(side=tk.LEFT)
+        self.open_review_btn = ttk.Button(
+            top_bar,
+            text="审查已有改版",
+            command=self.open_review_dialog,
+        )
+        self.open_review_btn.pack(side=tk.RIGHT)
 
         # 1. 模型区域
         model_frame = ttk.LabelFrame(outer, text="1. 模型", style="Card.TLabelframe")
-        model_frame.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        model_frame.grid(row=1, column=0, sticky="ew", pady=(0, 4))
         model_frame.columnconfigure(3, weight=1)
 
         ttk.Label(model_frame, text="服务：", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 4), pady=2)
@@ -192,7 +214,7 @@ class BoardGuardDesktopApp:
 
         # 2. 工程与需求区域
         input_frame = ttk.LabelFrame(outer, text="2. 工程与需求", style="Card.TLabelframe")
-        input_frame.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        input_frame.grid(row=2, column=0, sticky="ew", pady=(0, 4))
         input_frame.columnconfigure(1, weight=1)
 
         ttk.Label(input_frame, text="工程文件：", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
@@ -232,7 +254,7 @@ class BoardGuardDesktopApp:
 
         # 3. 当前进度区域
         progress_frame = ttk.LabelFrame(outer, text="3. 当前进度", style="Card.TLabelframe")
-        progress_frame.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        progress_frame.grid(row=3, column=0, sticky="ew", pady=(0, 4))
         progress_frame.columnconfigure(1, weight=1)
 
         self.stage_badge = tk.Label(
@@ -263,7 +285,7 @@ class BoardGuardDesktopApp:
 
         # 4. 修改计划与验收结果区域：顶部状态/确认栏与底部证据交付栏固定，中间正文可垂直滚动。
         plan_frame = ttk.LabelFrame(outer, text="4. 修改计划与验收结果", style="Card.TLabelframe")
-        plan_frame.grid(row=3, column=0, sticky="nsew")
+        plan_frame.grid(row=4, column=0, sticky="nsew")
         plan_frame.columnconfigure(0, weight=1)
         plan_frame.rowconfigure(1, weight=1)
 
@@ -521,46 +543,31 @@ class BoardGuardDesktopApp:
         self._show_report_dialog(Path(self._current_report_path))
         return True
 
-    def _show_report_dialog(self, report_path):
-        if self._report_window is not None:
+    def open_review_dialog(self, *, initial_baseline="", initial_candidate="", initial_rule=""):
+        """打开或置顶「审查已有改版」独立审查小窗口。"""
+        if self._review_dialog is not None:
             try:
-                if self._report_window.winfo_exists():
-                    self._report_window.destroy()
+                if self._review_dialog.window.winfo_exists():
+                    self._review_dialog.window.deiconify()
+                    self._review_dialog.window.lift()
+                    self._review_dialog.window.focus_force()
+                    return self._review_dialog
             except tk.TclError:
-                pass
-        win = tk.Toplevel(self.root)
-        self._report_window = win
-        win.title(f"独立验收报告 · {report_path.name}")
-        win.geometry("760x560")
-        win.configure(bg="#FFFFFF")
+                self._review_dialog = None
+        self._review_dialog = StandaloneReviewDialog(
+            self.root,
+            cli=self.cli,
+            review_fn=self.review_fn,
+            open_report_fn=self.open_report_fn,
+            on_close_blocked=self.on_close_blocked,
+            initial_baseline=initial_baseline,
+            initial_candidate=initial_candidate,
+            initial_rule=initial_rule,
+        )
+        return self._review_dialog
 
-        top = ttk.Frame(win, padding=(10, 8))
-        top.pack(fill=tk.X)
-        ttk.Label(top, text=str(report_path), style="Hint.TLabel").pack(side=tk.LEFT, fill=tk.X, expand=True)
-        if hasattr(os, "startfile"):
-            ttk.Button(top, text="用系统打开", command=lambda p=str(report_path): os.startfile(p)).pack(side=tk.RIGHT, padx=(8, 0))
-        ttk.Button(top, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
-
-        body = ttk.Frame(win, padding=(10, 0, 10, 10))
-        body.pack(fill=tk.BOTH, expand=True)
-        body.columnconfigure(0, weight=1)
-        body.rowconfigure(0, weight=1)
-
-        text = tk.Text(body, wrap=tk.NONE, font=("Consolas", 10), bg="#F9FAFB", fg="#111827")
-        ybar = ttk.Scrollbar(body, orient=tk.VERTICAL, command=text.yview)
-        xbar = ttk.Scrollbar(body, orient=tk.HORIZONTAL, command=text.xview)
-        text.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
-        text.grid(row=0, column=0, sticky="nsew")
-        ybar.grid(row=0, column=1, sticky="ns")
-        xbar.grid(row=1, column=0, sticky="ew")
-
-        try:
-            raw_text = report_path.read_text(encoding="utf-8")
-            formatted = json.dumps(json.loads(raw_text), ensure_ascii=False, indent=2)
-        except Exception:
-            formatted = report_path.read_text(encoding="utf-8", errors="replace")
-        text.insert("1.0", formatted)
-        text.configure(state=tk.DISABLED)
+    def _show_report_dialog(self, report_path):
+        self._report_window = show_json_report_window(self.root, report_path, self._report_window)
 
     def _on_close_request(self):
         """后台任务执行期间阻止关闭窗口，避免中断改图或验收证据写入。"""
