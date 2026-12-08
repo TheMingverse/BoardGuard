@@ -238,3 +238,55 @@ def run_independent_verifier(cli, baseline_dir, candidate_dir, contract_path, ou
         )
     report = read_json(report_path)
     return process.returncode, report, report_path
+
+
+def open_project_in_gui(cli, project_dir, evidence_dir=None):
+    """使用本机嘉立创EDA专业版 CLI 以可视窗口方式打开指定工程（--headless false）。"""
+    resolved_cli = resolve_cli(cli)
+    root = Path(project_dir).resolve()
+    if not root.is_dir():
+        raise BoardGuardError("CANDIDATE_PROJECT_INVALID", f"候选工程目录不存在：{root}", exit_code=2)
+    indices = sorted(root.glob("*.eprj3"))
+    if len(indices) != 1:
+        raise BoardGuardError(
+            "CANDIDATE_PROJECT_INVALID",
+            f"候选目录须包含且仅包含一个 .eprj3 文件，当前找到 {len(indices)} 个",
+            details={"candidate_path": str(root), "index_count": len(indices)},
+            exit_code=2,
+        )
+    eprj_path = indices[0]
+    command = [resolved_cli, "open", "--path", str(eprj_path), "--headless", "false"]
+    try:
+        process = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=95)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BoardGuardError("EDA_OPEN_FAILED", f"调用嘉立创打开候选工程失败：{exc}", exit_code=2) from exc
+
+    if evidence_dir is not None:
+        ev = Path(evidence_dir)
+        ev.mkdir(parents=True, exist_ok=True)
+        (ev / "open-candidate.json").write_text(process.stdout or "", encoding="utf-8")
+        (ev / "open-candidate.exit.txt").write_text(f"{process.returncode}\n{process.stderr or ''}", encoding="utf-8")
+
+    parsed = None
+    if (process.stdout or "").strip():
+        try:
+            parsed = json.loads(process.stdout)
+        except json.JSONDecodeError:
+            parsed = None
+
+    if process.returncode != 0 or (isinstance(parsed, dict) and parsed.get("ok") is False):
+        err_detail = parsed.get("error") if isinstance(parsed, dict) else (process.stderr or process.stdout or "").strip()
+        raise BoardGuardError(
+            "EDA_OPEN_FAILED",
+            f"嘉立创打开候选工程失败（退出码 {process.returncode}）" + (f"：{err_detail}" if err_detail else ""),
+            details={"exit_code": process.returncode, "eprj_path": str(eprj_path)},
+            exit_code=2,
+        )
+    return {
+        "ok": True,
+        "cli": resolved_cli,
+        "candidate_path": str(root),
+        "eprj_path": str(eprj_path),
+        "command": command,
+        "response": parsed,
+    }

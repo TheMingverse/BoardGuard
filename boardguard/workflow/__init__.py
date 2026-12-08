@@ -1,5 +1,11 @@
 """BoardGuard A/B 共用任务编排与审计工作流。"""
 
+from boardguard.workflow.desktop_actions import (
+    format_verification_result_text,
+    is_candidate_delivery_eligible,
+    run_desktop_confirm_and_execute,
+    verify_and_open_candidate,
+)
 from boardguard.workflow.planner import (
     MAX_MODEL_ROUNDS,
     PLANNER_TOOLS,
@@ -23,9 +29,13 @@ __all__ = [
     "create_plan_step",
     "execute_and_verify_step",
     "find_component_step",
+    "format_verification_result_text",
     "get_attribute_step",
     "get_task_status",
     "init_task",
+    "is_candidate_delivery_eligible",
     "resolve_project_directory",
+    "run_desktop_confirm_and_execute",
     "run_desktop_planning",
+    "verify_and_open_candidate",
 ]

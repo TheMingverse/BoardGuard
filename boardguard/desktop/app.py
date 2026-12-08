@@ -1,19 +1,29 @@
-"""BoardGuard B 阶段第一步 Windows 桌面单窗口（Tkinter/ttk）。
+"""BoardGuard B 阶段 Windows 桌面单窗口（Tkinter/ttk）。
 
-仅开放只读查询与生成待确认计划；确认后的写入与独立验收在下一工作包接入。
+支持通过 DeepSeek 两步只读查询生成待确认计划，用户点击「确认执行」后在后台调用
+A 阶段共用确认冻结、嘉立创EDA白名单副本写入与独立重开验收，并在核验候选指纹后交付打开。
 """
 
 import argparse
 import ctypes
+import json
 import os
 from pathlib import Path
 import queue
 import threading
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from boardguard.adapters.deepseek import API_KEY_ENV_NAME, DEEPSEEK_MODEL
+from boardguard.adapters.easyeda import open_project_in_gui
 from boardguard.core.errors import BoardGuardError
+from boardguard.core.project import compute_manifest
+from boardguard.workflow.desktop_actions import (
+    format_verification_result_text,
+    is_candidate_delivery_eligible,
+    run_desktop_confirm_and_execute,
+    verify_and_open_candidate,
+)
 from boardguard.workflow.planner import run_desktop_planning
 
 STAGE_LABELS = {
@@ -24,8 +34,21 @@ STAGE_LABELS = {
     "reading_attribute": ("读取说明", "#1D4ED8"),
     "creating_plan": ("生成计划", "#1D4ED8"),
     "awaiting_confirmation": ("等待确认", "#047857"),
+    "plan_stale": ("计划已失效", "#B45309"),
+    "confirming": ("冻结契约", "#1D4ED8"),
+    "executing": ("执行与验收", "#1D4ED8"),
+    "verified_pass": ("验收通过", "#047857"),
+    "verified_fail": ("验收拒绝", "#B91C1C"),
+    "verified_unknown": ("证据不足", "#B45309"),
+    "opening_candidate": ("打开候选", "#1D4ED8"),
+    "delivery_blocked": ("已阻止打开", "#B91C1C"),
     "needs_clarification": ("需要澄清", "#B45309"),
     "failed": ("执行失败", "#B91C1C"),
+}
+
+FAILED_STAGE_LABELS = {
+    "confirm_plan": "确认冻结阶段（confirm-plan）",
+    "execute_and_verify": "执行与独立验收阶段（execute-and-verify）",
 }
 
 
@@ -39,7 +62,7 @@ def _enable_windows_dpi_awareness():
 
 
 class BoardGuardDesktopApp:
-    """BoardGuard 单窗口桌面应用：模型配置、工程与需求、当前进度、待确认修改计划。"""
+    """BoardGuard 单窗口桌面应用：模型配置、工程与需求、当前进度、修改计划与验收交付。"""
 
     def __init__(
         self,
@@ -49,18 +72,37 @@ class BoardGuardDesktopApp:
         initial_task="",
         cli=None,
         planner_fn=run_desktop_planning,
+        confirm_execute_fn=run_desktop_confirm_and_execute,
+        open_candidate_fn=open_project_in_gui,
+        open_report_fn=None,
+        on_close_blocked=None,
         env=None,
     ):
         self.root = root
         self.cli = cli
         self.planner_fn = planner_fn
+        self.confirm_execute_fn = confirm_execute_fn
+        self.open_candidate_fn = open_candidate_fn
+        self.open_report_fn = open_report_fn
+        self.on_close_blocked = on_close_blocked
         self.env = os.environ if env is None else env
+
         self._events = queue.Queue()
         self._running = False
+        self._poll_job = None
         self._current_task_dir = ""
+        self._pending_plan = None
+        self._active_request_signature = None
+        self._plan_input_signature = None
+        self._last_audit_summary = None
+        self._current_report_path = ""
+        self._delivery_blocked = False
+        self._report_window = None
+        self._suppress_input_watch = False
 
-        self.root.title("BoardGuard · 嘉立创EDA 工程 AI 改版计划工作台（B 阶段第一步）")
+        self.root.title("BoardGuard · 嘉立创EDA 工程 AI 受控改版与验收")
         self.root.configure(bg="#F5F7FA")
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_request)
 
         self._setup_styles()
 
@@ -76,9 +118,11 @@ class BoardGuardDesktopApp:
         self.evidence_dir_var = tk.StringVar(value="-")
 
         self._build_layout(initial_task=initial_task)
+        self.project_var.trace_add("write", self._on_input_modified)
         self._clear_plan_view()
         self._fit_window_geometry()
-        self.root.after(80, self._poll_events)
+        self.root.bind("<Destroy>", self._on_root_destroy, add="+")
+        self._poll_job = self.root.after(80, self._poll_events)
 
     def _fit_window_geometry(self):
         self.root.update_idletasks()
@@ -88,9 +132,9 @@ class BoardGuardDesktopApp:
         screen_w = max(800, self.root.winfo_screenwidth())
         screen_h = max(600, self.root.winfo_screenheight())
         # Canvas 自身请求高度保持极小（height=1），默认窗口高度按正文完整展示所需高度计算；
-        # 当用户把窗口拉矮（例如 920x668）时，外层滚动区域会平滑收缩并保持底部按钮可见。
+        # 当用户把窗口拉矮（例如 920x668）时，外层滚动区域会平滑收缩并保持顶/底部操作栏可见。
         width = min(max(960, base_req_w + 24), screen_w - 80)
-        height = min(max(780, base_req_h + body_req_h + 16), screen_h - 100)
+        height = min(max(780, base_req_h + body_req_h + 24), screen_h - 100)
         self.root.geometry(f"{width}x{height}")
         self.root.minsize(min(760, width), min(560, height))
         self._sync_plan_scrollregion()
@@ -119,7 +163,7 @@ class BoardGuardDesktopApp:
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(3, weight=1)
 
-        # 1. 模型区域（紧凑单行展示模型与密码框，给小窗口留出充足的计划正文空间）
+        # 1. 模型区域
         model_frame = ttk.LabelFrame(outer, text="1. 模型", style="Card.TLabelframe")
         model_frame.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         model_frame.columnconfigure(3, weight=1)
@@ -134,9 +178,9 @@ class BoardGuardDesktopApp:
 
         has_env_key = bool(str(self.env.get(API_KEY_ENV_NAME, "")).strip())
         env_hint = (
-            f"已检测到环境变量 {API_KEY_ENV_NAME}（留空自动使用）；凭证仅在本次运行内存中使用，不落盘。"
+            f"已检测到环境变量 {API_KEY_ENV_NAME}（留空自动使用），凭证仅在本次运行内存中使用。"
             if has_env_key
-            else f"优先使用窗口凭证，留空读环境变量 {API_KEY_ENV_NAME}（未检测到）；凭证仅在本次运行使用。"
+            else f"优先使用窗口凭证，留空读环境变量 {API_KEY_ENV_NAME}（未检测到），凭证仅在本次运行使用。"
         )
         self.env_hint_label = ttk.Label(model_frame, text=env_hint, style="Hint.TLabel", wraplength=820)
         self.env_hint_label.grid(row=1, column=0, columnspan=4, sticky="w", pady=(1, 0))
@@ -169,8 +213,13 @@ class BoardGuardDesktopApp:
             pady=3,
         )
         self.task_text.grid(row=1, column=1, sticky="ew", pady=2)
+        self._suppress_input_watch = True
         if initial_task:
             self.task_text.insert("1.0", initial_task)
+        self.task_text.edit_modified(False)
+        self._suppress_input_watch = False
+        self.task_text.bind("<<Modified>>", self._on_task_text_modified)
+        self.task_text.bind("<KeyRelease>", self._on_input_modified)
 
         self.generate_btn = ttk.Button(
             input_frame,
@@ -211,8 +260,8 @@ class BoardGuardDesktopApp:
         self.progress_bar = ttk.Progressbar(progress_frame, mode="indeterminate")
         self.progress_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
 
-        # 4. 修改计划区域：顶部状态栏和底部证据目录固定，中间正文放入可垂直滚动区域。
-        plan_frame = ttk.LabelFrame(outer, text="4. 修改计划", style="Card.TLabelframe")
+        # 4. 修改计划与验收结果区域：顶部状态/确认栏与底部证据交付栏固定，中间正文可垂直滚动。
+        plan_frame = ttk.LabelFrame(outer, text="4. 修改计划与验收结果", style="Card.TLabelframe")
         plan_frame.grid(row=3, column=0, sticky="nsew")
         plan_frame.columnconfigure(0, weight=1)
         plan_frame.rowconfigure(1, weight=1)
@@ -235,7 +284,15 @@ class BoardGuardDesktopApp:
         ttk.Label(summary_row, text="字段：", style="FieldLabel.TLabel").pack(side=tk.LEFT)
         ttk.Label(summary_row, textvariable=self.plan_field_var, style="ValueText.TLabel").pack(side=tk.LEFT, padx=(2, 16))
 
-        # 可滚动正文容器：Canvas height=1 确保小窗口下由外层滚动承接，绝不挤出底部证据目录，也不压缩内部文本框高度。
+        self.confirm_btn = ttk.Button(
+            summary_row,
+            text="确认执行",
+            style="Primary.TButton",
+            command=self.confirm_and_execute,
+            state=tk.DISABLED,
+        )
+        self.confirm_btn.pack(side=tk.RIGHT)
+
         scroll_container = ttk.Frame(plan_frame, style="CardInner.TFrame")
         scroll_container.grid(row=1, column=0, sticky="nsew")
         scroll_container.columnconfigure(0, weight=1)
@@ -287,6 +344,11 @@ class BoardGuardDesktopApp:
         scope_box, self.scope_text = self._make_readonly_text(self.plan_body_frame, height=3)
         scope_box.grid(row=3, column=1, sticky="ew", pady=3)
 
+        result_label = ttk.Label(self.plan_body_frame, text="验收结果：", style="FieldLabel.TLabel")
+        result_label.grid(row=4, column=0, sticky="nw", padx=(0, 8), pady=3)
+        result_box, self.result_text = self._make_readonly_text(self.plan_body_frame, height=4)
+        result_box.grid(row=4, column=1, sticky="ew", pady=3)
+
         for widget in (
             self.plan_body_canvas,
             self.plan_body_frame,
@@ -295,17 +357,41 @@ class BoardGuardDesktopApp:
             old_label,
             new_label,
             scope_label,
+            result_label,
         ):
             widget.bind("<MouseWheel>", self._on_plan_canvas_mousewheel)
 
+        # 底部固定交付与证据操作栏
         ev_row = ttk.Frame(plan_frame, style="CardInner.TFrame")
         ev_row.grid(row=2, column=0, sticky="ew", pady=(6, 0))
         ev_row.columnconfigure(1, weight=1)
-        ttk.Label(ev_row, text="证据目录：", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Label(ev_row, text="证据目录：", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 6))
         self.evidence_entry = ttk.Entry(ev_row, textvariable=self.evidence_dir_var, state="readonly")
         self.evidence_entry.grid(row=0, column=1, sticky="ew")
-        self.open_dir_btn = ttk.Button(ev_row, text="打开目录", command=self._open_evidence_dir, state=tk.DISABLED)
-        self.open_dir_btn.grid(row=0, column=2, sticky="e", padx=(8, 0))
+
+        self.open_candidate_btn = ttk.Button(
+            ev_row,
+            text="打开候选工程",
+            command=self.open_candidate_project,
+            state=tk.DISABLED,
+        )
+        self.open_candidate_btn.grid(row=0, column=2, sticky="e", padx=(8, 0))
+
+        self.view_report_btn = ttk.Button(
+            ev_row,
+            text="查看验收报告",
+            command=self.open_verification_report,
+            state=tk.DISABLED,
+        )
+        self.view_report_btn.grid(row=0, column=3, sticky="e", padx=(6, 0))
+
+        self.open_dir_btn = ttk.Button(
+            ev_row,
+            text="打开证据目录",
+            command=self._open_evidence_dir,
+            state=tk.DISABLED,
+        )
+        self.open_dir_btn.grid(row=0, column=4, sticky="e", padx=(6, 0))
 
     def _sync_plan_scrollregion(self, _event=None):
         bbox = self.plan_body_canvas.bbox("all")
@@ -339,8 +425,17 @@ class BoardGuardDesktopApp:
         """将计划正文与各只读文字框滚回顶部。"""
         self._sync_plan_scrollregion()
         self.plan_body_canvas.yview_moveto(0.0)
-        for widget in (self.old_value_text, self.new_value_text, self.scope_text):
+        for widget in (self.old_value_text, self.new_value_text, self.scope_text, self.result_text):
             widget.yview_moveto(0.0)
+
+    def scroll_to_verification_result(self):
+        """在小窗口内容超出可视区时滚向验收结果区，方便直接阅读验收结论。"""
+        self.root.update_idletasks()
+        self._sync_plan_scrollregion()
+        first, last = self.plan_body_canvas.yview()
+        if last < 1.0 or first > 0.0:
+            self.plan_body_canvas.yview_moveto(1.0)
+        self.result_text.yview_moveto(0.0)
 
     def _make_readonly_text(self, parent, height):
         container = ttk.Frame(parent, style="CardInner.TFrame")
@@ -374,6 +469,34 @@ class BoardGuardDesktopApp:
         widget.insert("1.0", text)
         widget.configure(state=tk.DISABLED)
 
+    def _current_input_signature(self):
+        return (self.project_var.get().strip(), self.task_text.get("1.0", tk.END).strip())
+
+    def _on_task_text_modified(self, _event=None):
+        try:
+            self.task_text.edit_modified(False)
+        except tk.TclError:
+            return
+        self._on_input_modified()
+
+    def _on_input_modified(self, *_args):
+        if self._suppress_input_watch or self._running or self._pending_plan is None:
+            return
+        if self._plan_input_signature is not None and self._current_input_signature() != self._plan_input_signature:
+            self._invalidate_pending_plan()
+
+    def _invalidate_pending_plan(self):
+        self._pending_plan = None
+        self._plan_input_signature = None
+        self.plan_status_var.set("计划已失效")
+        self.plan_status_badge.configure(fg="#FFFFFF", bg="#B45309")
+        self._set_stage("plan_stale", "工程或改版要求已修改，旧计划已停止可执行，请重新点击「生成计划」。")
+        self._set_text(
+            self.result_text,
+            "工程路径或改版要求已变化，当前屏幕计划已失效；请重新点击「生成计划」。",
+        )
+        self._sync_action_buttons()
+
     def _choose_project_file(self):
         selected = filedialog.askopenfilename(
             parent=self.root,
@@ -387,14 +510,100 @@ class BoardGuardDesktopApp:
         if self._current_task_dir and Path(self._current_task_dir).is_dir() and hasattr(os, "startfile"):
             os.startfile(self._current_task_dir)
 
+    def open_verification_report(self):
+        """查看当前任务的独立验收报告（支持注入自定义查看回调）。"""
+        if not self._current_report_path or not Path(self._current_report_path).is_file():
+            return False
+        if self.open_report_fn is not None:
+            self.open_report_fn(self._current_report_path)
+            return True
+        self._show_report_dialog(Path(self._current_report_path))
+        return True
+
+    def _show_report_dialog(self, report_path):
+        if self._report_window is not None:
+            try:
+                if self._report_window.winfo_exists():
+                    self._report_window.destroy()
+            except tk.TclError:
+                pass
+        win = tk.Toplevel(self.root)
+        self._report_window = win
+        win.title(f"独立验收报告 · {report_path.name}")
+        win.geometry("760x560")
+        win.configure(bg="#FFFFFF")
+
+        top = ttk.Frame(win, padding=(10, 8))
+        top.pack(fill=tk.X)
+        ttk.Label(top, text=str(report_path), style="Hint.TLabel").pack(side=tk.LEFT, fill=tk.X, expand=True)
+        if hasattr(os, "startfile"):
+            ttk.Button(top, text="用系统打开", command=lambda p=str(report_path): os.startfile(p)).pack(side=tk.RIGHT, padx=(8, 0))
+        ttk.Button(top, text="关闭", command=win.destroy).pack(side=tk.RIGHT)
+
+        body = ttk.Frame(win, padding=(10, 0, 10, 10))
+        body.pack(fill=tk.BOTH, expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        text = tk.Text(body, wrap=tk.NONE, font=("Consolas", 10), bg="#F9FAFB", fg="#111827")
+        ybar = ttk.Scrollbar(body, orient=tk.VERTICAL, command=text.yview)
+        xbar = ttk.Scrollbar(body, orient=tk.HORIZONTAL, command=text.xview)
+        text.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+        text.grid(row=0, column=0, sticky="nsew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        xbar.grid(row=1, column=0, sticky="ew")
+
+        try:
+            raw_text = report_path.read_text(encoding="utf-8")
+            formatted = json.dumps(json.loads(raw_text), ensure_ascii=False, indent=2)
+        except Exception:
+            formatted = report_path.read_text(encoding="utf-8", errors="replace")
+        text.insert("1.0", formatted)
+        text.configure(state=tk.DISABLED)
+
+    def _on_close_request(self):
+        """后台任务执行期间阻止关闭窗口，避免中断改图或验收证据写入。"""
+        if self._running:
+            message = "当前任务正在执行中，请等待本轮结束后再关闭窗口。"
+            if self.on_close_blocked is not None:
+                self.on_close_blocked(message)
+            else:
+                messagebox.showwarning("任务执行中", message, parent=self.root)
+            return False
+        self.root.destroy()
+        return True
+
     def _set_stage(self, stage_key, detail_text):
         label, color = STAGE_LABELS.get(stage_key, ("处理中", "#1D4ED8"))
         self.stage_badge_var.set(label)
         self.stage_badge.configure(bg=color)
         self.progress_detail_var.set(detail_text)
 
+    def _sync_action_buttons(self):
+        """根据当前是否忙碌、是否待确认与是否通过独立验收，精确同步各操作按钮状态。"""
+        if self._running:
+            self.confirm_btn.configure(state=tk.DISABLED)
+            self.open_candidate_btn.configure(state=tk.DISABLED)
+            self.view_report_btn.configure(state=tk.DISABLED)
+            return
+
+        can_confirm = self._pending_plan is not None
+        can_open_candidate = (not self._delivery_blocked) and is_candidate_delivery_eligible(self._last_audit_summary)
+        can_view_report = bool(self._current_report_path and Path(self._current_report_path).is_file())
+        can_open_dir = bool(self._current_task_dir and Path(self._current_task_dir).is_dir())
+
+        self.confirm_btn.configure(state=tk.NORMAL if can_confirm else tk.DISABLED)
+        self.open_candidate_btn.configure(state=tk.NORMAL if can_open_candidate else tk.DISABLED)
+        self.view_report_btn.configure(state=tk.NORMAL if can_view_report else tk.DISABLED)
+        self.open_dir_btn.configure(state=tk.NORMAL if can_open_dir else tk.DISABLED)
+
     def _clear_plan_view(self, status_text="尚未生成计划"):
         self._current_task_dir = ""
+        self._pending_plan = None
+        self._plan_input_signature = None
+        self._last_audit_summary = None
+        self._current_report_path = ""
+        self._delivery_blocked = False
         self.plan_status_var.set(status_text)
         self.plan_status_badge.configure(fg="#374151", bg="#E5E7EB")
         self.plan_ref_var.set("-")
@@ -404,7 +613,8 @@ class BoardGuardDesktopApp:
         self._set_text(self.old_value_text, "")
         self._set_text(self.new_value_text, "")
         self._set_text(self.scope_text, "")
-        self.open_dir_btn.configure(state=tk.DISABLED)
+        self._set_text(self.result_text, "")
+        self._sync_action_buttons()
         self.scroll_plan_to_top()
 
     def _set_controls_busy(self, busy):
@@ -419,6 +629,11 @@ class BoardGuardDesktopApp:
             self.progress_bar.start(12)
         else:
             self.progress_bar.stop()
+            try:
+                self.task_text.edit_modified(False)
+            except tk.TclError:
+                pass
+        self._sync_action_buttons()
 
     def start_planning(self):
         """启动后台规划任务；同一时间只允许运行一个任务，开始时清空旧计划。"""
@@ -429,7 +644,7 @@ class BoardGuardDesktopApp:
         user_task = self.task_text.get("1.0", tk.END).strip()
         ui_api_key = self.api_key_var.get()
 
-        # 新任务开始时立刻清空上一份计划，避免把旧结果误当成当前结果。
+        # 新任务开始时立刻清空上一份计划与交付状态，避免误操作旧结果。
         self._clear_plan_view(status_text="正在生成...")
 
         if not project_input:
@@ -441,18 +656,19 @@ class BoardGuardDesktopApp:
             self._clear_plan_view(status_text="未生成计划")
             return False
 
+        self._active_request_signature = (project_input, user_task)
         self._set_controls_busy(True)
         self._set_stage("initializing", "正在初始化任务并核对工程...")
 
         worker = threading.Thread(
-            target=self._run_worker,
+            target=self._run_planning_worker,
             args=(project_input, user_task, ui_api_key),
             daemon=True,
         )
         worker.start()
         return True
 
-    def _run_worker(self, project_input, user_task, ui_api_key):
+    def _run_planning_worker(self, project_input, user_task, ui_api_key):
         def _on_progress(stage, text):
             self._events.put(("progress", stage, text))
 
@@ -465,21 +681,124 @@ class BoardGuardDesktopApp:
                 cli=self.cli,
                 on_progress=_on_progress,
             )
-            self._events.put(("done", summary))
+            self._events.put(("plan_done", summary))
         except BoardGuardError as exc:
-            self._events.put(("error", exc.code, exc.message, exc.details.get("task_dir", "")))
+            self._events.put(("plan_error", exc.code, exc.message, exc.details.get("task_dir", "")))
         except Exception as exc:
-            self._events.put(("error", "UNEXPECTED_ERROR", f"发生未预期错误：{exc}", ""))
+            self._events.put(("plan_error", "UNEXPECTED_ERROR", f"发生未预期错误：{exc}", ""))
+
+    def confirm_and_execute(self):
+        """批准当前屏幕上待确认的计划，并在后台执行冻结、副本修改与独立重开验收（不再调用模型）。"""
+        if self._running or self._pending_plan is None:
+            return False
+
+        if self._plan_input_signature is not None and self._current_input_signature() != self._plan_input_signature:
+            self._invalidate_pending_plan()
+            return False
+
+        # 原子锁定并消费当前待确认计划，确保连点只触发一次确认与一次写入。
+        locked = self._pending_plan
+        self._pending_plan = None
+        self._plan_input_signature = None
+        self._last_audit_summary = None
+        self._current_report_path = ""
+        self._delivery_blocked = False
+
+        self.plan_status_var.set("执行中")
+        self.plan_status_badge.configure(fg="#FFFFFF", bg="#1D4ED8")
+        self._set_text(
+            self.result_text,
+            "已锁定当前计划指纹，正在后台核对原件与契约、调用嘉立创EDA修改独立副本并重开验收...",
+        )
+        self._set_controls_busy(True)
+        self._set_stage("confirming", "正在冻结用户确认并准备执行...")
+
+        worker = threading.Thread(
+            target=self._run_confirm_execute_worker,
+            args=(locked["task_dir"], locked["plan_sha256"]),
+            daemon=True,
+        )
+        worker.start()
+        return True
+
+    def _run_confirm_execute_worker(self, task_dir, plan_sha256):
+        def _on_progress(stage, text):
+            self._events.put(("progress", stage, text))
+
+        try:
+            result = self.confirm_execute_fn(
+                task_dir=task_dir,
+                expected_plan_sha256=plan_sha256,
+                cli=self.cli,
+                confirmed_by="desktop_user",
+                note="通过 BoardGuard 桌面窗口点击「确认执行」按钮批准当前计划",
+                on_progress=_on_progress,
+            )
+            self._events.put(("exec_done", result))
+        except BoardGuardError as exc:
+            self._events.put(("exec_error", exc.code, exc.message, exc.details))
+        except Exception as exc:
+            self._events.put(
+                (
+                    "exec_error",
+                    "UNEXPECTED_ERROR",
+                    f"执行阶段发生未预期错误：{exc}",
+                    {"task_dir": task_dir, "failed_stage": "execute_and_verify"},
+                )
+            )
+
+    def open_candidate_project(self):
+        """交付前再次核对候选目录全部文件指纹，与独立验收报告一致后调用嘉立创打开。"""
+        if self._running or self._delivery_blocked or not is_candidate_delivery_eligible(self._last_audit_summary):
+            self._sync_action_buttons()
+            return False
+
+        audit_snapshot = self._last_audit_summary
+        self._set_controls_busy(True)
+        self._set_stage("opening_candidate", "正在交付前复核候选目录全部文件指纹并调用嘉立创EDA打开...")
+
+        worker = threading.Thread(
+            target=self._run_open_candidate_worker,
+            args=(audit_snapshot,),
+            daemon=True,
+        )
+        worker.start()
+        return True
+
+    def _run_open_candidate_worker(self, audit_snapshot):
+        try:
+            result = verify_and_open_candidate(
+                audit_snapshot,
+                cli=self.cli,
+                open_fn=self.open_candidate_fn,
+            )
+            self._events.put(("open_done", result))
+        except BoardGuardError as exc:
+            self._events.put(("open_error", exc.code, exc.message, exc.details))
+        except Exception as exc:
+            self._events.put(("open_error", "EDA_OPEN_FAILED", f"打开候选工程失败：{exc}", {}))
+
+    def _on_root_destroy(self, event):
+        if event.widget is self.root and self._poll_job is not None:
+            try:
+                self.root.after_cancel(self._poll_job)
+            except tk.TclError:
+                pass
+            self._poll_job = None
 
     def _poll_events(self):
+        self._poll_job = None
         try:
             while True:
                 event = self._events.get_nowait()
                 self._handle_event(event)
         except queue.Empty:
             pass
-        if self.root.winfo_exists():
-            self.root.after(80, self._poll_events)
+        try:
+            if self.root.winfo_exists():
+                self._poll_job = self.root.after(80, self._poll_events)
+        except tk.TclError:
+            pass
 
     def _handle_event(self, event):
         kind = event[0]
@@ -488,26 +807,55 @@ class BoardGuardDesktopApp:
             self._set_stage(stage, text)
             return
 
-        self._set_controls_busy(False)
-        if kind == "done":
+        if kind == "plan_done":
             summary = event[1]
-            self._render_summary(summary)
+            self._render_plan_summary(summary)
+            self._set_controls_busy(False)
             return
 
-        if kind == "error":
+        if kind == "plan_error":
             _, code, message, task_dir = event
             self._set_stage("failed", f"错误 [{code}]：{message}")
             self._clear_plan_view(status_text="未生成计划（任务失败）")
             if task_dir:
                 self._current_task_dir = task_dir
                 self.evidence_dir_var.set(task_dir)
-                if Path(task_dir).is_dir():
-                    self.open_dir_btn.configure(state=tk.NORMAL)
+            self._set_controls_busy(False)
+            return
 
-    def _render_summary(self, summary):
+        if kind == "exec_done":
+            result = event[1]
+            self._render_execution_result(result)
+            self._set_controls_busy(False)
+            return
+
+        if kind == "exec_error":
+            _, code, message, details = event
+            self._render_execution_error(code, message, details or {})
+            self._set_controls_busy(False)
+            return
+
+        if kind == "open_done":
+            result = event[1]
+            eprj = result.get("open_result", {}).get("eprj_path") or result.get("candidate_path", "")
+            self._set_stage("verified_pass", f"候选指纹复核一致，已调用嘉立创EDA打开候选工程：{Path(eprj).name}")
+            self._set_controls_busy(False)
+            return
+
+        if kind == "open_error":
+            _, code, message, details = event
+            self._render_open_error(code, message, details or {})
+            self._set_controls_busy(False)
+
+    def _render_plan_summary(self, summary):
         status = summary.get("status")
         task_dir = summary.get("task_dir", "")
         self._current_task_dir = task_dir
+        self._pending_plan = None
+        self._plan_input_signature = None
+        self._last_audit_summary = None
+        self._current_report_path = ""
+        self._delivery_blocked = False
 
         if status == "AWAITING_CONFIRMATION" and summary.get("plan"):
             plan = summary["plan"]
@@ -515,12 +863,18 @@ class BoardGuardDesktopApp:
             scope = plan["allowed_scope"]
             response_models = ", ".join(summary.get("response_models") or [summary.get("request_model", DEEPSEEK_MODEL)])
 
-            self._set_stage(
-                "awaiting_confirmation",
-                f"计划已生成，等待用户确认（模型：{response_models}，原件校验一致：{'是' if summary.get('original_preserved') else '否'}）。本轮流程至此结束，尚未写入工程。",
-            )
-            self.plan_status_var.set("等待确认")
-            self.plan_status_badge.configure(fg="#FFFFFF", bg="#047857")
+            baseline_live_ok = False
+            try:
+                project_path = plan.get("project_path")
+                baseline_live_ok = bool(
+                    summary.get("original_preserved") is True
+                    and project_path
+                    and Path(project_path).is_dir()
+                    and compute_manifest(project_path) == plan.get("baseline_files")
+                )
+            except Exception:
+                baseline_live_ok = False
+
             self.plan_ref_var.set(target["designator"])
             self.plan_field_var.set(target["field"])
             self.plan_meta_var.set(
@@ -535,8 +889,36 @@ class BoardGuardDesktopApp:
             ]
             self._set_text(self.scope_text, "\n".join(scope_lines))
             self.evidence_dir_var.set(task_dir)
-            if task_dir and Path(task_dir).is_dir():
-                self.open_dir_btn.configure(state=tk.NORMAL)
+
+            if baseline_live_ok and plan.get("status") == "PENDING_CONFIRMATION":
+                self._pending_plan = {
+                    "task_dir": task_dir,
+                    "plan_sha256": plan["plan_sha256"],
+                    "project_path": plan["project_path"],
+                }
+                self._plan_input_signature = self._active_request_signature or self._current_input_signature()
+                self._set_stage(
+                    "awaiting_confirmation",
+                    f"计划已生成，等待确认（模型：{response_models}，原件校验一致）。核对无误后请点击「确认执行」。",
+                )
+                self.plan_status_var.set("等待确认")
+                self.plan_status_badge.configure(fg="#FFFFFF", bg="#047857")
+                self._set_text(
+                    self.result_text,
+                    "尚未执行写入；点击「确认执行」后将冻结契约，由嘉立创EDA修改独立副本并重开验收。",
+                )
+            else:
+                self._set_stage(
+                    "failed",
+                    "原件文件指纹在计划生成后已变化，无法确认执行；请检查原工程后重新生成计划。",
+                )
+                self.plan_status_var.set("原件已变化")
+                self.plan_status_badge.configure(fg="#FFFFFF", bg="#B91C1C")
+                self._set_text(
+                    self.result_text,
+                    "原件文件指纹与基线不一致，已禁用「确认执行」；请确认工程状态后重新点击「生成计划」。",
+                )
+
             self.root.update_idletasks()
             self.scroll_plan_to_top()
             return
@@ -548,8 +930,6 @@ class BoardGuardDesktopApp:
             if task_dir:
                 self._current_task_dir = task_dir
                 self.evidence_dir_var.set(task_dir)
-                if Path(task_dir).is_dir():
-                    self.open_dir_btn.configure(state=tk.NORMAL)
             return
 
         err = summary.get("error") or {}
@@ -558,12 +938,100 @@ class BoardGuardDesktopApp:
         if task_dir:
             self._current_task_dir = task_dir
             self.evidence_dir_var.set(task_dir)
-            if Path(task_dir).is_dir():
-                self.open_dir_btn.configure(state=tk.NORMAL)
+
+    def _render_execution_result(self, result):
+        audit_summary = result.get("audit_summary") or {}
+        task_dir = result.get("task_dir") or audit_summary.get("task_dir") or self._current_task_dir
+        report_path = result.get("verification_report") or (audit_summary.get("verification") or {}).get("report_path", "")
+        delivery_eligible = is_candidate_delivery_eligible(audit_summary)
+        overall = audit_summary.get("overall_status", result.get("overall_status", "UNKNOWN"))
+
+        self._current_task_dir = task_dir
+        self._last_audit_summary = audit_summary
+        self._current_report_path = report_path
+        self._delivery_blocked = False
+        if task_dir:
+            self.evidence_dir_var.set(task_dir)
+
+        self._set_text(self.result_text, format_verification_result_text(audit_summary))
+
+        if delivery_eligible:
+            self._set_stage("verified_pass", "独立验收通过，原件未受修改；可打开候选工程或查看验收报告。")
+            self.plan_status_var.set("验收通过")
+            self.plan_status_badge.configure(fg="#FFFFFF", bg="#047857")
+        elif overall == "FAIL":
+            self._set_stage("verified_fail", "独立验收拒绝，已禁止交付候选工程；请查看拒绝原因或验收报告。")
+            self.plan_status_var.set("验收拒绝")
+            self.plan_status_badge.configure(fg="#FFFFFF", bg="#B91C1C")
+        else:
+            self._set_stage("verified_unknown", "证据不足或验收未完成，已禁止交付候选工程；请查看报告或证据目录。")
+            self.plan_status_var.set("证据不足")
+            self.plan_status_badge.configure(fg="#FFFFFF", bg="#B45309")
+
+        self.scroll_to_verification_result()
+
+    def _render_execution_error(self, code, message, details):
+        task_dir = details.get("task_dir") or self._current_task_dir
+        failed_stage = details.get("failed_stage", "")
+        stage_name = FAILED_STAGE_LABELS.get(failed_stage, "确认与执行阶段")
+
+        self._pending_plan = None
+        self._plan_input_signature = None
+        self._last_audit_summary = None
+        self._delivery_blocked = False
+        self._current_report_path = ""
+        if task_dir:
+            self._current_task_dir = task_dir
+            self.evidence_dir_var.set(task_dir)
+            candidate_report = Path(task_dir) / "06_verification" / "验收报告.json"
+            if candidate_report.is_file():
+                self._current_report_path = str(candidate_report)
+
+        self._set_stage("failed", f"{stage_name}失败 [{code}]：{message}")
+        self.plan_status_var.set("执行失败")
+        self.plan_status_badge.configure(fg="#FFFFFF", bg="#B91C1C")
+        self._set_text(
+            self.result_text,
+            "\n".join(
+                [
+                    f"停止阶段：{stage_name}",
+                    f"错误代码：{code}",
+                    f"错误原因：{message}",
+                    "处理说明：候选交付保持禁用，已有诊断记录已保留在证据目录；核对原工程后可重新点击「生成计划」。",
+                ]
+            ),
+        )
+        self.scroll_to_verification_result()
+
+    def _render_open_error(self, code, message, details):
+        if code == "CANDIDATE_TAMPERED":
+            self._delivery_blocked = True
+            changed = details.get("changed_files") or []
+            interception = details.get("interception_record") or ""
+            self._set_stage("delivery_blocked", f"候选已变化，需要重新验收（已阻止调用嘉立创打开）[{code}]")
+            self.plan_status_var.set("候选已变化")
+            self.plan_status_badge.configure(fg="#FFFFFF", bg="#B91C1C")
+            lines = [
+                "交付拦截：候选已变化，需要重新验收（已在调用嘉立创EDA打开前阻止）。",
+                f"错误代码：{code}",
+            ]
+            if changed:
+                lines.append(f"变化文件：{', '.join(changed)}")
+            if interception:
+                lines.append(f"拦截记录：{interception}")
+            lines.append("原验收报告已保留，可继续点击「查看验收报告」或「打开证据目录」追溯。")
+            self._set_text(self.result_text, "\n".join(lines))
+        else:
+            self._set_stage("failed", f"打开候选工程失败 [{code}]：{message}")
+            self._set_text(
+                self.result_text,
+                f"调用嘉立创EDA打开候选工程失败 [{code}]：{message}\n可点击「打开证据目录」查看 open-candidate 日志。",
+            )
+        self.scroll_to_verification_result()
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="启动 BoardGuard B 阶段桌面规划窗口")
+    parser = argparse.ArgumentParser(description="启动 BoardGuard B 阶段桌面规划与验收窗口")
     parser.add_argument("--project", default="", help="可选：预填本地 .eprj3 工程路径")
     parser.add_argument("--task", default="", help="可选：预填中文改版需求")
     parser.add_argument("--cli", default=None, help="可选：嘉立创专业版 CLI 路径，默认从 PATH 查找")
