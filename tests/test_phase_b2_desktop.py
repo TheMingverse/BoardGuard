@@ -461,9 +461,20 @@ class PhaseB2DesktopTests(unittest.TestCase):
 
             def _fake_subprocess_run(command, **kwargs):
                 opened_commands.append(command)
-                return mock.Mock(returncode=0, stdout='{"ok": true}\n', stderr="")
+                valid_resp = {
+                    "ok": True,
+                    "value": {
+                        "sessionId": "sess-gui-001",
+                        "renderId": 9,
+                        "path": str(eprj.resolve()),
+                        "headless": False,
+                    },
+                    "logs": [],
+                    "durationMs": 210,
+                }
+                return mock.Mock(returncode=0, stdout=json.dumps(valid_resp, ensure_ascii=False) + "\n", stderr="")
 
-            # 1. 直接核对 open_project_in_gui 组装的嘉立创打开命令参数。
+            # 1. 直接核对 open_project_in_gui 组装的嘉立创打开命令参数与回执字段校验。
             with mock.patch("boardguard.adapters.easyeda.subprocess.run", side_effect=_fake_subprocess_run):
                 open_res = open_project_in_gui(
                     cli=str(sentinel),
@@ -471,6 +482,9 @@ class PhaseB2DesktopTests(unittest.TestCase):
                     evidence_dir=tmp_dir / "open-ev",
                 )
             self.assertTrue(open_res["ok"])
+            self.assertEqual(open_res["session_id"], "sess-gui-001")
+            self.assertFalse(open_res["headless"])
+            self.assertEqual(open_res["opened_path"], str(eprj.resolve()))
             self.assertEqual(
                 opened_commands[-1],
                 [str(sentinel.resolve()), "open", "--path", str(eprj.resolve()), "--headless", "false"],
@@ -628,6 +642,7 @@ class PhaseB2DesktopTests(unittest.TestCase):
             "original_preserved": True,
             "candidate_matches_verified_report": True,
             "candidate_path": "/tmp/cand",
+            "candidate_hashes": {"demo.eprj3": "abc123"},
             "verification": {"status": "PASS", "exit_code": 0, "report_path": "/tmp/report.json"},
         }
         self.assertTrue(is_candidate_delivery_eligible(base))
@@ -638,11 +653,194 @@ class PhaseB2DesktopTests(unittest.TestCase):
             lambda d: d["verification"].__setitem__("exit_code", 1),
             lambda d: d.__setitem__("original_preserved", False),
             lambda d: d.__setitem__("candidate_matches_verified_report", False),
+            lambda d: d.__setitem__("candidate_hashes", {}),
+            lambda d: d.pop("candidate_hashes", None),
         ]
         for mutate in mutations:
             copy_obj = json.loads(json.dumps(base))
             mutate(copy_obj)
             self.assertFalse(is_candidate_delivery_eligible(copy_obj))
+
+    def test_candidate_and_report_both_tampered_blocked_as_delivery_report_mismatch(self):
+        with TemporaryDirectory(prefix="BoardGuard-B2候选与报告同改-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            eprj = project / "demo.eprj3"
+            sentinel, flag = _make_verified_cli_sentinel(tmp_dir)
+            counter = {"plan_runs": 0}
+            opened_reports = []
+
+            def _confirm_exec(**kwargs):
+                return run_desktop_confirm_and_execute(
+                    confirm_fn=confirm_plan_step,
+                    execute_fn=lambda task_dir, cli=None: _build_synthetic_verified_result(task_dir, project),
+                    **kwargs,
+                )
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = BoardGuardDesktopApp(
+                    root,
+                    initial_project=str(eprj),
+                    initial_task="只在原理图 R2 的现有说明末尾追加 [B2测试]，其余保持原样。",
+                    cli=str(sentinel),
+                    planner_fn=_make_fake_r2_planner(tmp_dir, counter),
+                    confirm_execute_fn=_confirm_exec,
+                    open_candidate_fn=open_project_in_gui,
+                    open_report_fn=lambda path: opened_reports.append(path),
+                    env={},
+                )
+
+                # 用例 1：同时修改候选文件和磁盘报告里的 candidate_files，使两者自洽但与内存中验收记录不符。
+                self.assertTrue(app.start_planning())
+                _wait_until_idle(root, app)
+                self.assertTrue(app.confirm_and_execute())
+                _wait_until_idle(root, app)
+
+                task_root = Path(app._current_task_dir)
+                candidate_dir = task_root / "05_candidate_copy"
+                candidate_pcb = candidate_dir / "pcb" / "PCB1.epcb2"
+                candidate_pcb.write_text(candidate_pcb.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+                new_candidate_hashes = compute_manifest(candidate_dir)
+
+                report_path = task_root / "06_verification" / "验收报告.json"
+                tampered_report = json.loads(report_path.read_text(encoding="utf-8"))
+                tampered_report["candidate_files"] = new_candidate_hashes
+                report_path.write_text(json.dumps(tampered_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                tampered_report_bytes = report_path.read_bytes()
+
+                self.assertTrue(app.open_candidate_project())
+                _wait_until_idle(root, app)
+
+                self.assertFalse(flag.exists())
+                self.assertEqual(app.stage_badge_var.get(), "已阻止打开")
+                self.assertEqual(app.plan_status_var.get(), "报告不符")
+                self.assertIn("DELIVERY_REPORT_MISMATCH", app.progress_detail_var.get())
+                self.assertIn("重新验收", app.result_text.get("1.0", tk.END))
+                self.assertEqual(str(app.open_candidate_btn.cget("state")), "disabled")
+                self.assertEqual(str(app.view_report_btn.cget("state")), "normal")
+                self.assertEqual(str(app.open_dir_btn.cget("state")), "normal")
+                self.assertEqual(report_path.read_bytes(), tampered_report_bytes)
+                self.assertTrue(app.open_verification_report())
+                self.assertEqual(Path(opened_reports[-1]), report_path)
+
+                interceptions = json.loads((task_root / "08_delivery_interceptions.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(interceptions), 1)
+                self.assertEqual(interceptions[0]["reason"], "DELIVERY_REPORT_MISMATCH")
+                self.assertEqual(interceptions[0]["changed_files"], ["pcb/PCB1.epcb2"])
+                self.assertEqual(interceptions[0]["live_diff_files"], ["pcb/PCB1.epcb2"])
+                self.assertFalse(interceptions[0]["eda_open_invoked"])
+
+                # 用例 2：磁盘报告内容损坏（非法 JSON）同样返回 DELIVERY_REPORT_MISMATCH 并留拦截记录。
+                self.assertTrue(app.start_planning())
+                _wait_until_idle(root, app)
+                self.assertTrue(app.confirm_and_execute())
+                _wait_until_idle(root, app)
+
+                task_root_2 = Path(app._current_task_dir)
+                bad_report_path = task_root_2 / "06_verification" / "验收报告.json"
+                bad_report_path.write_text("{corrupt-json", encoding="utf-8")
+                bad_bytes = bad_report_path.read_bytes()
+
+                self.assertTrue(app.open_candidate_project())
+                _wait_until_idle(root, app)
+
+                self.assertFalse(flag.exists())
+                self.assertEqual(app.stage_badge_var.get(), "已阻止打开")
+                self.assertIn("DELIVERY_REPORT_MISMATCH", app.progress_detail_var.get())
+                self.assertEqual(str(app.open_candidate_btn.cget("state")), "disabled")
+                self.assertEqual(bad_report_path.read_bytes(), bad_bytes)
+                interceptions_2 = json.loads((task_root_2 / "08_delivery_interceptions.json").read_text(encoding="utf-8"))
+                self.assertEqual(interceptions_2[0]["reason"], "DELIVERY_REPORT_MISMATCH")
+                self.assertFalse(interceptions_2[0]["eda_open_invoked"])
+            finally:
+                root.destroy()
+
+    def test_open_project_in_gui_rejects_invalid_zero_exit_responses_and_ui_shows_failure(self):
+        with TemporaryDirectory(prefix="BoardGuard-B2打开回执校验-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            eprj = project / "demo.eprj3"
+            other_eprj = tmp_dir / "other" / "other.eprj3"
+            other_eprj.parent.mkdir(parents=True, exist_ok=True)
+            other_eprj.write_text("{}", encoding="utf-8")
+            sentinel, _ = _make_verified_cli_sentinel(tmp_dir)
+            counter = {"plan_runs": 0}
+
+            def _confirm_exec(**kwargs):
+                return run_desktop_confirm_and_execute(
+                    confirm_fn=confirm_plan_step,
+                    execute_fn=lambda task_dir, cli=None: _build_synthetic_verified_result(task_dir, project),
+                    **kwargs,
+                )
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = BoardGuardDesktopApp(
+                    root,
+                    initial_project=str(eprj),
+                    initial_task="只在原理图 R2 的现有说明末尾追加 [B2测试]，其余保持原样。",
+                    cli=str(sentinel),
+                    planner_fn=_make_fake_r2_planner(tmp_dir, counter),
+                    confirm_execute_fn=_confirm_exec,
+                    open_candidate_fn=open_project_in_gui,
+                    env={},
+                )
+                self.assertTrue(app.start_planning())
+                _wait_until_idle(root, app)
+                self.assertTrue(app.confirm_and_execute())
+                _wait_until_idle(root, app)
+
+                task_root = Path(app._current_task_dir)
+                cand_eprj = (task_root / "05_candidate_copy" / "demo.eprj3").resolve()
+
+                bad_outputs = [
+                    ("空输出", ""),
+                    ("非JSON格式", "opened ok maybe"),
+                    ("ok不为true", json.dumps({"ok": False, "error": "open rejected"}, ensure_ascii=False)),
+                    (
+                        "缺少sessionId",
+                        json.dumps({"ok": True, "value": {"sessionId": "", "path": str(cand_eprj), "headless": False}}, ensure_ascii=False),
+                    ),
+                    (
+                        "路径不符",
+                        json.dumps({"ok": True, "value": {"sessionId": "sess-1", "path": str(other_eprj), "headless": False}}, ensure_ascii=False),
+                    ),
+                    (
+                        "返回隐藏会话headless=true",
+                        json.dumps({"ok": True, "value": {"sessionId": "sess-1", "path": str(cand_eprj), "headless": True}}, ensure_ascii=False),
+                    ),
+                ]
+
+                for case_name, raw_stdout in bad_outputs:
+                    with self.subTest(case=case_name):
+                        fake_proc = mock.Mock(returncode=0, stdout=raw_stdout, stderr="")
+                        with mock.patch("boardguard.adapters.easyeda.subprocess.run", return_value=fake_proc):
+                            # 直接调用适配器应返回 EDA_OPEN_FAILED。
+                            direct_ev = tmp_dir / f"ev-{case_name}"
+                            with self.assertRaises(BoardGuardError) as ctx:
+                                open_project_in_gui(
+                                    cli=str(sentinel),
+                                    project_dir=task_root / "05_candidate_copy",
+                                    evidence_dir=direct_ev,
+                                )
+                            self.assertEqual(ctx.exception.code, "EDA_OPEN_FAILED")
+                            self.assertEqual((direct_ev / "open-candidate.json").read_text(encoding="utf-8"), raw_stdout)
+
+                            # 桌面端点击「打开候选工程」同样必须显示失败，绝不提示打开成功。
+                            self.assertTrue(app.open_candidate_project())
+                            _wait_until_idle(root, app)
+                            self.assertEqual(app.stage_badge_var.get(), "执行失败")
+                            self.assertIn("EDA_OPEN_FAILED", app.progress_detail_var.get())
+                            self.assertIn("EDA_OPEN_FAILED", app.result_text.get("1.0", tk.END))
+                            self.assertNotIn("已调用嘉立创EDA打开", app.progress_detail_var.get())
+                            open_log = task_root / "08_delivery_open_evidence" / "open-candidate.json"
+                            self.assertTrue(open_log.is_file())
+                            self.assertEqual(open_log.read_text(encoding="utf-8"), raw_stdout)
+            finally:
+                root.destroy()
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ A 阶段共用确认冻结、嘉立创EDA白名单副本写入与独立重开验
 """
 
 import argparse
+import copy
 import ctypes
 import json
 import os
@@ -837,8 +838,14 @@ class BoardGuardDesktopApp:
 
         if kind == "open_done":
             result = event[1]
-            eprj = result.get("open_result", {}).get("eprj_path") or result.get("candidate_path", "")
-            self._set_stage("verified_pass", f"候选指纹复核一致，已调用嘉立创EDA打开候选工程：{Path(eprj).name}")
+            open_res = result.get("open_result") or {}
+            eprj = open_res.get("opened_path") or open_res.get("eprj_path") or result.get("candidate_path", "")
+            session_id = open_res.get("session_id") or ""
+            session_suffix = f"（会话：{session_id}）" if session_id else ""
+            self._set_stage(
+                "verified_pass",
+                f"三方指纹核验一致，已在嘉立创EDA可视窗口打开候选工程：{Path(eprj).name}{session_suffix}",
+            )
             self._set_controls_busy(False)
             return
 
@@ -947,7 +954,7 @@ class BoardGuardDesktopApp:
         overall = audit_summary.get("overall_status", result.get("overall_status", "UNKNOWN"))
 
         self._current_task_dir = task_dir
-        self._last_audit_summary = audit_summary
+        self._last_audit_summary = copy.deepcopy(audit_summary)
         self._current_report_path = report_path
         self._delivery_blocked = False
         if task_dir:
@@ -1021,12 +1028,38 @@ class BoardGuardDesktopApp:
                 lines.append(f"拦截记录：{interception}")
             lines.append("原验收报告已保留，可继续点击「查看验收报告」或「打开证据目录」追溯。")
             self._set_text(self.result_text, "\n".join(lines))
+        elif code == "DELIVERY_REPORT_MISMATCH":
+            self._delivery_blocked = True
+            changed = details.get("changed_files") or []
+            live_diff = details.get("live_diff_files") or []
+            interception = details.get("interception_record") or ""
+            detail = details.get("detail") or message
+            self._set_stage("delivery_blocked", f"验收报告与记录不符，需要重新验收（已阻止调用嘉立创打开）[{code}]")
+            self.plan_status_var.set("报告不符")
+            self.plan_status_badge.configure(fg="#FFFFFF", bg="#B91C1C")
+            lines = [
+                "交付拦截：验收报告无效或与本次验收记录不符，需要重新验收（已在调用嘉立创EDA打开前阻止）。",
+                f"错误代码：{code}",
+                f"核验说明：{detail}",
+            ]
+            if changed:
+                lines.append(f"报告指纹差异文件：{', '.join(changed)}")
+            if live_diff:
+                lines.append(f"候选目录差异文件：{', '.join(live_diff)}")
+            if interception:
+                lines.append(f"拦截记录：{interception}")
+            lines.append("磁盘报告保留原样，可继续点击「查看验收报告」或「打开证据目录」追溯。")
+            self._set_text(self.result_text, "\n".join(lines))
         else:
+            evidence_log = details.get("evidence_log") or ""
             self._set_stage("failed", f"打开候选工程失败 [{code}]：{message}")
-            self._set_text(
-                self.result_text,
-                f"调用嘉立创EDA打开候选工程失败 [{code}]：{message}\n可点击「打开证据目录」查看 open-candidate 日志。",
-            )
+            lines = [
+                f"调用嘉立创EDA打开候选工程失败 [{code}]：{message}",
+            ]
+            if evidence_log:
+                lines.append(f"原始输出日志：{evidence_log}")
+            lines.append("可点击「打开证据目录」查看 open-candidate 日志。")
+            self._set_text(self.result_text, "\n".join(lines))
         self.scroll_to_verification_result()
 
 

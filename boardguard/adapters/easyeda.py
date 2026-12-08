@@ -1,6 +1,7 @@
 """复用 Phase 0 已验证的嘉立创EDA专业版 CLI 会话、受限写入与独立验收器。"""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -261,32 +262,127 @@ def open_project_in_gui(cli, project_dir, evidence_dir=None):
     except (OSError, subprocess.SubprocessError) as exc:
         raise BoardGuardError("EDA_OPEN_FAILED", f"调用嘉立创打开候选工程失败：{exc}", exit_code=2) from exc
 
+    evidence_log = ""
     if evidence_dir is not None:
         ev = Path(evidence_dir)
         ev.mkdir(parents=True, exist_ok=True)
-        (ev / "open-candidate.json").write_text(process.stdout or "", encoding="utf-8")
+        log_path = ev / "open-candidate.json"
+        log_path.write_text(process.stdout or "", encoding="utf-8")
         (ev / "open-candidate.exit.txt").write_text(f"{process.returncode}\n{process.stderr or ''}", encoding="utf-8")
+        evidence_log = str(log_path)
 
+    raw_stdout = (process.stdout or "").strip()
     parsed = None
-    if (process.stdout or "").strip():
+    if raw_stdout:
         try:
-            parsed = json.loads(process.stdout)
+            parsed = json.loads(raw_stdout)
         except json.JSONDecodeError:
             parsed = None
 
-    if process.returncode != 0 or (isinstance(parsed, dict) and parsed.get("ok") is False):
-        err_detail = parsed.get("error") if isinstance(parsed, dict) else (process.stderr or process.stdout or "").strip()
+    base_details = {
+        "exit_code": process.returncode,
+        "eprj_path": str(eprj_path),
+        "evidence_log": evidence_log,
+    }
+
+    if process.returncode != 0:
+        err_detail = parsed.get("error") if isinstance(parsed, dict) else (process.stderr or raw_stdout)
         raise BoardGuardError(
             "EDA_OPEN_FAILED",
             f"嘉立创打开候选工程失败（退出码 {process.returncode}）" + (f"：{err_detail}" if err_detail else ""),
-            details={"exit_code": process.returncode, "eprj_path": str(eprj_path)},
+            details=base_details,
             exit_code=2,
         )
+
+    if not raw_stdout:
+        raise BoardGuardError(
+            "EDA_OPEN_FAILED",
+            "嘉立创打开候选工程未返回有效响应（输出为空）",
+            details=base_details,
+            exit_code=2,
+        )
+
+    if not isinstance(parsed, dict):
+        raise BoardGuardError(
+            "EDA_OPEN_FAILED",
+            "嘉立创打开候选工程返回内容不是有效的 JSON 对象",
+            details=base_details,
+            exit_code=2,
+        )
+
+    if parsed.get("ok") is not True:
+        err_detail = parsed.get("error") or f"ok={parsed.get('ok')!r}"
+        raise BoardGuardError(
+            "EDA_OPEN_FAILED",
+            f"嘉立创打开候选工程未确认成功（{err_detail}）",
+            details={**base_details, "ok": parsed.get("ok")},
+            exit_code=2,
+        )
+
+    value = parsed.get("value")
+    if not isinstance(value, dict):
+        raise BoardGuardError(
+            "EDA_OPEN_FAILED",
+            "嘉立创打开候选工程响应缺少有效 value 对象",
+            details=base_details,
+            exit_code=2,
+        )
+
+    session_id = value.get("sessionId")
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise BoardGuardError(
+            "EDA_OPEN_FAILED",
+            "嘉立创打开候选工程响应缺少有效会话标识（value.sessionId）",
+            details=base_details,
+            exit_code=2,
+        )
+
+    returned_path_raw = value.get("path")
+    if not isinstance(returned_path_raw, str) or not returned_path_raw.strip():
+        raise BoardGuardError(
+            "EDA_OPEN_FAILED",
+            "嘉立创打开候选工程响应缺少已打开工程路径（value.path）",
+            details=base_details,
+            exit_code=2,
+        )
+    try:
+        resolved_returned_path = Path(returned_path_raw).resolve()
+    except (OSError, ValueError) as exc:
+        raise BoardGuardError(
+            "EDA_OPEN_FAILED",
+            f"嘉立创打开候选工程返回的工程路径无效：{returned_path_raw!r}",
+            details={**base_details, "returned_path": returned_path_raw},
+            exit_code=2,
+        ) from exc
+
+    expected_norm = os.path.normcase(str(eprj_path.resolve()))
+    actual_norm = os.path.normcase(str(resolved_returned_path))
+    if actual_norm != expected_norm:
+        raise BoardGuardError(
+            "EDA_OPEN_FAILED",
+            f"嘉立创打开的工程路径与目标候选不符（期望 {eprj_path.resolve()}，实际 {resolved_returned_path}）",
+            details={**base_details, "returned_path": str(resolved_returned_path)},
+            exit_code=2,
+        )
+
+    headless = value.get("headless")
+    if headless is not False:
+        raise BoardGuardError(
+            "EDA_OPEN_FAILED",
+            f"嘉立创未以可视窗口会话打开候选工程（期望 value.headless=false，实际 {headless!r}）",
+            details={**base_details, "headless": headless, "session_id": session_id.strip()},
+            exit_code=2,
+        )
+
     return {
         "ok": True,
         "cli": resolved_cli,
         "candidate_path": str(root),
-        "eprj_path": str(eprj_path),
+        "eprj_path": str(eprj_path.resolve()),
+        "session_id": session_id.strip(),
+        "opened_path": str(resolved_returned_path),
+        "headless": False,
+        "evidence_log": evidence_log,
         "command": command,
         "response": parsed,
     }

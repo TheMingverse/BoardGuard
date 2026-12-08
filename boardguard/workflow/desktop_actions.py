@@ -1,6 +1,7 @@
 """B2 桌面端确认执行、独立验收交付门禁与结果格式化。"""
 
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sys
 
@@ -25,6 +26,36 @@ def _notify(on_progress, stage, text):
         on_progress(stage, text)
 
 
+def _is_hash_manifest(obj):
+    return (
+        isinstance(obj, dict)
+        and bool(obj)
+        and all(isinstance(k, str) and bool(k) and isinstance(v, str) and bool(v.strip()) for k, v in obj.items())
+    )
+
+
+def _diff_manifest_keys(left, right):
+    left_map = left if isinstance(left, dict) else {}
+    right_map = right if isinstance(right, dict) else {}
+    return sorted(path for path in left_map.keys() | right_map.keys() if left_map.get(path) != right_map.get(path))
+
+
+def _append_delivery_interception(task_root, record):
+    if task_root is None or not task_root.is_dir():
+        return ""
+    interception_path = task_root / "08_delivery_interceptions.json"
+    existing = []
+    if interception_path.is_file():
+        try:
+            loaded = read_json(interception_path)
+            existing = loaded if isinstance(loaded, list) else [loaded]
+        except Exception:
+            existing = []
+    existing.append(record)
+    write_json(interception_path, existing)
+    return str(interception_path)
+
+
 def is_candidate_delivery_eligible(audit_summary):
     """按 A 阶段独立判定严格检查是否满足候选工程交付放行条件。"""
     if not isinstance(audit_summary, dict):
@@ -38,6 +69,7 @@ def is_candidate_delivery_eligible(audit_summary):
         and verification.get("exit_code") == 0
         and audit_summary.get("original_preserved") is True
         and audit_summary.get("candidate_matches_verified_report") is True
+        and _is_hash_manifest(audit_summary.get("candidate_hashes"))
         and bool(audit_summary.get("candidate_path"))
         and bool(verification.get("report_path"))
     )
@@ -117,74 +149,107 @@ def run_desktop_confirm_and_execute(
 
 
 def verify_and_open_candidate(audit_summary, *, cli=None, open_fn=open_project_in_gui):
-    """交付前再次重算候选目录全部文件指纹，与独立验收报告核对一致后再调用嘉立创打开。"""
+    """交付前以内存中验收记录为基准，核对验收时指纹、磁盘报告指纹与当前候选目录指纹三方一致后再调用嘉立创打开。"""
     if not is_candidate_delivery_eligible(audit_summary):
-        raise BoardGuardError("DELIVERY_NOT_ELIGIBLE", "当前任务未通过独立验收，不允许打开候选工程")
+        raise BoardGuardError("DELIVERY_NOT_ELIGIBLE", "当前任务未通过独立验收或缺少验收指纹记录，不允许打开候选工程")
 
     task_dir_raw = audit_summary.get("task_dir", "")
     task_root = Path(task_dir_raw).resolve() if task_dir_raw else None
     verification = audit_summary.get("verification") or {}
     report_path = Path(verification["report_path"]).resolve()
     candidate_dir = Path(audit_summary["candidate_path"]).resolve()
+    expected_hashes = dict(audit_summary["candidate_hashes"])
 
+    live_hashes = None
+    if candidate_dir.is_dir():
+        try:
+            live_hashes = compute_manifest(candidate_dir)
+        except OSError:
+            live_hashes = None
+
+    # 1. 先核对磁盘独立验收报告有效、为 PASS，且 candidate_files 与内存中本次验收记录完全一致。
+    report_problem = None
+    report_data = None
+    report_hashes = None
     if not report_path.is_file():
+        report_problem = f"独立验收报告缺失：{report_path}"
+    else:
+        try:
+            report_data = read_json(report_path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            report_problem = f"独立验收报告无法解析为有效 JSON：{exc}"
+        else:
+            if not isinstance(report_data, dict):
+                report_problem = "独立验收报告内容不是有效的 JSON 对象"
+            elif report_data.get("status") != "PASS":
+                report_problem = f"独立验收报告状态不是 PASS（当前为 {report_data.get('status')!r}）"
+            elif not _is_hash_manifest(report_data.get("candidate_files")):
+                report_problem = "独立验收报告缺少有效的 candidate_files 指纹清单"
+            else:
+                report_hashes = dict(report_data["candidate_files"])
+                if report_hashes != expected_hashes:
+                    report_problem = "独立验收报告中的 candidate_files 与本次验收记录的候选指纹不一致"
+
+    if report_problem is not None:
+        report_diff_files = _diff_manifest_keys(report_hashes, expected_hashes) if report_hashes is not None else []
+        live_diff_files = _diff_manifest_keys(live_hashes, expected_hashes) if live_hashes is not None else []
+        interception_record = {
+            "intercepted_at": _utc_now(),
+            "reason": "DELIVERY_REPORT_MISMATCH",
+            "message": "验收报告无效或与本次验收记录不符，需要重新验收",
+            "detail": report_problem,
+            "candidate_path": str(candidate_dir),
+            "report_path": str(report_path),
+            "changed_files": report_diff_files,
+            "live_diff_files": live_diff_files,
+            "expected_hashes": expected_hashes,
+            "report_hashes": report_hashes,
+            "live_hashes": live_hashes,
+            "eda_open_invoked": False,
+        }
+        interception_path = _append_delivery_interception(task_root, interception_record)
         raise BoardGuardError(
-            "VERIFIER_NO_REPORT",
-            f"独立验收报告缺失，无法校验候选指纹：{report_path}",
-            details={"report_path": str(report_path)},
-            exit_code=2,
+            "DELIVERY_REPORT_MISMATCH",
+            f"验收报告与本次验收记录不符，需要重新验收（{report_problem}；已阻止打开，磁盘报告保留原样）",
+            details={
+                "detail": report_problem,
+                "changed_files": report_diff_files,
+                "live_diff_files": live_diff_files,
+                "candidate_path": str(candidate_dir),
+                "report_path": str(report_path),
+                "interception_record": interception_path,
+            },
         )
 
-    report_data = read_json(report_path)
-    verified_hashes = report_data.get("candidate_files")
-    if report_data.get("status") != "PASS" or not isinstance(verified_hashes, dict):
-        raise BoardGuardError(
-            "DELIVERY_NOT_ELIGIBLE",
-            "独立验收报告未处于 PASS 状态或缺少候选文件指纹清单，禁止打开候选工程",
-            details={"report_path": str(report_path), "report_status": report_data.get("status")},
+    # 2. 报告仍匹配验收记录；再核对当前候选目录全部文件指纹是否与验收基准一致。
+    if live_hashes is None or live_hashes != expected_hashes:
+        changed_files = (
+            sorted(expected_hashes.keys()) if live_hashes is None else _diff_manifest_keys(live_hashes, expected_hashes)
         )
-
-    if not candidate_dir.is_dir():
-        raise BoardGuardError(
-            "CANDIDATE_TAMPERED",
-            "候选已变化，需要重新验收（候选工程目录已不存在，已阻止打开）",
-            details={"candidate_path": str(candidate_dir), "report_path": str(report_path)},
-        )
-
-    live_hashes = compute_manifest(candidate_dir)
-    if live_hashes != verified_hashes:
-        changed_files = sorted(
-            path
-            for path in live_hashes.keys() | verified_hashes.keys()
-            if live_hashes.get(path) != verified_hashes.get(path)
-        )
+        detail_msg = "候选工程目录已不存在" if live_hashes is None else "候选工程目录文件内容已变化"
         interception_record = {
             "intercepted_at": _utc_now(),
             "reason": "CANDIDATE_TAMPERED",
             "message": "候选已变化，需要重新验收",
+            "detail": detail_msg,
             "candidate_path": str(candidate_dir),
             "report_path": str(report_path),
             "changed_files": changed_files,
-            "verified_hashes": verified_hashes,
+            "expected_hashes": expected_hashes,
+            "verified_hashes": report_hashes,
             "live_hashes": live_hashes,
             "eda_open_invoked": False,
         }
-        interception_path = None
-        if task_root is not None and task_root.is_dir():
-            interception_path = task_root / "08_delivery_interceptions.json"
-            existing = read_json(interception_path) if interception_path.is_file() else []
-            if not isinstance(existing, list):
-                existing = [existing]
-            existing.append(interception_record)
-            write_json(interception_path, existing)
+        interception_path = _append_delivery_interception(task_root, interception_record)
         raise BoardGuardError(
             "CANDIDATE_TAMPERED",
-            "候选已变化，需要重新验收（已阻止打开，原验收报告已保留供追溯）",
+            f"候选已变化，需要重新验收（{detail_msg}，已阻止打开，原验收报告已保留供追溯）",
             details={
+                "detail": detail_msg,
                 "changed_files": changed_files,
                 "candidate_path": str(candidate_dir),
                 "report_path": str(report_path),
-                "interception_record": str(interception_path) if interception_path else "",
+                "interception_record": interception_path,
             },
         )
 

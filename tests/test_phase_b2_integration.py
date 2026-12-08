@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import time
 import tkinter as tk
@@ -335,7 +336,35 @@ def main():
         plan = read_json(task_dir / "03_plan.json")
         confirmation = read_json(task_dir / "04_confirmation.json")
 
-        # 3. T6 候选通过后被替换拦截验证（在独立克隆目录执行，保持主任务目录完好无损）
+        # 2.5 正常可视打开合格候选工程：通过桌面按钮真实调用 lceda-pro open --headless false 并核验会话与路径
+        assert app.open_candidate_project(), "点击打开候选工程未能启动"
+        _wait_idle(root, app)
+        assert app.stage_badge_var.get() == "验收通过", f"真实可视打开失败: {app.stage_badge_var.get()} / {app.progress_detail_var.get()}"
+        open_log_path = task_dir / "08_delivery_open_evidence" / "open-candidate.json"
+        open_exit_path = task_dir / "08_delivery_open_evidence" / "open-candidate.exit.txt"
+        assert open_log_path.is_file(), "缺少 open-candidate.json 真实打开日志"
+        open_payload = read_json(open_log_path)
+        candidate_eprj = next((task_dir / "05_candidate_copy").glob("*.eprj3")).resolve()
+        open_val = open_payload.get("value") or {}
+        opened_session_id = open_val.get("sessionId")
+        assert open_payload.get("ok") is True, f"真实打开响应 ok 非 true: {open_payload}"
+        assert isinstance(opened_session_id, str) and opened_session_id.strip(), f"缺少 sessionId: {open_payload}"
+        assert open_val.get("headless") is False, f"真实打开响应非可视窗口: {open_payload}"
+        assert Path(open_val["path"]).resolve() == candidate_eprj, f"打开路径不符: {open_val}"
+
+        # 关闭本次测试打开的可视会话以保持本地客户端干净（原 open-candidate.json 日志保持不变）。
+        close_proc = subprocess.run(
+            [cli, "session", "close", "--session", opened_session_id, "--destroy", "true"],
+            capture_output=True,
+            encoding="utf-8",
+            timeout=60,
+        )
+        (task_dir / "08_delivery_open_evidence" / "cleanup-close.json").write_text(
+            close_proc.stdout or "", encoding="utf-8"
+        )
+        assert compute_manifest(original_project) == expected_files, "真实打开候选后原件指纹发生变化"
+
+        # 3A. T6 仅改候选文件拦截验证（在独立克隆目录执行，保持主任务目录完好无损）
         t6_dir = run_dir / "T6候选替换拦截测试"
         shutil.copytree(task_dir, t6_dir)
         t6_report_path = t6_dir / "06_verification" / "验收报告.json"
@@ -379,7 +408,43 @@ def main():
                 root, screenshot_dir / "05_T6候选替换拦截_默认窗口.png"
             )
 
+        # 3B. T6-B 同时篡改候选文件与报告中的 candidate_files -> 必须以 DELIVERY_REPORT_MISMATCH 拦截
+        t6b_dir = run_dir / "T6B候选与报告同改拦截测试"
+        shutil.copytree(task_dir, t6b_dir)
+        t6b_report_path = t6b_dir / "06_verification" / "验收报告.json"
+        t6b_candidate_dir = t6b_dir / "05_candidate_copy"
+        t6b_pcb = t6b_candidate_dir / "pcb" / "PCB1.epcb2"
+        t6b_pcb.write_text(t6b_pcb.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        t6b_new_hashes = compute_manifest(t6b_candidate_dir)
+        t6b_report_obj = read_json(t6b_report_path)
+        t6b_report_obj["candidate_files"] = t6b_new_hashes
+        write_json(t6b_report_path, t6b_report_obj)
+        t6b_report_before = t6b_report_path.read_bytes()
+
+        t6b_audit = json.loads(json.dumps(audit, ensure_ascii=False))
+        t6b_audit["task_dir"] = str(t6b_dir)
+        t6b_audit["candidate_path"] = str(t6b_candidate_dir)
+        t6b_audit["verification"]["report_path"] = str(t6b_report_path)
+
+        app._current_task_dir = str(t6b_dir)
+        app._current_report_path = str(t6b_report_path)
+        app._last_audit_summary = t6b_audit
+        app._delivery_blocked = False
+        app.evidence_dir_var.set(str(t6b_dir))
+        app._sync_action_buttons()
+
+        assert app.open_candidate_project(), "T6-B 打开候选调用未能启动"
+        _wait_idle(root, app)
+
+        assert not sentinel_flag.exists(), "T6-B 拦截失败：哨兵嘉立创 CLI 竟然被调用了！"
+        assert app.stage_badge_var.get() == "已阻止打开", f"T6-B 状态徽章异常: {app.stage_badge_var.get()}"
+        assert "DELIVERY_REPORT_MISMATCH" in app.progress_detail_var.get()
+        assert str(app.open_candidate_btn.cget("state")) == "disabled", "T6-B 拦截后打开候选按钮未禁用"
+        assert str(app.view_report_btn.cget("state")) == "normal", "T6-B 拦截后应继续允许查看报告"
+        assert t6b_report_path.read_bytes() == t6b_report_before, "T6-B 拦截不应修改磁盘报告"
+
         t6_interceptions = read_json(t6_dir / "08_delivery_interceptions.json")
+        t6b_interceptions = read_json(t6b_dir / "08_delivery_interceptions.json")
         checks = {
             "model_is_explicitly_simulated": sim_client.provider == "simulated-b2-integration",
             "model_requests_strictly_three": len(sim_client.seen_requests) == 3,
@@ -396,11 +461,21 @@ def main():
             "native_write_saved": audit["native_write"]["invoke_result"] == {"ok": True, "saved": True},
             "original_preserved": audit["original_preserved"] is True and original_after == expected_files,
             "candidate_matches_report": audit["candidate_matches_verified_report"] is True,
+            "real_gui_open_verified": open_payload.get("ok") is True
+            and bool(opened_session_id)
+            and open_val.get("headless") is False
+            and Path(open_val["path"]).resolve() == candidate_eprj,
             "t6_blocked_before_eda_open": (not sentinel_flag.exists())
             and len(t6_interceptions) == 1
             and t6_interceptions[0]["reason"] == "CANDIDATE_TAMPERED"
             and t6_interceptions[0]["changed_files"] == ["pcb/PCB1.epcb2"]
             and t6_interceptions[0]["eda_open_invoked"] is False,
+            "t6b_both_tampered_blocked_before_eda_open": (not sentinel_flag.exists())
+            and len(t6b_interceptions) == 1
+            and t6b_interceptions[0]["reason"] == "DELIVERY_REPORT_MISMATCH"
+            and t6b_interceptions[0]["changed_files"] == ["pcb/PCB1.epcb2"]
+            and t6b_interceptions[0]["live_diff_files"] == ["pcb/PCB1.epcb2"]
+            and t6b_interceptions[0]["eda_open_invoked"] is False,
         }
         passed = all(checks.values())
         summary_path = run_dir / "B2桌面联调汇总.json"
@@ -418,8 +493,15 @@ def main():
                 "task_dir": str(task_dir),
                 "audit_summary": str(task_dir / "07_audit_summary.json"),
                 "verification_report": audit["verification"]["report_path"],
+                "real_open_evidence_log": str(open_log_path),
+                "real_open_exit_log": str(open_exit_path),
+                "real_open_session_id": opened_session_id,
+                "real_open_path": open_val.get("path"),
+                "real_open_headless": open_val.get("headless"),
                 "t6_interception_dir": str(t6_dir),
                 "t6_interception_record": str(t6_dir / "08_delivery_interceptions.json"),
+                "t6b_interception_dir": str(t6b_dir),
+                "t6b_interception_record": str(t6b_dir / "08_delivery_interceptions.json"),
                 "screenshots": screenshots,
                 "checks": checks,
             },
