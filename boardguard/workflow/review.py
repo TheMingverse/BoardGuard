@@ -1,6 +1,7 @@
 """BoardGuard 桌面「审查已有改版」独立审查工作流（无需模型凭证，直接复用独立验收器）。"""
 
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 from pathlib import Path
 import sys
@@ -98,7 +99,7 @@ def _validate_rule_file(rule_input):
             f"验收规则文件内容无效：{exc}",
             details={"rule_path": str(rule_path)},
         ) from exc
-    return rule_path, contract
+    return rule_path, raw, contract, sha256(raw).hexdigest()
 
 
 def format_standalone_review_result(review_result):
@@ -210,6 +211,7 @@ def run_standalone_review(
     output_dir=None,
     verifier_fn=run_independent_verifier,
     on_progress=None,
+    on_snapshot_written=None,
 ):
     """在后台复用现有独立验收器审查两份本地工程（不依赖 DeepSeek 密钥，不修改原工程与改版工程）。"""
     _notify(on_progress, "validating", "正在校验原工程、改版工程路径与验收规则...")
@@ -219,7 +221,7 @@ def run_standalone_review(
     candidate_dir, candidate_eprj = _resolve_eprj_project_dir(
         candidate_input, role_label="改版工程", error_code="INVALID_CANDIDATE_PATH"
     )
-    contract_path, contract = _validate_rule_file(contract_input)
+    contract_path, contract_raw_bytes, contract, snapshot_sha256 = _validate_rule_file(contract_input)
 
     if output_dir is None:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -233,14 +235,23 @@ def run_standalone_review(
     baseline_hashes_before = compute_manifest(baseline_dir)
     candidate_hashes_before = compute_manifest(candidate_dir)
 
+    # 将刚刚校验过的原始规则字节固定保存为本次审查目录中的快照，后续独立验收器始终读取此快照。
+    review_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_path = review_dir / "验收规则快照.json"
+    snapshot_path.write_bytes(contract_raw_bytes)
+    if sha256(snapshot_path.read_bytes()).hexdigest() != snapshot_sha256:
+        raise BoardGuardError("RULE_SNAPSHOT_INTEGRITY_ERROR", "写入验收规则快照后文件指纹不一致", exit_code=2)
+    if on_snapshot_written is not None:
+        on_snapshot_written(snapshot_path, snapshot_sha256)
+
     try:
         resolved_cli = resolve_cli(cli)
     except BoardGuardError as exc:
-        review_dir.mkdir(parents=True, exist_ok=True)
         result = {
             "verdict": "UNKNOWN",
             "exit_code": exc.exit_code,
             "evidence_insufficient": True,
+            "report_view_allowed": False,
             "error_code": exc.code,
             "error_message": exc.message,
             "review_dir": str(review_dir),
@@ -248,6 +259,9 @@ def run_standalone_review(
             "report": None,
             "contract": contract,
             "contract_path": str(contract_path),
+            "contract_snapshot_path": str(snapshot_path),
+            "contract_snapshot_sha256": snapshot_sha256,
+            "report_contract_sha256": None,
             "baseline_dir": str(baseline_dir),
             "candidate_dir": str(candidate_dir),
             "baseline_eprj": str(baseline_eprj),
@@ -266,7 +280,8 @@ def run_standalone_review(
         write_json(review_dir / "独立审查摘要.json", result)
         return result
 
-    _notify(on_progress, "reviewing", "正在由嘉立创EDA只读重开临时副本并执行独立验收...")
+    _notify(on_progress, "reviewing", "已固定规则快照，正在由嘉立创EDA只读重开临时副本并执行独立验收...")
+    verifier_output_dir = review_dir / "独立验收结果"
     exit_code = 2
     report = None
     report_path_str = ""
@@ -278,8 +293,8 @@ def run_standalone_review(
             cli=resolved_cli,
             baseline_dir=baseline_dir,
             candidate_dir=candidate_dir,
-            contract_path=contract_path,
-            output_dir=review_dir,
+            contract_path=snapshot_path,
+            output_dir=verifier_output_dir,
         )
         report_path_str = str(Path(report_path).resolve()) if report_path else ""
     except BoardGuardError as exc:
@@ -297,6 +312,9 @@ def run_standalone_review(
     candidate_preserved = candidate_hashes_after == candidate_hashes_before
 
     verdict = "UNKNOWN"
+    report_view_allowed = False
+    report_contract_sha = report.get("contract_sha256") if isinstance(report, dict) else None
+
     if not error_message:
         if not isinstance(report, dict) or report.get("status") not in {"PASS", "FAIL", "UNKNOWN"}:
             error_code = "INVALID_VERIFICATION_REPORT"
@@ -306,6 +324,19 @@ def run_standalone_review(
             if raw_status == "UNKNOWN" or exit_code == 2:
                 error_code = "VERIFICATION_UNKNOWN"
                 error_message = report.get("error") or "独立验收器读回失败或返回证据不足（UNKNOWN）"
+                report_view_allowed = raw_status == "UNKNOWN" and bool(report_path_str)
+            elif not isinstance(report_contract_sha, str) or not report_contract_sha.strip():
+                error_code = "REPORT_CONTRACT_SHA_MISSING"
+                error_message = "独立验收报告缺少规则快照指纹（contract_sha256），无法确认结论对应本次规则"
+            elif report_contract_sha.strip() != snapshot_sha256:
+                error_code = "REPORT_CONTRACT_SHA_MISMATCH"
+                error_message = (
+                    f"独立验收报告中的规则指纹（{report_contract_sha.strip()[:16]}...）"
+                    f"与本次验收规则快照指纹（{snapshot_sha256[:16]}...）不一致"
+                )
+            elif report.get("contract") != contract:
+                error_code = "REPORT_CONTRACT_CONTENT_MISMATCH"
+                error_message = "独立验收报告中的规则内容（contract）与本次验收规则快照不一致"
             elif (raw_status == "PASS" and exit_code != 0) or (raw_status == "FAIL" and exit_code != 1):
                 error_code = "EXIT_CODE_STATUS_MISMATCH"
                 error_message = f"独立验收报告状态（{raw_status}）与退出码（{exit_code}）不一致"
@@ -317,11 +348,13 @@ def run_standalone_review(
                 error_message = "独立验收报告缺少目标核对信息（target）"
             else:
                 verdict = raw_status
+                report_view_allowed = bool(report_path_str)
 
     result = {
         "verdict": verdict,
         "exit_code": exit_code,
         "evidence_insufficient": verdict == "UNKNOWN",
+        "report_view_allowed": report_view_allowed,
         "error_code": error_code,
         "error_message": error_message,
         "cli": resolved_cli,
@@ -330,6 +363,9 @@ def run_standalone_review(
         "report": report,
         "contract": contract,
         "contract_path": str(contract_path),
+        "contract_snapshot_path": str(snapshot_path),
+        "contract_snapshot_sha256": snapshot_sha256,
+        "report_contract_sha256": report_contract_sha,
         "baseline_dir": str(baseline_dir),
         "candidate_dir": str(candidate_dir),
         "baseline_eprj": str(baseline_eprj),

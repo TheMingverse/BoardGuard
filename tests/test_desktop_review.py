@@ -1,8 +1,8 @@
 """BoardGuard 桌面「审查已有改版」独立审查离线单元测试。"""
 
+from hashlib import sha256
 import json
 from pathlib import Path
-import shutil
 import sys
 from tempfile import TemporaryDirectory
 import threading
@@ -17,7 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 from boardguard.core.errors import BoardGuardError
 from boardguard.core.project import compute_manifest
 from boardguard.desktop.app import BoardGuardDesktopApp
-from boardguard.workflow.review import format_standalone_review_result, run_standalone_review
+from boardguard.workflow.review import run_standalone_review
 from tests.test_phase_a_unit import _create_synthetic_project, _make_verified_cli_sentinel
 
 
@@ -44,6 +44,14 @@ def _write_rule(path, *, designator="U2", field="Description", before="旧说明
     return path
 
 
+def _attach_contract_snapshot_fields(report, contract_path):
+    """按独立验收器真实格式为模拟报告补齐 contract 与 contract_sha256。"""
+    raw = Path(contract_path).read_bytes()
+    report["contract"] = json.loads(raw.decode("utf-8-sig"))
+    report["contract_sha256"] = sha256(raw).hexdigest()
+    return report
+
+
 class DesktopStandaloneReviewTests(unittest.TestCase):
     def test_review_entry_no_deepseek_key_and_dynamic_report_rendering(self):
         with TemporaryDirectory(prefix="BoardGuard-独立审查动态展示-") as tmp:
@@ -58,13 +66,16 @@ class DesktopStandaloneReviewTests(unittest.TestCase):
 
             current_case = {"payload": None, "exit_code": 1}
             opened_reports = []
+            seen_contract_paths = []
             run_counter = {"n": 0}
 
             def _mock_verifier(*, cli, baseline_dir, candidate_dir, contract_path, output_dir):
+                seen_contract_paths.append(Path(contract_path))
                 output_dir = Path(output_dir)
                 output_dir.mkdir(parents=True, exist_ok=True)
                 report_path = output_dir / "验收报告.json"
                 report = json.loads(json.dumps(current_case["payload"], ensure_ascii=False))
+                _attach_contract_snapshot_fields(report, contract_path)
                 report["baseline_files"] = compute_manifest(baseline_dir)
                 report["candidate_files"] = compute_manifest(candidate_dir)
                 report["inputs_preserved"] = True
@@ -116,6 +127,7 @@ class DesktopStandaloneReviewTests(unittest.TestCase):
                 self.assertTrue(dlg.start_review())
                 _wait_dialog_idle(root, dlg)
 
+                self.assertEqual(seen_contract_paths[-1].name, "验收规则快照.json")
                 body_1 = dlg.result_text.get("1.0", tk.END)
                 self.assertEqual(dlg.verdict_var.get(), "审查未通过")
                 self.assertIn("审查未通过", body_1)
@@ -345,6 +357,7 @@ class DesktopStandaloneReviewTests(unittest.TestCase):
                     "new_schematic_drc_issues": [],
                     "inputs_preserved": True,
                 }
+                _attach_contract_snapshot_fields(report, contract_path)
                 report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 return 1, report, report_path
 
@@ -394,6 +407,352 @@ class DesktopStandaloneReviewTests(unittest.TestCase):
                 release.set()
                 if root.winfo_exists():
                     root.destroy()
+
+    def test_rule_snapshot_isolation_and_report_contract_checks(self):
+        with TemporaryDirectory(prefix="BoardGuard-独立审查规则快照与校验-") as tmp:
+            tmp_dir = Path(tmp)
+            baseline = _create_synthetic_project(tmp_dir / "base")
+            candidate = _create_synthetic_project(tmp_dir / "cand")
+            sentinel, _ = _make_verified_cli_sentinel(tmp_dir)
+            rule_path = _write_rule(tmp_dir / "mutable_rule.json", designator="U2", before="旧说明", after="尚未达成的目标")
+            original_bytes = rule_path.read_bytes()
+            original_sha = sha256(original_bytes).hexdigest()
+
+            # 1. 快照写入后立即改写原规则文件，验收器收到的必须是原始快照字节。
+            received = {}
+
+            def _snapshot_verifier(*, cli, baseline_dir, candidate_dir, contract_path, output_dir):
+                received["path"] = Path(contract_path)
+                received["bytes"] = Path(contract_path).read_bytes()
+                output_dir = Path(output_dir)
+                output_dir.mkdir(parents=True, exist_ok=True)
+                report_path = output_dir / "验收报告.json"
+                report = {
+                    "status": "FAIL",
+                    "findings": ["目标未达成"],
+                    "target": {
+                        "designator": "U2",
+                        "field": "Description",
+                        "before": "旧说明",
+                        "expected": "尚未达成的目标",
+                        "actual": "候选已达成的另一个值",
+                    },
+                    "unapproved_native_changes": {},
+                    "changed_protected_files": [],
+                    "new_schematic_drc_issues": [],
+                    "inputs_preserved": True,
+                }
+                _attach_contract_snapshot_fields(report, contract_path)
+                report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                return 1, report, report_path
+
+            res_snapshot = run_standalone_review(
+                baseline_input=baseline / "demo.eprj3",
+                candidate_input=candidate / "demo.eprj3",
+                contract_input=rule_path,
+                cli=str(sentinel),
+                output_dir=tmp_dir / "out-snapshot",
+                verifier_fn=_snapshot_verifier,
+                on_snapshot_written=lambda _p, _s: _write_rule(
+                    rule_path, designator="U2", before="旧说明", after="候选已达成的另一个值"
+                ),
+            )
+            self.assertEqual(received["path"].name, "验收规则快照.json")
+            self.assertEqual(received["bytes"], original_bytes)
+            self.assertEqual(res_snapshot["contract_snapshot_sha256"], original_sha)
+            self.assertEqual(Path(res_snapshot["contract_path"]), rule_path.resolve())
+            self.assertEqual(res_snapshot["verdict"], "FAIL")
+            self.assertEqual(res_snapshot["exit_code"], 1)
+            self.assertTrue(res_snapshot["report_view_allowed"])
+
+            # 2. 模拟报告指纹缺失、指纹不符、规则内容不符（即使报告声称 PASS）-> 一律「证据不足」，仅开「打开报告目录」。
+            tamper_modes = [
+                ("缺少规则指纹", "missing_sha", "REPORT_CONTRACT_SHA_MISSING"),
+                ("规则指纹不符", "wrong_sha", "REPORT_CONTRACT_SHA_MISMATCH"),
+                ("规则内容不符", "wrong_content", "REPORT_CONTRACT_CONTENT_MISMATCH"),
+            ]
+            current = {"mode": None}
+            seq = {"n": 0}
+
+            def _tampered_report_verifier(*, cli, baseline_dir, candidate_dir, contract_path, output_dir):
+                output_dir = Path(output_dir)
+                output_dir.mkdir(parents=True, exist_ok=True)
+                report_path = output_dir / "验收报告.json"
+                raw = Path(contract_path).read_bytes()
+                parsed_contract = json.loads(raw.decode("utf-8-sig"))
+                report = {
+                    "status": "PASS",
+                    "findings": [],
+                    "target": {
+                        "designator": "U2",
+                        "field": "Description",
+                        "before": parsed_contract["before"],
+                        "expected": parsed_contract["after"],
+                        "actual": parsed_contract["after"],
+                    },
+                    "unapproved_native_changes": {},
+                    "changed_protected_files": [],
+                    "new_schematic_drc_issues": [],
+                    "inputs_preserved": True,
+                    "contract": parsed_contract,
+                    "contract_sha256": sha256(raw).hexdigest(),
+                }
+                if current["mode"] == "missing_sha":
+                    report.pop("contract_sha256")
+                elif current["mode"] == "wrong_sha":
+                    report["contract_sha256"] = "0" * 64
+                elif current["mode"] == "wrong_content":
+                    report["contract"] = {**parsed_contract, "after": "被篡改后的规则目标值"}
+                report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                return 0, report, report_path
+
+            def _tampered_review_fn(**kwargs):
+                seq["n"] += 1
+                return run_standalone_review(
+                    output_dir=tmp_dir / f"out-tamper-{seq['n']}",
+                    verifier_fn=_tampered_report_verifier,
+                    **kwargs,
+                )
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = BoardGuardDesktopApp(root, cli=str(sentinel), review_fn=_tampered_review_fn, env={})
+                dlg = app.open_review_dialog(
+                    initial_baseline=str(baseline / "demo.eprj3"),
+                    initial_candidate=str(candidate / "demo.eprj3"),
+                    initial_rule=str(rule_path),
+                )
+
+                for label, mode_name, expected_err_code in tamper_modes:
+                    with self.subTest(case=label):
+                        current["mode"] = mode_name
+                        self.assertTrue(dlg.start_review())
+                        _wait_dialog_idle(root, dlg)
+
+                        self.assertEqual(dlg.verdict_var.get(), "证据不足")
+                        self.assertEqual(dlg.stage_badge_var.get(), "证据不足")
+                        self.assertEqual(dlg._last_result["error_code"], expected_err_code)
+                        self.assertIn("证据不足", dlg.result_text.get("1.0", tk.END))
+                        # 原始报告仍保留在归档目录，但禁止「查看验收报告」，只开启「打开报告目录」。
+                        self.assertTrue(Path(dlg._last_result["report_path"]).is_file())
+                        self.assertEqual(str(dlg.view_report_btn.cget("state")), "disabled")
+                        self.assertFalse(dlg.open_verification_report())
+                        self.assertEqual(str(dlg.open_dir_btn.cget("state")), "normal")
+            finally:
+                root.destroy()
+
+    def test_input_change_after_review_clears_old_result_and_closes_report_popup(self):
+        with TemporaryDirectory(prefix="BoardGuard-独立审查换输入清状态-") as tmp:
+            tmp_dir = Path(tmp)
+            base_1 = _create_synthetic_project(tmp_dir / "base1")
+            base_2 = _create_synthetic_project(tmp_dir / "base2")
+            cand_1 = _create_synthetic_project(tmp_dir / "cand1")
+            cand_2 = _create_synthetic_project(tmp_dir / "cand2")
+            sentinel, _ = _make_verified_cli_sentinel(tmp_dir)
+            rule_1 = _write_rule(tmp_dir / "rule1.json", designator="U2", before="旧U2", after="新U2")
+            rule_2 = _write_rule(tmp_dir / "rule2.json", designator="R2", before="旧R2", after="新R2")
+
+            run_seq = {"n": 0, "mode": "PASS"}
+
+            def _verifier(*, cli, baseline_dir, candidate_dir, contract_path, output_dir):
+                output_dir = Path(output_dir)
+                output_dir.mkdir(parents=True, exist_ok=True)
+                report_path = output_dir / "验收报告.json"
+                raw = Path(contract_path).read_bytes()
+                parsed = json.loads(raw.decode("utf-8-sig"))
+                if run_seq["mode"] == "PASS":
+                    report = {
+                        "status": "PASS",
+                        "findings": [],
+                        "target": {
+                            "designator": parsed["designator"],
+                            "field": parsed["field"],
+                            "before": parsed["before"],
+                            "expected": parsed["after"],
+                            "actual": parsed["after"],
+                        },
+                        "unapproved_native_changes": {},
+                        "changed_protected_files": [],
+                        "new_schematic_drc_issues": [],
+                        "inputs_preserved": True,
+                    }
+                    code = 0
+                else:
+                    report = {
+                        "status": "FAIL",
+                        "findings": ["目标未达成"],
+                        "target": {
+                            "designator": parsed["designator"],
+                            "field": parsed["field"],
+                            "before": parsed["before"],
+                            "expected": parsed["after"],
+                            "actual": parsed["before"],
+                        },
+                        "unapproved_native_changes": {},
+                        "changed_protected_files": [],
+                        "new_schematic_drc_issues": [],
+                        "inputs_preserved": True,
+                    }
+                    code = 1
+                _attach_contract_snapshot_fields(report, contract_path)
+                report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                return code, report, report_path
+
+            def _review_fn(**kwargs):
+                run_seq["n"] += 1
+                return run_standalone_review(
+                    output_dir=tmp_dir / f"round-{run_seq['n']}",
+                    verifier_fn=_verifier,
+                    **kwargs,
+                )
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = BoardGuardDesktopApp(root, cli=str(sentinel), review_fn=_review_fn, env={})
+                dlg = app.open_review_dialog(
+                    initial_baseline=str(base_1 / "demo.eprj3"),
+                    initial_candidate=str(cand_1 / "demo.eprj3"),
+                    initial_rule=str(rule_1),
+                )
+
+                # 分别替换三个输入（原工程、改版工程、验收规则），每次先取 PASS 并打开报告弹窗。
+                mutations = [
+                    ("替换原工程", lambda: dlg.baseline_var.set(str(base_2 / "demo.eprj3"))),
+                    ("替换改版工程", lambda: dlg.candidate_var.set(str(cand_2 / "demo.eprj3"))),
+                    ("替换验收规则", lambda: dlg.rule_var.set(str(rule_2))),
+                ]
+                archived_reports = []
+                for label, mutate_fn in mutations:
+                    with self.subTest(step=label):
+                        run_seq["mode"] = "PASS"
+                        self.assertTrue(dlg.start_review())
+                        _wait_dialog_idle(root, dlg)
+                        self.assertEqual(dlg.verdict_var.get(), "审查通过")
+                        old_report_path = Path(dlg._current_report_path)
+                        self.assertTrue(old_report_path.is_file())
+                        archived_reports.append(old_report_path)
+
+                        # 打开旧报告弹窗
+                        self.assertTrue(dlg.open_verification_report())
+                        root.update_idletasks()
+                        popup = dlg._report_window
+                        self.assertIsNotNone(popup)
+                        self.assertTrue(popup.winfo_exists())
+
+                        # 修改输入 -> 立即清掉旧结论、报告目录、按钮状态并关闭旧报告弹窗
+                        mutate_fn()
+                        root.update_idletasks()
+                        root.update()
+
+                        self.assertEqual(dlg.verdict_var.get(), "待重新审查")
+                        self.assertEqual(dlg.report_dir_var.get(), "-")
+                        self.assertIn("输入已变更，请重新审查", dlg.progress_detail_var.get())
+                        self.assertIn("输入已变更，请重新审查", dlg.result_text.get("1.0", tk.END))
+                        self.assertEqual(str(dlg.view_report_btn.cget("state")), "disabled")
+                        self.assertEqual(str(dlg.open_dir_btn.cget("state")), "disabled")
+                        self.assertIsNone(dlg._report_window)
+                        self.assertFalse(popup.winfo_exists())
+                        # 旧报告文件仍完好保存在原归档目录
+                        self.assertTrue(old_report_path.is_file())
+
+                # 重新点击「开始审查」后，仅显示新一轮（R2 FAIL）的结论与新报告目录。
+                run_seq["mode"] = "FAIL"
+                self.assertTrue(dlg.start_review())
+                _wait_dialog_idle(root, dlg)
+
+                self.assertEqual(dlg.verdict_var.get(), "审查未通过")
+                new_body = dlg.result_text.get("1.0", tk.END)
+                self.assertIn("R2 的说明未达到目标", new_body)
+                self.assertNotIn("U2", new_body)
+                new_report_path = Path(dlg._current_report_path)
+                self.assertTrue(new_report_path.is_file())
+                self.assertNotIn(new_report_path, archived_reports)
+            finally:
+                root.destroy()
+
+    def test_main_window_close_blocked_while_standalone_review_running(self):
+        with TemporaryDirectory(prefix="BoardGuard-主窗关闭联动保护-") as tmp:
+            tmp_dir = Path(tmp)
+            baseline = _create_synthetic_project(tmp_dir / "base")
+            candidate = _create_synthetic_project(tmp_dir / "cand")
+            sentinel, _ = _make_verified_cli_sentinel(tmp_dir)
+            rule = _write_rule(tmp_dir / "rule.json")
+
+            started = threading.Event()
+            release = threading.Event()
+            close_messages = []
+
+            def _paused_verifier(*, cli, baseline_dir, candidate_dir, contract_path, output_dir):
+                started.set()
+                release.wait(timeout=5.0)
+                output_dir = Path(output_dir)
+                output_dir.mkdir(parents=True, exist_ok=True)
+                report_path = output_dir / "验收报告.json"
+                report = {
+                    "status": "PASS",
+                    "findings": [],
+                    "target": {"designator": "U2", "field": "Description", "before": "旧说明", "expected": "新说明", "actual": "新说明"},
+                    "unapproved_native_changes": {},
+                    "changed_protected_files": [],
+                    "new_schematic_drc_issues": [],
+                    "inputs_preserved": True,
+                }
+                _attach_contract_snapshot_fields(report, contract_path)
+                report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                return 0, report, report_path
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = BoardGuardDesktopApp(
+                    root,
+                    cli=str(sentinel),
+                    review_fn=lambda **kw: run_standalone_review(
+                        output_dir=tmp_dir / "review-paused",
+                        verifier_fn=_paused_verifier,
+                        **kw,
+                    ),
+                    on_close_blocked=lambda msg: close_messages.append(msg),
+                    env={},
+                )
+                dlg = app.open_review_dialog(
+                    initial_baseline=str(baseline / "demo.eprj3"),
+                    initial_candidate=str(candidate / "demo.eprj3"),
+                    initial_rule=str(rule),
+                )
+
+                self.assertTrue(dlg.start_review())
+                self.assertTrue(started.wait(timeout=3.0))
+
+                # 1. 触发审查小窗口关闭 -> 被拦截，两窗口均保留。
+                self.assertFalse(dlg._on_close_request())
+                self.assertTrue(dlg.window.winfo_exists())
+                self.assertTrue(root.winfo_exists())
+
+                # 2. 触发主窗口关闭 -> 被拦截，提示「独立审查正在进行，请等待结束后再关闭」，两窗口均保留。
+                self.assertFalse(app._on_close_request())
+                self.assertTrue(root.winfo_exists())
+                self.assertTrue(dlg.window.winfo_exists())
+                self.assertIn("独立审查正在进行，请等待结束后再关闭", close_messages[-1])
+
+                # 3. 放行后台任务 -> 结果正常显示，之后从主窗口可正常退出。
+                release.set()
+                _wait_dialog_idle(root, dlg)
+                self.assertEqual(dlg.verdict_var.get(), "审查通过")
+                self.assertIn("U2 的说明已达到目标", dlg.result_text.get("1.0", tk.END))
+
+                self.assertTrue(app._on_close_request())
+                with self.assertRaises(tk.TclError):
+                    root.winfo_exists()
+            finally:
+                release.set()
+                try:
+                    if root.winfo_exists():
+                        root.destroy()
+                except tk.TclError:
+                    pass
 
 
 if __name__ == "__main__":

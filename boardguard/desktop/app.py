@@ -569,14 +569,29 @@ class BoardGuardDesktopApp:
     def _show_report_dialog(self, report_path):
         self._report_window = show_json_report_window(self.root, report_path, self._report_window)
 
+    def _is_review_running(self):
+        if self._review_dialog is None:
+            return False
+        try:
+            return bool(self._review_dialog.window.winfo_exists() and self._review_dialog._running)
+        except tk.TclError:
+            return False
+
     def _on_close_request(self):
-        """后台任务执行期间阻止关闭窗口，避免中断改图或验收证据写入。"""
+        """后台改版任务或独立审查执行期间阻止关闭主窗口，避免中断改图或验收证据写入。"""
         if self._running:
             message = "当前任务正在执行中，请等待本轮结束后再关闭窗口。"
             if self.on_close_blocked is not None:
                 self.on_close_blocked(message)
             else:
                 messagebox.showwarning("任务执行中", message, parent=self.root)
+            return False
+        if self._is_review_running():
+            message = "独立审查正在进行，请等待结束后再关闭。"
+            if self.on_close_blocked is not None:
+                self.on_close_blocked(message)
+            else:
+                messagebox.showwarning("独立审查进行中", message, parent=self.root)
             return False
         self.root.destroy()
         return True

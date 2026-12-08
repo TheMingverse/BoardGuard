@@ -18,6 +18,7 @@ REVIEW_STAGE_LABELS = {
     "review_pass": ("审查通过", "#047857"),
     "review_fail": ("审查未通过", "#B91C1C"),
     "review_unknown": ("证据不足", "#B45309"),
+    "inputs_changed": ("待重新审查", "#B45309"),
     "input_error": ("输入有误", "#B91C1C"),
 }
 
@@ -102,8 +103,12 @@ class StandaloneReviewDialog:
         self._poll_job = None
         self._current_review_dir = ""
         self._current_report_path = ""
+        self._report_view_allowed = False
         self._last_result = None
         self._report_window = None
+        self._active_input_signature = None
+        self._review_input_signature = None
+        self._has_displayed_outcome = False
 
         self.window = tk.Toplevel(parent)
         self.window.title("BoardGuard · 审查已有改版（独立验收）")
@@ -119,6 +124,9 @@ class StandaloneReviewDialog:
         self.report_dir_var = tk.StringVar(value="-")
 
         self._build_layout()
+        self.baseline_var.trace_add("write", self._on_inputs_changed)
+        self.candidate_var.trace_add("write", self._on_inputs_changed)
+        self.rule_var.trace_add("write", self._on_inputs_changed)
         self._clear_result_view()
         self._fit_geometry()
         self.window.bind("<Destroy>", self._on_destroy, add="+")
@@ -327,10 +335,38 @@ class StandaloneReviewDialog:
             return
 
         self.start_btn.configure(state=tk.NORMAL)
-        can_view_report = bool(self._current_report_path and Path(self._current_report_path).is_file())
+        can_view_report = (
+            self._report_view_allowed
+            and bool(self._current_report_path and Path(self._current_report_path).is_file())
+        )
         can_open_dir = bool(self._current_review_dir and Path(self._current_review_dir).is_dir())
         self.view_report_btn.configure(state=tk.NORMAL if can_view_report else tk.DISABLED)
         self.open_dir_btn.configure(state=tk.NORMAL if can_open_dir else tk.DISABLED)
+
+    def _current_input_signature(self):
+        return (
+            self.baseline_var.get().strip(),
+            self.candidate_var.get().strip(),
+            self.rule_var.get().strip(),
+        )
+
+    def _close_report_window(self):
+        if self._report_window is not None:
+            try:
+                if self._report_window.winfo_exists():
+                    self._report_window.destroy()
+            except tk.TclError:
+                pass
+            self._report_window = None
+
+    def _on_inputs_changed(self, *_args):
+        """审查结束后任一输入变化，立即清空旧结论、禁用旧报告入口并关闭旧报告弹窗。"""
+        if self._running or not self._has_displayed_outcome:
+            return
+        if self._review_input_signature is None or self._current_input_signature() != self._review_input_signature:
+            self._clear_result_view(status_text="待重新审查")
+            self._set_stage("inputs_changed", "输入已变更，请重新审查。")
+            self._set_text(self.result_text, "输入已变更，请重新审查。")
 
     def _set_controls_busy(self, busy):
         self._running = busy
@@ -351,9 +387,13 @@ class StandaloneReviewDialog:
         self._sync_buttons()
 
     def _clear_result_view(self, status_text="尚未审查"):
+        self._close_report_window()
         self._current_review_dir = ""
         self._current_report_path = ""
+        self._report_view_allowed = False
         self._last_result = None
+        self._review_input_signature = None
+        self._has_displayed_outcome = False
         self.verdict_var.set(status_text)
         self.verdict_badge.configure(fg="#374151", bg="#E5E7EB")
         self.report_dir_var.set("-")
@@ -370,6 +410,7 @@ class StandaloneReviewDialog:
         rule_input = self.rule_var.get().strip()
 
         self._clear_result_view("正在审查...")
+        self._active_input_signature = (baseline_input, candidate_input, rule_input)
         self._set_controls_busy(True)
         self._set_stage("validating", "正在校验输入路径与验收规则...")
         self._set_text(self.result_text, "正在后台调用嘉立创EDA只读重开临时副本并执行独立验收，请稍候...")
@@ -431,6 +472,9 @@ class StandaloneReviewDialog:
 
         if kind == "input_error":
             _, code, message = event
+            self._review_input_signature = self._active_input_signature or self._current_input_signature()
+            self._has_displayed_outcome = True
+            self._report_view_allowed = False
             self._set_stage("input_error", f"输入或规则有误 [{code}]：{message}")
             self.verdict_var.set("输入有误")
             self.verdict_badge.configure(fg="#FFFFFF", bg="#B91C1C")
@@ -443,6 +487,9 @@ class StandaloneReviewDialog:
 
         if kind == "unknown_error":
             _, code, message = event
+            self._review_input_signature = self._active_input_signature or self._current_input_signature()
+            self._has_displayed_outcome = True
+            self._report_view_allowed = False
             self._set_stage("review_unknown", f"证据不足 [{code}]：{message}")
             self.verdict_var.set("证据不足")
             self.verdict_badge.configure(fg="#FFFFFF", bg="#B45309")
@@ -454,9 +501,12 @@ class StandaloneReviewDialog:
 
     def _render_result(self, result):
         self._last_result = result
+        self._review_input_signature = self._active_input_signature or self._current_input_signature()
+        self._has_displayed_outcome = True
         verdict = result.get("verdict", "UNKNOWN")
         self._current_review_dir = result.get("review_dir", "")
         self._current_report_path = result.get("report_path", "")
+        self._report_view_allowed = bool(result.get("report_view_allowed", verdict in {"PASS", "FAIL"}))
         if self._current_review_dir:
             self.report_dir_var.set(self._current_review_dir)
 
@@ -478,7 +528,7 @@ class StandaloneReviewDialog:
             self.verdict_badge.configure(fg="#FFFFFF", bg="#B45309")
 
     def open_verification_report(self):
-        if not self._current_report_path or not Path(self._current_report_path).is_file():
+        if not self._report_view_allowed or not self._current_report_path or not Path(self._current_report_path).is_file():
             return False
         if self.open_report_fn is not None:
             self.open_report_fn(self._current_report_path)
