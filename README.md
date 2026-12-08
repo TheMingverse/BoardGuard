@@ -71,6 +71,8 @@ python -B -X utf8 tests/test_phase_a_integration.py
 
 桌面单窗口基于 Python `Tkinter/ttk`，通过 DeepSeek（`deepseek-flash`，非流式，关闭思考模式）多轮工具调用驱动本地两步查询，并在窗口展示待确认计划（本轮仅生成待确认计划，不执行确认与写入）。
 
+**B 阶段第一步已通过真实服务验收。** Windows 窗口通过 DeepSeek API 查询公开电子徽章工程中的 R2，用嘉立创读回原说明，生成准确的追加计划并停在「等待确认」。样例原件的 5 个文件指纹一致。
+
 ```powershell
 python -B -X utf8 -m boardguard.desktop
 ```
