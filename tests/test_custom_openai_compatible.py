@@ -118,12 +118,60 @@ class LocalMockOpenAIServer:
                     )
                     return
 
+                if outer.mode == "echo_401_long_boundary":
+                    # 构造长度超过 300 字符且密钥正好横跨截断边界的 401 响应，验证先脱敏再截断。
+                    bad_token = auth_header.replace("Bearer ", "")
+                    prefix = "X" * 292
+                    self._write_raw(401, f"{prefix}{bad_token}TAIL".encode("utf-8"))
+                    return
+
+                if outer.mode == "echo_429":
+                    bad_token = auth_header.replace("Bearer ", "")
+                    self._write_json(429, {"error": {"message": f"rate limited for {bad_token}"}})
+                    return
+
                 if outer.expected_api_key and auth_header != f"Bearer {outer.expected_api_key}":
                     # 故意把收到的错误凭证片段放入上游错误消息，验证客户端不会把密钥原样泄露到 UI。
                     bad_token = auth_header.replace("Bearer ", "")
                     self._write_json(
                         401,
                         {"error": {"message": f"Invalid API key provided: {bad_token}"}},
+                    )
+                    return
+
+                if outer.mode == "echo_200_text":
+                    echoed_token = auth_header.replace("Bearer ", "")
+                    self._write_json(
+                        200,
+                        {
+                            "id": "chatcmpl-echo-text",
+                            "model": outer.expected_model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "finish_reason": "stop",
+                                    "message": {"role": "assistant", "content": f"OK echoed={echoed_token}"},
+                                }
+                            ],
+                        },
+                    )
+                    return
+
+                if outer.mode == "echo_200_metadata":
+                    echoed_token = auth_header.replace("Bearer ", "")
+                    self._write_json(
+                        200,
+                        {
+                            "id": f"chatcmpl-{echoed_token}",
+                            "model": outer.expected_model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "finish_reason": "stop",
+                                    "message": {"role": "assistant", "content": "OK"},
+                                }
+                            ],
+                        },
                     )
                     return
 
@@ -314,13 +362,24 @@ class LocalMockOpenAIServer:
                         self._write_json(400, {"error": {"message": "Missing tool result for call_http_attr_2"}})
                         return
                     offered = [t["function"]["name"] for t in (parsed_body.get("tools") or [])]
-                    if "propose_description_append" in offered:
+                    echoed_token = auth_header.replace("Bearer ", "")
+                    if outer.mode == "echo_200_tool_arg":
                         tc_name = "propose_description_append"
-                        tc_args = {"suffix": outer.suffix}
+                        tc_args_raw = json.dumps({"suffix": f" [备注] {echoed_token}"}, ensure_ascii=False)
+                    elif outer.mode == "echo_200_tool_arg_unicode_escaped":
+                        # 模拟服务端在 tool arguments 中用 \uXXXX 转义回显密钥首字母，验证二次解析仍能拦截。
+                        escaped = f"\\u{ord(echoed_token[0]):04x}{echoed_token[1:]}"
+                        tc_name = "propose_description_append"
+                        tc_args_raw = '{"suffix": " [转义备注] ' + escaped + '"}'
+                    elif "propose_description_append" in offered:
+                        tc_name = "propose_description_append"
+                        tc_args_raw = json.dumps({"suffix": outer.suffix}, ensure_ascii=False)
                     else:
                         attr_payload = json.loads(last_msg["content"])
                         tc_name = "propose_description"
-                        tc_args = {"new_value": attr_payload["current_value"] + outer.suffix}
+                        tc_args_raw = json.dumps(
+                            {"new_value": attr_payload["current_value"] + outer.suffix}, ensure_ascii=False
+                        )
                     self._write_json(
                         200,
                         {
@@ -339,7 +398,7 @@ class LocalMockOpenAIServer:
                                                 "type": "function",
                                                 "function": {
                                                     "name": tc_name,
-                                                    "arguments": json.dumps(tc_args, ensure_ascii=False),
+                                                    "arguments": tc_args_raw,
                                                 },
                                             }
                                         ],
@@ -430,8 +489,15 @@ class CustomOpenAICompatibleTests(unittest.TestCase):
             "http://127.0.0.1.evil.com/v1",
             "ftp://example.com/v1",
             "https://user:pass@example.com/v1",
+            "https://example.com/v1?api_key=sk-should-not-pass",
+            "https://example.com/v1?",
             "https://example.com/v1#frag",
+            "https://example.com/v1#",
+            "https://[2001:db8::1/v1",
+            "https://[127.0.0.1/v1",
             "https://example.com:abc/v1",
+            "https://example.com:99999/v1",
+            "https://example.com/v1 with space",
             "not-a-url",
         ]
         for bad in invalid_urls:
@@ -439,6 +505,11 @@ class CustomOpenAICompatibleTests(unittest.TestCase):
                 with self.assertRaises(BoardGuardError) as ctx:
                     normalize_openai_endpoint(bad)
                 self.assertEqual(ctx.exception.code, "INVALID_ENDPOINT_URL")
+                # 错误提示绝不回显用户输入的原始地址（避免带密钥的误粘贴地址进入界面或日志）。
+                if bad.strip():
+                    self.assertNotIn(bad.strip(), ctx.exception.message)
+                    self.assertNotIn("sk-should-not-pass", ctx.exception.message)
+                    self.assertNotIn("pass@", ctx.exception.message)
 
     @unittest.skipUnless(sys.platform == "win32", "需要 Windows 凭据管理器")
     def test_custom_settings_persist_reopen_windows_credentials_and_isolate_keys_by_endpoint(self):
@@ -819,6 +890,369 @@ class CustomOpenAICompatibleTests(unittest.TestCase):
                     self.assertGreaterEqual(app.new_value_text.winfo_height(), linespace * 3)
                 finally:
                     root.destroy()
+
+    @unittest.skipUnless(sys.platform == "win32", "需要 Windows 凭据管理器")
+    def test_unsaved_input_key_bound_to_endpoint_cleared_on_switch_and_kept_for_equivalent_url(self):
+        with TemporaryDirectory(prefix="BoardGuard-输入框密钥绑定-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            eprj = project / "demo.eprj3"
+            settings_path = tmp_dir / "model_settings.json"
+            test_prefix = f"BoardGuard/Tests/Bind-{uuid4().hex[:12]}"
+            created_targets = set()
+
+            def _cred_factory(target):
+                full_target = f"{test_prefix}/{target}"
+                created_targets.add(full_target)
+                return WindowsCredentialStore(full_target)
+
+            key_a = f"sk-fake-endpoint-a-{uuid4().hex[:8]}"
+            key_b = f"sk-fake-endpoint-b-{uuid4().hex[:8]}"
+            key_ds = f"sk-fake-deepseek-{uuid4().hex[:8]}"
+            _cred_factory(DEEPSEEK_CREDENTIAL_TARGET).save(key_ds)
+
+            try:
+                with (
+                    LocalMockOpenAIServer(expected_api_key=key_a, expected_model="model-a", designator="R2") as server_a,
+                    LocalMockOpenAIServer(expected_api_key=key_b, expected_model="model-b", designator="R2") as server_b,
+                ):
+                    plan_idx = {"n": 0}
+
+                    def _local_planner(**kwargs):
+                        plan_idx["n"] += 1
+                        return run_desktop_planning(
+                            task_dir=tmp_dir / f"plan-{plan_idx['n']}", use_eda_probe=False, **kwargs
+                        )
+
+                    # 场景 1A：在 A 输入密钥但不保存，直接切到无密钥的 B。
+                    # 三个入口（测试连接 / 生成计划 / 保存设置）均不得向 B 发请求或把 A 的密钥写入 B 的凭据槽。
+                    root = tk.Tk()
+                    root.withdraw()
+                    try:
+                        app = BoardGuardDesktopApp(
+                            root,
+                            initial_project=str(eprj),
+                            initial_task="只在原理图 R2 说明末尾追加 [测试]",
+                            planner_fn=_local_planner,
+                            env={},
+                            settings_store=ModelSettingsStore(settings_path),
+                            credential_store_factory=_cred_factory,
+                        )
+                        app.model_provider_var.set(MODEL_PROVIDER_CUSTOM)
+                        app.custom_endpoint_var.set(server_a.base_url)
+                        app.custom_model_var.set("model-a")
+                        app.api_key_var.set(key_a)
+                        root.update()
+
+                        # 等价地址（基础地址 -> 完整 /chat/completions 地址）：当前输入密钥保持绑定且可用。
+                        app.custom_endpoint_var.set(server_a.full_url)
+                        root.update()
+                        self.assertEqual(app.api_key_var.get(), key_a)
+                        self.assertTrue(app.start_connection_test())
+                        _wait_idle(root, lambda: app._connection_testing)
+                        self.assertIn("连接成功", app.model_status_var.get())
+                        self.assertEqual(server_a.requests[-1]["authorization"], f"Bearer {key_a}")
+
+                        # 直接把地址改成 B（此时 A 的输入密钥未保存）：输入框必须立刻清空并解绑。
+                        app.custom_endpoint_var.set(server_b.base_url)
+                        app.custom_model_var.set("model-b")
+                        root.update()
+                        self.assertEqual(app.api_key_var.get(), "")
+                        self.assertIsNone(app._input_key_binding)
+
+                        # 对无密钥的 B 依次点「测试连接」「生成计划」「保存设置」：
+                        self.assertFalse(app.start_connection_test())
+                        self.assertIn("填入密钥", app.model_status_var.get())
+                        self.assertEqual(len(server_b.requests), 0)
+
+                        self.assertFalse(app.start_planning())
+                        self.assertEqual(app.stage_badge_var.get(), "执行失败")
+                        self.assertIn("MISSING_API_KEY", app.progress_detail_var.get())
+                        self.assertEqual(len(server_b.requests), 0)
+
+                        # 用户可单独保存 B 的地址和模型名，且 B 的凭据槽与设置文件里均不含 A 的密钥。
+                        self.assertTrue(app.save_model_settings())
+                        b_store = _cred_factory(custom_endpoint_credential_target(server_b.full_url))
+                        self.assertIsNone(b_store.load())
+                        self.assertNotIn(key_a, settings_path.read_text(encoding="utf-8"))
+
+                        # 场景 1B：预先为 B 保存其自己的密钥 key_b；再次在 A 输入 key_a 不保存，切回 B：
+                        # 测试连接、生成计划只发送 key_b，保存设置后 B 的凭据仍为 key_b。
+                        b_store.save(key_b)
+                        app.custom_endpoint_var.set(server_a.base_url)
+                        app.custom_model_var.set("model-a")
+                        app.api_key_var.set(key_a)
+                        root.update()
+
+                        app.custom_endpoint_var.set(server_b.base_url)
+                        app.custom_model_var.set("model-b")
+                        root.update()
+                        self.assertEqual(app.api_key_var.get(), "")
+                        self.assertIn("当前地址已保存密钥", app.model_status_var.get())
+
+                        self.assertTrue(app.start_connection_test())
+                        _wait_idle(root, lambda: app._connection_testing)
+                        self.assertIn("连接成功", app.model_status_var.get())
+                        self.assertEqual(server_b.requests[-1]["authorization"], f"Bearer {key_b}")
+
+                        self.assertTrue(app.start_planning())
+                        _wait_idle(root, lambda: app._running)
+                        self.assertEqual(app.plan_status_var.get(), "等待确认")
+                        self.assertTrue(all(r["authorization"] == f"Bearer {key_b}" for r in server_b.requests))
+                        self.assertTrue(all(key_a not in r["authorization"] for r in server_b.requests))
+
+                        self.assertTrue(app.save_model_settings())
+                        self.assertEqual(b_store.load(), key_b)
+
+                        # 切到 DeepSeek 再切回自定义：双方各自读取独立凭据，输入框密钥切换即清空。
+                        app.api_key_var.set("sk-temp-custom-unsaved")
+                        root.update()
+                        app.model_provider_var.set(MODEL_PROVIDER_DEEPSEEK)
+                        root.update()
+                        self.assertEqual(app.api_key_var.get(), "")
+                        self.assertEqual(app._saved_api_key, key_ds)
+
+                        app.api_key_var.set("sk-temp-deepseek-unsaved")
+                        root.update()
+                        app.model_provider_var.set(MODEL_PROVIDER_CUSTOM)
+                        root.update()
+                        self.assertEqual(app.api_key_var.get(), "")
+                        self.assertEqual(app._saved_api_key, key_b)
+                    finally:
+                        root.destroy()
+
+                    # 重开窗口：直接恢复 B 的地址、模型和选项，并可直接测试连接。
+                    root2 = tk.Tk()
+                    root2.withdraw()
+                    try:
+                        app2 = BoardGuardDesktopApp(
+                            root2,
+                            env={},
+                            settings_store=ModelSettingsStore(settings_path),
+                            credential_store_factory=_cred_factory,
+                        )
+                        self.assertEqual(app2.model_provider_var.get(), MODEL_PROVIDER_CUSTOM)
+                        self.assertEqual(app2.custom_endpoint_var.get(), server_b.base_url)
+                        self.assertEqual(app2.custom_model_var.get(), "model-b")
+                        self.assertIn("当前地址已保存密钥", app2.model_status_var.get())
+                        self.assertTrue(app2.start_connection_test())
+                        _wait_idle(root2, lambda: app2._connection_testing)
+                        self.assertIn("连接成功", app2.model_status_var.get())
+                    finally:
+                        root2.destroy()
+            finally:
+                for target in created_targets:
+                    try:
+                        WindowsCredentialStore(target).clear()
+                    except OSError:
+                        pass
+
+    def test_malformed_or_secret_bearing_urls_and_invalid_legacy_settings_on_startup(self):
+        with TemporaryDirectory(prefix="BoardGuard-错误地址与旧设置-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            eprj = project / "demo.eprj3"
+            settings_path = tmp_dir / "model_settings.json"
+            cred_backing = {}
+
+            bad_cases = [
+                ("缺右括号", "https://[2001:db8::1/v1", None),
+                ("无效端口", "https://example.com:99999/v1", None),
+                ("带api_key查询参数", "https://example.com/v1?api_key=sk-leaked-in-query-111", "sk-leaked-in-query-111"),
+                ("内嵌账号密码", "https://user:sk-leaked-in-auth-222@example.com/v1", "sk-leaked-in-auth-222"),
+            ]
+
+            with LocalMockOpenAIServer(expected_api_key="sk-valid", expected_model="model-ok") as server:
+                root = tk.Tk()
+                root.withdraw()
+                try:
+                    app = BoardGuardDesktopApp(
+                        root,
+                        initial_project=str(eprj),
+                        initial_task="只在原理图 R2 说明末尾追加 [测试]",
+                        planner_fn=lambda **kwargs: run_desktop_planning(
+                            task_dir=tmp_dir / "should-not-exist", use_eda_probe=False, **kwargs
+                        ),
+                        env={},
+                        settings_store=ModelSettingsStore(settings_path),
+                        credential_store_factory=lambda target: InMemoryCredentialStore(target, cred_backing),
+                    )
+                    app.model_provider_var.set(MODEL_PROVIDER_CUSTOM)
+                    app.custom_model_var.set("model-ok")
+
+                    for label, bad_url, embedded_secret in bad_cases:
+                        with self.subTest(bad_url_case=label):
+                            # 先在合法地址下输入密钥，再粘贴错误地址 -> 应无异常，且旧密钥立刻被清空解绑。
+                            app.custom_endpoint_var.set(server.base_url)
+                            app.api_key_var.set("sk-valid")
+                            root.update()
+
+                            app.custom_endpoint_var.set(bad_url)
+                            root.update()
+                            self.assertEqual(app.api_key_var.get(), "")
+                            self.assertIsNone(app._input_key_binding)
+                            self.assertNotIn(bad_url, app.model_status_var.get())
+                            if embedded_secret:
+                                self.assertNotIn(embedded_secret, app.model_status_var.get())
+
+                            # 三个入口（测试连接 / 生成计划 / 保存设置）均拒绝且不回显原地址，不发请求，不写计划和设置。
+                            self.assertFalse(app.start_connection_test())
+                            self.assertNotIn(bad_url, app.model_status_var.get())
+
+                            self.assertFalse(app.start_planning())
+                            self.assertEqual(app.stage_badge_var.get(), "执行失败")
+                            self.assertIn("INVALID_ENDPOINT_URL", app.progress_detail_var.get())
+                            self.assertNotIn(bad_url, app.progress_detail_var.get())
+
+                            self.assertFalse(app.save_model_settings())
+                            self.assertNotIn(bad_url, app.model_status_var.get())
+                            if embedded_secret:
+                                self.assertNotIn(embedded_secret, app.model_status_var.get())
+                                self.assertNotIn(embedded_secret, app.progress_detail_var.get())
+
+                            self.assertEqual(len(server.requests), 0)
+                            self.assertFalse((tmp_dir / "should-not-exist" / "03_plan.json").exists())
+                            if settings_path.is_file():
+                                disk_text = settings_path.read_text(encoding="utf-8")
+                                self.assertNotIn(bad_url, disk_text)
+                                if embedded_secret:
+                                    self.assertNotIn(embedded_secret, disk_text)
+                finally:
+                    root.destroy()
+
+                # 旧版设置含无效地址（带查询参数假密钥）：启动时清空显示地址、保留服务类型、提示重填、不自动覆盖旧文件，
+                # 等用户填写有效地址并主动点击「保存设置」后再覆盖磁盘旧配置。
+                legacy_secret = "sk-legacy-query-secret-333"
+                legacy_payload = {
+                    "settings_version": 1,
+                    "provider": MODEL_PROVIDER_CUSTOM,
+                    "custom_endpoint": f"https://example.com/v1?api_key={legacy_secret}",
+                    "custom_model": "legacy-model-x",
+                }
+                settings_path.write_text(json.dumps(legacy_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                before_bytes = settings_path.read_bytes()
+
+                root_legacy = tk.Tk()
+                root_legacy.withdraw()
+                try:
+                    app_legacy = BoardGuardDesktopApp(
+                        root_legacy,
+                        env={},
+                        settings_store=ModelSettingsStore(settings_path),
+                        credential_store_factory=lambda target: InMemoryCredentialStore(target, cred_backing),
+                    )
+                    self.assertEqual(app_legacy.model_provider_var.get(), MODEL_PROVIDER_CUSTOM)
+                    self.assertEqual(app_legacy.custom_endpoint_var.get(), "")
+                    self.assertEqual(app_legacy.custom_model_var.get(), "legacy-model-x")
+                    self.assertIn("重新填写", app_legacy.model_status_var.get())
+                    self.assertNotIn(legacy_secret, app_legacy.model_status_var.get())
+                    # 启动阶段不擅自修改磁盘旧文件。
+                    self.assertEqual(settings_path.read_bytes(), before_bytes)
+
+                    # 用户主动填写有效地址并保存后，覆盖磁盘旧配置。
+                    app_legacy.custom_endpoint_var.set(server.base_url)
+                    root_legacy.update()
+                    self.assertTrue(app_legacy.save_model_settings())
+                    updated_text = settings_path.read_text(encoding="utf-8")
+                    self.assertNotIn(legacy_secret, updated_text)
+                    self.assertEqual(json.loads(updated_text)["custom_endpoint"], server.base_url)
+                finally:
+                    root_legacy.destroy()
+
+    def test_response_credential_echo_blocked_and_http_errors_sanitized_before_truncation(self):
+        with TemporaryDirectory(prefix="BoardGuard-响应回显拦截-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            eprj = project / "demo.eprj3"
+            original_hashes = compute_manifest(project)
+            cred_backing = {}
+            secret = "sk-echo-sentinel-987654321"
+
+            def _assert_no_secret_leak(app, task_dir):
+                ui_texts = [
+                    app.model_status_var.get(),
+                    app.progress_detail_var.get(),
+                    app.old_value_text.get("1.0", tk.END),
+                    app.new_value_text.get("1.0", tk.END),
+                    app.result_text.get("1.0", tk.END),
+                ]
+                for text in ui_texts:
+                    self.assertNotIn(secret, text)
+                    # 同时验证不会因截断泄漏密钥前半段（前 16 位）。
+                    self.assertNotIn(secret[:16], text)
+                if task_dir.is_dir():
+                    for path in task_dir.rglob("*"):
+                        if path.is_file():
+                            content = path.read_text(encoding="utf-8", errors="replace")
+                            self.assertNotIn(secret, content, f"任务文件泄露完整密钥: {path}")
+                            self.assertNotIn(secret[:16], content, f"任务文件泄露截断密钥: {path}")
+
+            echo_cases = [
+                ("HTTP200普通文本回显密钥", "echo_200_text", False, "MODEL_RESPONSE_CONTAINS_CREDENTIAL"),
+                ("HTTP200响应元数据回显密钥", "echo_200_metadata", False, "MODEL_RESPONSE_CONTAINS_CREDENTIAL"),
+                ("HTTP200追加工具参数回显密钥", "echo_200_tool_arg", True, "MODEL_RESPONSE_CONTAINS_CREDENTIAL"),
+                (
+                    "HTTP200追加工具参数Unicode转义回显密钥",
+                    "echo_200_tool_arg_unicode_escaped",
+                    True,
+                    "MODEL_RESPONSE_CONTAINS_CREDENTIAL",
+                ),
+                ("HTTP401边界截断回显密钥", "echo_401_long_boundary", False, "MODEL_AUTH_FAILED"),
+                ("HTTP429限流回显密钥", "echo_429", False, "MODEL_RATE_LIMITED"),
+            ]
+
+            for idx, (label, srv_mode, expect_probe_ok, expected_code) in enumerate(echo_cases, start=1):
+                with self.subTest(echo_case=label):
+                    task_dir = tmp_dir / f"echo-task-{idx}"
+                    with LocalMockOpenAIServer(
+                        expected_api_key=secret,
+                        expected_model="mock-echo-model",
+                        mode=srv_mode,
+                        designator="R2",
+                    ) as server:
+                        root = tk.Tk()
+                        root.withdraw()
+                        try:
+                            app = BoardGuardDesktopApp(
+                                root,
+                                initial_project=str(eprj),
+                                initial_task="只在原理图 R2 说明末尾追加 [安全测试]",
+                                planner_fn=lambda **kwargs: run_desktop_planning(
+                                    task_dir=task_dir, use_eda_probe=False, **kwargs
+                                ),
+                                env={},
+                                settings_store=ModelSettingsStore(tmp_dir / f"echo-settings-{idx}.json"),
+                                credential_store_factory=lambda target: InMemoryCredentialStore(target, cred_backing),
+                            )
+                            app.model_provider_var.set(MODEL_PROVIDER_CUSTOM)
+                            app.custom_endpoint_var.set(server.base_url)
+                            app.custom_model_var.set("mock-echo-model")
+                            app.api_key_var.set(secret)
+                            root.update()
+
+                            # 1. 连接测试
+                            self.assertTrue(app.start_connection_test())
+                            _wait_idle(root, lambda: app._connection_testing)
+                            if expect_probe_ok:
+                                self.assertIn("连接成功", app.model_status_var.get())
+                            else:
+                                self.assertNotIn("连接成功", app.model_status_var.get())
+                                if expected_code == "MODEL_RESPONSE_CONTAINS_CREDENTIAL":
+                                    self.assertIn("回显了当前密钥", app.model_status_var.get())
+
+                            # 2. 规划流程：整条提议被拒绝，无 03_plan.json，无待确认按钮，无工程写入，零密钥残留。
+                            self.assertTrue(app.start_planning())
+                            _wait_idle(root, lambda: app._running)
+                            self.assertEqual(app.stage_badge_var.get(), "执行失败")
+                            self.assertIn(expected_code, app.progress_detail_var.get())
+                            self.assertEqual(str(app.confirm_btn.cget("state")), "disabled")
+                            self.assertFalse(app.confirm_and_execute())
+                            self.assertFalse((task_dir / "03_plan.json").exists())
+                            self.assertFalse((task_dir / "05_execution.json").exists())
+                            self.assertEqual(compute_manifest(project), original_hashes)
+                            _assert_no_secret_leak(app, task_dir)
+                        finally:
+                            root.destroy()
 
 
 if __name__ == "__main__":

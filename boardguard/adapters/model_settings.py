@@ -13,6 +13,7 @@ from boardguard.adapters.openai_compatible import (
     MODEL_PROVIDER_CUSTOM,
     MODEL_PROVIDER_DEEPSEEK,
     VALID_MODEL_PROVIDERS,
+    normalize_openai_endpoint,
 )
 
 DEEPSEEK_CREDENTIAL_TARGET = "BoardGuard/DeepSeek"
@@ -72,6 +73,9 @@ class ModelSettingsStore:
 
     def save(self, settings):
         cleaned = _sanitize_settings(settings)
+        if cleaned["custom_endpoint"]:
+            # 写入前强制核验自定义服务地址，禁止将含查询参数、账号密码或格式错误的地址落盘。
+            normalize_openai_endpoint(cleaned["custom_endpoint"])
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(cleaned, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         self.path.write_text(payload, encoding="utf-8")
@@ -88,7 +92,10 @@ class InMemoryModelSettingsStore:
         return dict(self._data)
 
     def save(self, settings):
-        self._data = _sanitize_settings(settings)
+        cleaned = _sanitize_settings(settings)
+        if cleaned["custom_endpoint"]:
+            normalize_openai_endpoint(cleaned["custom_endpoint"])
+        self._data = cleaned
         return dict(self._data)
 
 

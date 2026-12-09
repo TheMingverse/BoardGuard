@@ -15,9 +15,11 @@ from boardguard.adapters.openai_compatible import (
     MODEL_PROVIDER_CUSTOM,
     MODEL_PROVIDER_DEEPSEEK,
     OpenAICompatibleClient,
+    _raise_if_credential_echoed,
     normalize_model_provider,
     normalize_openai_endpoint,
     resolve_custom_api_key,
+    sanitize_secret,
 )
 from boardguard.core.contract import (
     EDIT_MODE_APPEND,
@@ -395,9 +397,16 @@ def run_desktop_planning(
     stage = "NEED_FIND"
 
     try:
+        client_secret = getattr(client, "_api_key", None)
         for round_index in range(1, max_rounds + 1):
             _notify(on_progress, "connecting_model", f"连接模型（第 {round_index}/{max_rounds} 轮）...")
             response = client.chat_completions(messages=messages, tools=active_tools)
+            if client_secret:
+                _raise_if_credential_echoed(
+                    client_secret,
+                    parsed_data=response,
+                    tool_calls=(response.get("message") or {}).get("tool_calls"),
+                )
             assistant_msg = response["message"]
             tool_calls = assistant_msg["tool_calls"]
             assistant_content = assistant_msg.get("content")
@@ -691,6 +700,12 @@ def run_desktop_planning(
             details={"max_rounds": max_rounds},
         )
     except BoardGuardError as exc:
+        client_secret = getattr(client, "_api_key", None)
+        safe_message = sanitize_secret(exc.message, client_secret) if client_secret else exc.message
+        safe_details = {}
+        for k, v in (exc.details or {}).items():
+            safe_details[k] = sanitize_secret(v, client_secret) if (client_secret and isinstance(v, str)) else v
+        safe_exc = BoardGuardError(exc.code, safe_message, details=safe_details, exit_code=exc.exit_code)
         if (
             rounds
             and rounds[-1].get("executed_tool") is None
@@ -701,7 +716,7 @@ def run_desktop_planning(
                 "name": req_tc.get("name"),
                 "arguments": req_tc.get("arguments"),
                 "ok": False,
-                "error": exc.to_dict(),
+                "error": safe_exc.to_dict(),
             }
         _persist_exchange_and_summary(
             task_root=task_root,
@@ -712,12 +727,12 @@ def run_desktop_planning(
             client=client,
             rounds=rounds,
             status="FAILED",
-            error=exc.to_dict(),
+            error=safe_exc.to_dict(),
             max_rounds=max_rounds,
         )
         raise BoardGuardError(
-            exc.code,
-            exc.message,
-            details={**exc.details, "task_dir": str(task_root)},
-            exit_code=exc.exit_code,
+            safe_exc.code,
+            safe_exc.message,
+            details={**safe_exc.details, "task_dir": str(task_root)},
+            exit_code=safe_exc.exit_code,
         ) from exc

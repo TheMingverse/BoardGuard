@@ -1,9 +1,10 @@
 """标准 OpenAI Chat Completions 兼容客户端（Python 标准库，禁止自动跟随重定向）。"""
 
+import ipaddress
 import json
 import socket
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from boardguard.core.errors import BoardGuardError
@@ -69,7 +70,52 @@ def sanitize_secret(text, secret):
     cleaned = str(text)
     if secret:
         cleaned = cleaned.replace(secret, "[REDACTED]")
+        encoded = quote(secret, safe="")
+        if encoded and encoded != secret:
+            cleaned = cleaned.replace(encoded, "[REDACTED]")
     return cleaned
+
+
+def _contains_secret_text(text, secret):
+    if not secret or not isinstance(text, str) or not text:
+        return False
+    if secret in text:
+        return True
+    encoded = quote(secret, safe="")
+    return bool(encoded and encoded != secret and encoded in text)
+
+
+def _tree_contains_secret(obj, secret):
+    if not secret:
+        return False
+    if isinstance(obj, str):
+        return _contains_secret_text(obj, secret)
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if _tree_contains_secret(k, secret) or _tree_contains_secret(v, secret):
+                return True
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_tree_contains_secret(item, secret) for item in obj)
+    return False
+
+
+def _validate_hostname(hostname, raw_netloc):
+    if not hostname:
+        raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址缺少有效主机名，请核对地址格式", exit_code=2)
+    if any(ch.isspace() or ch in "/\\?#@[]" for ch in hostname):
+        raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址中的主机名格式无效，请核对地址格式", exit_code=2)
+    if ":" in hostname:
+        # IPv6 字面量必须能被标准库解析。
+        try:
+            ipaddress.ip_address(hostname)
+        except ValueError as exc:
+            raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址中的 IPv6 主机格式无效，请核对地址格式", exit_code=2) from exc
+    else:
+        if "[" in raw_netloc or "]" in raw_netloc:
+            raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址中的方括号格式无效，请核对地址格式", exit_code=2)
+        if hostname.startswith(".") or hostname.endswith(".") or ".." in hostname:
+            raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址中的主机名格式无效，请核对地址格式", exit_code=2)
 
 
 def normalize_model_provider(provider):
@@ -88,13 +134,21 @@ def normalize_openai_endpoint(raw_url):
 
     - 支持基础地址（如 `https://example.com/v1`），本地自动补齐 `/chat/completions`；
     - 支持直接粘贴以 `/chat/completions` 结尾的完整地址；
-    - 远端网络服务强制 HTTPS，仅 `localhost` 或 `127.0.0.1` 允许 HTTP 本地联调。
+    - 远端网络服务强制 HTTPS，仅 `localhost` 或 `127.0.0.1` 允许 HTTP 本地联调；
+    - 拒绝查询参数（?）、片段标识（#）、内嵌账号密码与格式错误的地址，错误提示不回显用户输入。
     """
     if not isinstance(raw_url, str) or not raw_url.strip():
         raise BoardGuardError("INVALID_ENDPOINT_URL", "请输入模型服务地址", exit_code=2)
 
     cleaned = raw_url.strip()
-    parsed = urlsplit(cleaned)
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址格式无效，不能包含空白或控制字符", exit_code=2)
+
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址格式无效，请核对括号、主机名或端口格式", exit_code=2) from exc
+
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("https", "http"):
         raise BoardGuardError(
@@ -103,24 +157,33 @@ def normalize_openai_endpoint(raw_url):
             exit_code=2,
         )
 
-    if parsed.username is not None or parsed.password is not None:
+    if "#" in cleaned or parsed.fragment:
+        raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址不能包含 # 片段标识，请核对地址格式", exit_code=2)
+
+    if "?" in cleaned or parsed.query:
+        raise BoardGuardError(
+            "INVALID_ENDPOINT_URL",
+            "服务地址不能包含查询参数（?），请移除问号及参数并在 API 密钥框中输入凭证",
+            exit_code=2,
+        )
+
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise BoardGuardError(
             "INVALID_ENDPOINT_URL",
             "服务地址中不能包含账号密码，请在 API 密钥框中输入凭证",
             exit_code=2,
         )
 
-    if parsed.fragment:
-        raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址不能包含 # 片段标识", exit_code=2)
-
-    hostname = (parsed.hostname or "").lower()
-    if not hostname:
-        raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址缺少有效主机名，请核对地址格式", exit_code=2)
-
     try:
+        hostname = (parsed.hostname or "").lower()
         port = parsed.port
     except ValueError as exc:
-        raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址中的端口号无效", exit_code=2) from exc
+        raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址中的主机或端口号无效，请核对地址格式", exit_code=2) from exc
+
+    _validate_hostname(hostname, parsed.netloc)
+
+    if port is not None and not (1 <= port <= 65535):
+        raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址中的端口号超出有效范围（1~65535）", exit_code=2)
 
     if scheme == "http" and hostname not in _LOCAL_HTTP_HOSTS:
         raise BoardGuardError(
@@ -136,7 +199,10 @@ def normalize_openai_endpoint(raw_url):
     if not path.endswith("/chat/completions"):
         path = f"{path}/chat/completions"
 
-    return urlunsplit((scheme, netloc, path, parsed.query, ""))
+    try:
+        return urlunsplit((scheme, netloc, path, "", ""))
+    except ValueError as exc:
+        raise BoardGuardError("INVALID_ENDPOINT_URL", "服务地址格式无效，请核对地址后重试", exit_code=2) from exc
 
 
 def resolve_custom_api_key(ui_key=None, *, saved_key=None):
@@ -153,21 +219,55 @@ def resolve_custom_api_key(ui_key=None, *, saved_key=None):
 
 
 def extract_http_error_message(raw_body, secret):
+    """先完整脱敏再提取或截断 HTTP 错误详情，避免截断把密钥切半而漏脱敏。"""
     if not raw_body:
         return ""
+    sanitized_raw = sanitize_secret(raw_body, secret)
     try:
-        parsed = json.loads(raw_body)
+        parsed = json.loads(sanitized_raw)
         if isinstance(parsed, dict):
             err = parsed.get("error")
             if isinstance(err, dict) and err.get("message"):
-                return sanitize_secret(err["message"], secret)
+                return sanitize_secret(str(err["message"]), secret).strip()[:300]
             if isinstance(err, str):
-                return sanitize_secret(err, secret)
+                return sanitize_secret(err, secret).strip()[:300]
             if parsed.get("message"):
-                return sanitize_secret(parsed["message"], secret)
+                return sanitize_secret(str(parsed["message"]), secret).strip()[:300]
     except json.JSONDecodeError:
         pass
-    return sanitize_secret(raw_body.strip()[:300], secret)
+    return sanitized_raw.strip()[:300]
+
+
+def _raise_if_credential_echoed(secret, *, raw_body=None, parsed_data=None, tool_calls=None):
+    """检查模型成功响应（原始正文、全部元数据与普通文本、以及二次解析后的工具参数）是否回显当前请求密钥。"""
+    if not secret:
+        return
+    echoed = False
+    if raw_body is not None and _contains_secret_text(raw_body, secret):
+        echoed = True
+    elif parsed_data is not None and _tree_contains_secret(parsed_data, secret):
+        echoed = True
+    elif tool_calls:
+        for item in tool_calls:
+            func = item.get("function") if isinstance(item, dict) else None
+            raw_args = func.get("arguments") if isinstance(func, dict) else None
+            if isinstance(raw_args, str):
+                if _contains_secret_text(raw_args, secret):
+                    echoed = True
+                    break
+                try:
+                    parsed_args = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    parsed_args = None
+                if parsed_args is not None and _tree_contains_secret(parsed_args, secret):
+                    echoed = True
+                    break
+    if echoed:
+        raise BoardGuardError(
+            "MODEL_RESPONSE_CONTAINS_CREDENTIAL",
+            "检测到模型服务响应中包含当前请求使用的 API 密钥，出于安全保护已拦截本轮回复",
+            exit_code=2,
+        )
 
 
 def _looks_like_tools_unsupported(status, detail_msg, tools_sent):
@@ -182,6 +282,9 @@ def _looks_like_tools_unsupported(status, detail_msg, tools_sent):
 
 
 def parse_chat_completion_response(raw_body, request_model, secret, *, provider_label="模型服务"):
+    # 先在原始响应正文层面拦截密钥回显，确保任何明文回显都不会进入界面、日志或后续解析。
+    _raise_if_credential_echoed(secret, raw_body=raw_body)
+
     try:
         data = json.loads(raw_body)
     except json.JSONDecodeError as exc:
@@ -190,6 +293,9 @@ def parse_chat_completion_response(raw_body, request_model, secret, *, provider_
             f"{provider_label}返回非 JSON 响应: {sanitize_secret(exc, secret)}",
             exit_code=2,
         ) from exc
+
+    # 对 JSON 解码后的整棵对象树（覆盖普通文本、响应元数据及转义后的字符串）再次检查密钥回显。
+    _raise_if_credential_echoed(secret, parsed_data=data)
 
     if not isinstance(data, dict):
         raise BoardGuardError("MODEL_RESPONSE_INVALID", f"{provider_label}响应顶层不是 JSON 对象", exit_code=2)
@@ -248,6 +354,9 @@ def parse_chat_completion_response(raw_body, request_model, secret, *, provider_
     content = message.get("content")
     if content is not None and not isinstance(content, str):
         raise BoardGuardError("MODEL_RESPONSE_INVALID", f"{provider_label}响应中的 message.content 格式无效", exit_code=2)
+
+    # 再对解析后的 tool_calls.function.arguments JSON 内部字符串检查密钥回显（防二次转义逃逸）。
+    _raise_if_credential_echoed(secret, tool_calls=normalized_calls)
 
     return {
         "request_model": request_model,

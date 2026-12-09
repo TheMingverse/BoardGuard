@@ -225,7 +225,8 @@ def main():
             probe_requests = [r for r in server.requests if isinstance(r.get("body"), dict) and not r["body"].get("tools")]
             no_secret_in_artifacts = all(
                 api_key_token not in f.read_text(encoding="utf-8", errors="replace")
-                for f in run_dir.rglob("*.json")
+                for f in run_dir.rglob("*")
+                if f.is_file() and f.suffix.lower() != ".png"
             )
 
             checks = {
@@ -272,6 +273,7 @@ def main():
                 summary_path,
                 {
                     "passed": passed,
+                    "environment_label": "本机模拟模型服务 + 真实嘉立创 EDA",
                     "verification_status_label": "通用接入已完成联调，真实第三方待验收",
                     "model_mode": "LOCAL_HTTP_MOCK_OPENAI_WITH_REAL_EASYEDA",
                     "endpoint_entered": server.base_url,
@@ -282,7 +284,10 @@ def main():
                     "append_text": plan["target"].get("append_text"),
                     "old_value": plan["target"]["current_value"],
                     "new_value": plan["target"]["new_value"],
+                    "actual_readback_value": report["target"]["actual"],
                     "highlighted_text": highlighted_text,
+                    "original_hashes_before": original_before,
+                    "original_hashes_after": original_after,
                     "first_connection_status": first_conn_status,
                     "reopen_connection_status": reopen_conn_status,
                     "probe_request_count": len(probe_requests),

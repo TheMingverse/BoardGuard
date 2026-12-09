@@ -16,7 +16,13 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from boardguard.adapters.deepseek import API_KEY_ENV_NAME, DEEPSEEK_MODEL, DeepSeekClient, resolve_deepseek_api_key
+from boardguard.adapters.deepseek import (
+    API_KEY_ENV_NAME,
+    DEEPSEEK_API_URL,
+    DEEPSEEK_MODEL,
+    DeepSeekClient,
+    resolve_deepseek_api_key,
+)
 from boardguard.adapters.easyeda import open_project_in_gui
 from boardguard.adapters.model_settings import (
     DEEPSEEK_CREDENTIAL_TARGET,
@@ -168,6 +174,7 @@ class BoardGuardDesktopApp:
 
         self._saved_api_key = None
         self._saved_custom_endpoint = None
+        self._input_key_binding = None
         self._connection_testing = False
         self._model_feedback = ""
         self._suppress_model_watch = False
@@ -178,6 +185,15 @@ class BoardGuardDesktopApp:
             loaded_settings = default_model_settings()
             self._model_feedback = "本地模型设置无法读取，已恢复默认 DeepSeek。"
         self._persisted_settings = dict(loaded_settings)
+
+        displayed_custom_endpoint = loaded_settings["custom_endpoint"]
+        if displayed_custom_endpoint:
+            try:
+                normalize_openai_endpoint(displayed_custom_endpoint)
+            except BoardGuardError:
+                # 旧设置含无效地址时：清空显示地址、保留当前服务类型、不自动覆盖磁盘文件，等用户主动保存有效地址后覆盖。
+                displayed_custom_endpoint = ""
+                self._model_feedback = "旧设置中的服务地址无效，已清空显示，请重新填写有效地址并保存。"
 
         self._events = queue.Queue()
         self._running = False
@@ -200,7 +216,7 @@ class BoardGuardDesktopApp:
         self._setup_styles()
 
         self.model_provider_var = tk.StringVar(value=loaded_settings["provider"])
-        self.custom_endpoint_var = tk.StringVar(value=loaded_settings["custom_endpoint"])
+        self.custom_endpoint_var = tk.StringVar(value=displayed_custom_endpoint)
         self.custom_model_var = tk.StringVar(value=loaded_settings["custom_model"])
         self.api_key_var = tk.StringVar(value="")
         self.model_status_var = tk.StringVar(value="")
@@ -852,6 +868,96 @@ class BoardGuardDesktopApp:
         except BoardGuardError:
             return None
 
+    def _custom_endpoint_validation_hint(self):
+        raw = self.custom_endpoint_var.get().strip()
+        if not raw:
+            return "请输入自定义 OpenAI 兼容服务地址与模型名称"
+        try:
+            normalize_openai_endpoint(raw)
+        except BoardGuardError as exc:
+            return exc.message
+        return None
+
+    def _active_key_binding_scope(self):
+        provider = self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK
+        if provider == MODEL_PROVIDER_DEEPSEEK:
+            return (MODEL_PROVIDER_DEEPSEEK, DEEPSEEK_API_URL)
+        normalized = self._try_normalize_custom_endpoint()
+        if not normalized:
+            return None
+        return (MODEL_PROVIDER_CUSTOM, normalized)
+
+    def _clear_input_key(self):
+        self._input_key_binding = None
+        if self.api_key_var.get():
+            self._suppress_model_watch = True
+            try:
+                self.api_key_var.set("")
+            finally:
+                self._suppress_model_watch = False
+
+    def _resolve_bound_input_key(self, provider, normalized_endpoint):
+        raw_key = self.api_key_var.get().strip()
+        if not raw_key:
+            return ""
+        expected_scope = (
+            (MODEL_PROVIDER_DEEPSEEK, DEEPSEEK_API_URL)
+            if provider == MODEL_PROVIDER_DEEPSEEK
+            else (MODEL_PROVIDER_CUSTOM, normalized_endpoint)
+        )
+        if self._input_key_binding != expected_scope:
+            self._clear_input_key()
+            return ""
+        return raw_key
+
+    def _resolve_model_profile_for_action(self, *, require_key, require_model=True):
+        """「测试连接」「生成计划」「保存设置」共用的地址校验与分地址凭据解析规则。"""
+        provider = self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK
+        if provider == MODEL_PROVIDER_CUSTOM:
+            raw_endpoint = self.custom_endpoint_var.get().strip()
+            normalized_endpoint = normalize_openai_endpoint(raw_endpoint)
+            model_name = self.custom_model_var.get().strip()
+            if require_model and not model_name:
+                raise BoardGuardError("INVALID_MODEL_NAME", "请输入模型名称", exit_code=2)
+            input_key = self._resolve_bound_input_key(MODEL_PROVIDER_CUSTOM, normalized_endpoint)
+            try:
+                saved_key = self._load_saved_key_for_custom_endpoint(normalized_endpoint)
+            except (OSError, ValueError):
+                saved_key = None
+            self._saved_api_key = saved_key
+            self._saved_custom_endpoint = normalized_endpoint
+            resolved_key = ""
+            cred_source = ""
+            if require_key:
+                resolved_key, cred_source = resolve_custom_api_key(input_key, saved_key=saved_key)
+            return {
+                "provider": MODEL_PROVIDER_CUSTOM,
+                "raw_endpoint": raw_endpoint,
+                "normalized_endpoint": normalized_endpoint,
+                "model_name": model_name,
+                "input_key": input_key,
+                "saved_key": saved_key,
+                "resolved_key": resolved_key,
+                "cred_source": cred_source,
+            }
+
+        input_key = self._resolve_bound_input_key(MODEL_PROVIDER_DEEPSEEK, DEEPSEEK_API_URL)
+        saved_key = self._saved_api_key
+        resolved_key = ""
+        cred_source = ""
+        if require_key:
+            resolved_key, cred_source = resolve_deepseek_api_key(input_key, self.env, saved_key=saved_key)
+        return {
+            "provider": MODEL_PROVIDER_DEEPSEEK,
+            "raw_endpoint": DEEPSEEK_API_URL,
+            "normalized_endpoint": DEEPSEEK_API_URL,
+            "model_name": DEEPSEEK_MODEL,
+            "input_key": input_key,
+            "saved_key": saved_key,
+            "resolved_key": resolved_key,
+            "cred_source": cred_source,
+        }
+
     def _load_saved_key_for_custom_endpoint(self, normalized_endpoint):
         if not normalized_endpoint:
             return None
@@ -907,48 +1013,46 @@ class BoardGuardDesktopApp:
         self.api_key_entry.configure(state=state)
         self.test_connection_btn.configure(state=state)
 
-        has_input = bool(self.api_key_var.get().strip())
+        active_scope = self._active_key_binding_scope()
+        has_bound_input = bool(self.api_key_var.get().strip()) and (self._input_key_binding == active_scope)
         settings_dirty = self._current_model_settings_snapshot() != self._persisted_settings
-        can_save = (has_input or settings_dirty) and not busy
+        can_save = (has_bound_input or settings_dirty) and not busy
         self.save_model_settings_btn.configure(state=tk.NORMAL if can_save else tk.DISABLED)
         self.clear_saved_key_btn.configure(state=tk.NORMAL if self._saved_api_key and not busy else tk.DISABLED)
 
         if is_custom:
-            raw_endpoint = self.custom_endpoint_var.get().strip()
-            normalized = self._try_normalize_custom_endpoint()
+            endpoint_error_hint = self._custom_endpoint_validation_hint()
             model_name = self.custom_model_var.get().strip()
-            if not raw_endpoint:
-                hint = "请输入自定义 OpenAI 兼容服务地址与模型名称"
-            elif normalized is None:
-                hint = "请核对服务地址（网络服务需 HTTPS，本机可用 localhost / 127.0.0.1）"
+            if endpoint_error_hint is not None:
+                hint = endpoint_error_hint
             elif not model_name:
                 hint = "请输入模型名称"
             elif self._saved_api_key:
-                hint = "当前地址已保存密钥" if not has_input else "优先使用输入的密钥"
-            elif has_input:
+                hint = "当前地址已保存密钥" if not has_bound_input else "优先使用输入的密钥"
+            elif has_bound_input:
                 hint = "可保存设置与当前地址密钥"
             else:
                 hint = "请输入当前服务地址的 API 密钥"
         else:
             if self._saved_api_key:
-                hint = "已保存密钥" if not has_input else "优先使用输入的密钥"
-            elif has_input:
+                hint = "已保存密钥" if not has_bound_input else "优先使用输入的密钥"
+            elif has_bound_input:
                 hint = "可将密钥保存到本机"
             elif str(self.env.get(API_KEY_ENV_NAME, "")).strip():
                 hint = "使用环境变量中的密钥"
             else:
                 hint = "请输入 DeepSeek API 密钥"
-        self.model_status_var.set(" · ".join(filter(None, (hint, self._model_feedback))))
+
+        parts = [hint]
+        if self._model_feedback and self._model_feedback != hint:
+            parts.append(self._model_feedback)
+        self.model_status_var.set(" · ".join(filter(None, parts)))
 
     def _on_model_provider_changed(self, *_args):
         if self._suppress_model_watch:
             return
-        self._suppress_model_watch = True
-        try:
-            # 切换模型配置时清空尚未保存的输入框密钥，避免把一个服务的密钥发到另一个服务。
-            self.api_key_var.set("")
-        finally:
-            self._suppress_model_watch = False
+        # 切换模型配置时清空并解绑输入框中的密钥，防止跨配置误发。
+        self._clear_input_key()
         self._model_feedback = ""
         self._refresh_active_saved_key(report_error=True)
         self._sync_model_controls()
@@ -958,6 +1062,12 @@ class BoardGuardDesktopApp:
             return
         self._model_feedback = ""
         if self.model_provider_var.get() == MODEL_PROVIDER_CUSTOM:
+            new_scope = self._active_key_binding_scope()
+            # 仅当修改前后规范化地址等价时保留原输入密钥；切到其他服务或无效地址时立刻清空并解绑。
+            if self.api_key_var.get() and (new_scope is None or self._input_key_binding != new_scope):
+                self._clear_input_key()
+            elif new_scope is None:
+                self._input_key_binding = None
             self._refresh_active_saved_key(report_error=True)
         self._sync_model_controls()
 
@@ -970,6 +1080,11 @@ class BoardGuardDesktopApp:
     def _on_api_key_changed(self, *_args):
         if self._suppress_model_watch:
             return
+        if self.api_key_var.get().strip():
+            # 只有在有效地址下输入的密钥才与当前地址绑定；地址无效时绑定为空，绝不被复用。
+            self._input_key_binding = self._active_key_binding_scope()
+        else:
+            self._input_key_binding = None
         self._model_feedback = ""
         self._sync_model_controls()
 
@@ -978,22 +1093,17 @@ class BoardGuardDesktopApp:
             return False
 
         provider = self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK
-        key = self.api_key_var.get().strip()
 
         if provider == MODEL_PROVIDER_CUSTOM:
-            raw_endpoint = self.custom_endpoint_var.get().strip()
-            model_name = self.custom_model_var.get().strip()
             try:
-                normalized_endpoint = normalize_openai_endpoint(raw_endpoint)
+                profile = self._resolve_model_profile_for_action(require_key=False, require_model=True)
             except BoardGuardError as exc:
-                self._model_feedback = exc.message
-                self._sync_model_controls()
-                return False
-            if not model_name:
-                self._model_feedback = "请输入模型名称后再保存。"
+                self._model_feedback = "请输入模型名称后再保存。" if exc.code == "INVALID_MODEL_NAME" else exc.message
                 self._sync_model_controls()
                 return False
 
+            key = profile["input_key"]
+            normalized_endpoint = profile["normalized_endpoint"]
             if key:
                 try:
                     self._get_custom_credential_store(normalized_endpoint).save(key)
@@ -1005,24 +1115,20 @@ class BoardGuardDesktopApp:
             new_settings = {
                 "settings_version": 1,
                 "provider": MODEL_PROVIDER_CUSTOM,
-                "custom_endpoint": raw_endpoint,
-                "custom_model": model_name,
+                "custom_endpoint": profile["raw_endpoint"],
+                "custom_model": profile["model_name"],
             }
             try:
                 self._persisted_settings = self._settings_store.save(new_settings)
-            except OSError:
-                self._model_feedback = "保存本地模型设置失败，请检查用户目录写入权限。"
+            except (OSError, BoardGuardError):
+                self._model_feedback = "保存本地模型设置失败，请检查服务地址或用户目录写入权限。"
                 self._sync_model_controls()
                 return False
 
             if key:
                 self._saved_api_key = key
                 self._saved_custom_endpoint = normalized_endpoint
-                self._suppress_model_watch = True
-                try:
-                    self.api_key_var.set("")
-                finally:
-                    self._suppress_model_watch = False
+                self._clear_input_key()
                 self._model_feedback = "已保存自定义设置与密钥，下次打开自动使用。"
             else:
                 self._refresh_active_saved_key()
@@ -1030,7 +1136,9 @@ class BoardGuardDesktopApp:
             self._sync_model_controls()
             return True
 
-        # 默认 DeepSeek 配置
+        # 默认 DeepSeek 配置：只写入已校验的自定义地址（无效旧地址不写回磁盘）。
+        profile = self._resolve_model_profile_for_action(require_key=False, require_model=False)
+        key = profile["input_key"]
         settings_dirty = self._current_model_settings_snapshot() != self._persisted_settings
         if not key and not settings_dirty:
             return False
@@ -1043,21 +1151,29 @@ class BoardGuardDesktopApp:
                 self._sync_model_controls()
                 return False
 
-        new_settings = self._current_model_settings_snapshot()
+        preserved_custom_endpoint = self._persisted_settings.get("custom_endpoint", "")
+        if preserved_custom_endpoint:
+            try:
+                normalize_openai_endpoint(preserved_custom_endpoint)
+            except BoardGuardError:
+                preserved_custom_endpoint = ""
+
+        new_settings = {
+            "settings_version": 1,
+            "provider": MODEL_PROVIDER_DEEPSEEK,
+            "custom_endpoint": preserved_custom_endpoint,
+            "custom_model": self._persisted_settings.get("custom_model", ""),
+        }
         try:
             self._persisted_settings = self._settings_store.save(new_settings)
-        except OSError:
+        except (OSError, BoardGuardError):
             self._model_feedback = "保存本地模型设置失败，请检查用户目录写入权限。"
             self._sync_model_controls()
             return False
 
         if key:
             self._saved_api_key = key
-            self._suppress_model_watch = True
-            try:
-                self.api_key_var.set("")
-            finally:
-                self._suppress_model_watch = False
+            self._clear_input_key()
             self._model_feedback = "下次打开自动使用。"
         else:
             self._refresh_active_saved_key()
@@ -1091,51 +1207,29 @@ class BoardGuardDesktopApp:
         if self._running or self._connection_testing:
             return False
 
-        provider = self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK
-        if provider == MODEL_PROVIDER_CUSTOM:
-            try:
-                normalized_endpoint = normalize_openai_endpoint(self.custom_endpoint_var.get())
-            except BoardGuardError as exc:
-                self._model_feedback = exc.message
-                self._sync_model_controls()
-                return False
-            model_name = self.custom_model_var.get().strip()
-            if not model_name:
-                self._model_feedback = "填入模型名称后即可测试。"
-                self._sync_model_controls()
-                return False
-            try:
-                saved_for_endpoint = self._load_saved_key_for_custom_endpoint(normalized_endpoint)
-            except (OSError, ValueError):
-                saved_for_endpoint = None
-            try:
-                key, _ = resolve_custom_api_key(self.api_key_var.get(), saved_key=saved_for_endpoint)
-            except BoardGuardError:
-                self._model_feedback = "填入密钥后即可测试。"
-                self._sync_model_controls()
-                return False
-            self._connection_testing = True
-            self._model_feedback = "正在测试连接…"
-            self._sync_model_controls()
-            threading.Thread(
-                target=self._run_connection_test,
-                args=(provider, key, normalized_endpoint, model_name),
-                daemon=True,
-            ).start()
-            return True
-
         try:
-            key, _ = resolve_deepseek_api_key(self.api_key_var.get(), self.env, saved_key=self._saved_api_key)
-        except BoardGuardError:
-            self._model_feedback = "填入密钥后即可测试。"
+            profile = self._resolve_model_profile_for_action(require_key=True, require_model=True)
+        except BoardGuardError as exc:
+            if exc.code == "MISSING_API_KEY":
+                self._model_feedback = "填入密钥后即可测试。"
+            elif exc.code == "INVALID_MODEL_NAME":
+                self._model_feedback = "填入模型名称后即可测试。"
+            else:
+                self._model_feedback = exc.message
             self._sync_model_controls()
             return False
+
         self._connection_testing = True
         self._model_feedback = "正在测试连接…"
         self._sync_model_controls()
         threading.Thread(
             target=self._run_connection_test,
-            args=(provider, key, None, DEEPSEEK_MODEL),
+            args=(
+                profile["provider"],
+                profile["resolved_key"],
+                profile["normalized_endpoint"] if profile["provider"] == MODEL_PROVIDER_CUSTOM else None,
+                profile["model_name"],
+            ),
             daemon=True,
         ).start()
         return True
@@ -1150,6 +1244,7 @@ class BoardGuardDesktopApp:
             message = {
                 "MODEL_AUTH_FAILED": "密钥验证失败，请重新输入或更换密钥。",
                 "MODEL_REDIRECT_BLOCKED": "服务返回了重定向，已停止请求，请核对服务地址是否正确。",
+                "MODEL_RESPONSE_CONTAINS_CREDENTIAL": "检测到服务响应回显了当前密钥，出于安全保护已拦截，请核对服务地址与服务行为。",
                 "MODEL_RATE_LIMITED": "请求太频繁，请稍后重试。",
                 "MODEL_TIMEOUT": "连接超时，请检查网络或服务地址后重试。",
                 "MODEL_NETWORK_ERROR": "无法连接，请检查网络或服务地址后重试。",
@@ -1209,20 +1304,25 @@ class BoardGuardDesktopApp:
             return False
 
         if provider == MODEL_PROVIDER_CUSTOM:
-            raw_endpoint = self.custom_endpoint_var.get().strip()
-            custom_model = self.custom_model_var.get().strip()
-            normalized = self._try_normalize_custom_endpoint()
             try:
-                saved_key_for_run = self._load_saved_key_for_custom_endpoint(normalized) if normalized else None
-            except (OSError, ValueError):
-                saved_key_for_run = None
+                profile = self._resolve_model_profile_for_action(require_key=True, require_model=True)
+            except BoardGuardError as exc:
+                self._model_feedback = exc.message
+                self._set_stage("failed", f"错误 [{exc.code}]：{exc.message}")
+                self._clear_plan_view(status_text="未生成计划")
+                self._sync_model_controls()
+                return False
+            ui_api_key = profile["input_key"]
+            saved_key_for_run = profile["saved_key"]
             model_config = {
                 "provider": MODEL_PROVIDER_CUSTOM,
-                "endpoint": raw_endpoint,
-                "model": custom_model,
+                "endpoint": profile["normalized_endpoint"],
+                "model": profile["model_name"],
             }
         else:
-            saved_key_for_run = self._saved_api_key
+            profile = self._resolve_model_profile_for_action(require_key=False, require_model=False)
+            ui_api_key = profile["input_key"]
+            saved_key_for_run = profile["saved_key"]
             model_config = {
                 "provider": MODEL_PROVIDER_DEEPSEEK,
             }
