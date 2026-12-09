@@ -43,14 +43,25 @@ def _wait_until_idle(root, app, timeout=8.0):
         raise AssertionError("桌面后台任务超时未完成")
 
 
-def _make_fake_r2_planner(tmp_dir, counter_box, new_value="第二个电阻说明 [B2测试]", model_clients=None):
-    def _planner(*, project_input, user_task, api_key, env, cli, on_progress):
+def _make_fake_r2_planner(
+    tmp_dir,
+    counter_box,
+    new_value="第二个电阻说明 [B2测试]",
+    suffix=" [B2测试]",
+    model_clients=None,
+):
+    def _planner(*, project_input, user_task, edit_mode="append", api_key, env, cli, on_progress):
         counter_box["plan_runs"] += 1
+        third = (
+            _tool_response("c3", "propose_description_append", {"suffix": suffix}, response_id="resp-3")
+            if edit_mode == "append"
+            else _tool_response("c3", "propose_description", {"new_value": new_value}, response_id="resp-3")
+        )
         fake = FakeModelClient(
             [
                 _tool_response("c1", "find_component", {"designator": "R2"}, response_id="resp-1"),
                 _tool_response("c2", "get_attribute", {"component_id": "comp-r2-a", "field": "Description"}, response_id="resp-2"),
-                _tool_response("c3", "propose_description", {"new_value": new_value}, response_id="resp-3"),
+                third,
             ]
         )
         if model_clients is not None:
@@ -58,6 +69,7 @@ def _make_fake_r2_planner(tmp_dir, counter_box, new_value="第二个电阻说明
         return run_desktop_planning(
             project_input=project_input,
             user_task=user_task,
+            edit_mode=edit_mode,
             model_client=fake,
             task_dir=tmp_dir / f"plan-task-{counter_box['plan_runs']}",
             use_eda_probe=False,
@@ -839,6 +851,160 @@ class PhaseB2DesktopTests(unittest.TestCase):
                             open_log = task_root / "08_delivery_open_evidence" / "open-candidate.json"
                             self.assertTrue(open_log.is_file())
                             self.assertEqual(open_log.read_text(encoding="utf-8"), raw_stdout)
+            finally:
+                root.destroy()
+
+    def test_append_mode_highlight_mode_switch_invalidation_replace_and_negative_rejections(self):
+        with TemporaryDirectory(prefix="BoardGuard-桌面追加保护-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            eprj = project / "demo.eprj3"
+            original_hashes = compute_manifest(project)
+            counter = {"plan_runs": 0}
+            seen_modes = []
+            custom_third = {"resp": None}
+
+            def _planner(*, project_input, user_task, edit_mode="append", api_key, env, cli, on_progress):
+                counter["plan_runs"] += 1
+                seen_modes.append(edit_mode)
+                if custom_third["resp"] is not None:
+                    third = custom_third["resp"]
+                elif edit_mode == "append":
+                    third = _tool_response(
+                        "c3",
+                        "propose_description_append",
+                        {"suffix": " [新增保护]\n追加第二行"},
+                        response_id="resp-append",
+                    )
+                else:
+                    third = _tool_response(
+                        "c3",
+                        "propose_description",
+                        {"new_value": "用户明确替换的新说明"},
+                        response_id="resp-replace",
+                    )
+                fake = FakeModelClient(
+                    [
+                        _tool_response("c1", "find_component", {"designator": "R2"}, response_id="r1"),
+                        _tool_response(
+                            "c2",
+                            "get_attribute",
+                            {"component_id": "comp-r2-a", "field": "Description"},
+                            response_id="r2",
+                        ),
+                        third,
+                    ]
+                )
+                return run_desktop_planning(
+                    project_input=project_input,
+                    user_task=user_task,
+                    edit_mode=edit_mode,
+                    model_client=fake,
+                    task_dir=tmp_dir / f"mode-task-{counter['plan_runs']}",
+                    use_eda_probe=False,
+                    on_progress=on_progress,
+                )
+
+            def _confirm_exec(**kwargs):
+                return run_desktop_confirm_and_execute(
+                    confirm_fn=confirm_plan_step,
+                    execute_fn=lambda task_dir, cli=None: _build_synthetic_verified_result(
+                        task_dir,
+                        project,
+                        actual="用户明确替换的新说明",
+                        expected="用户明确替换的新说明",
+                    ),
+                    **kwargs,
+                )
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = BoardGuardDesktopApp(
+                    root,
+                    initial_project=str(eprj),
+                    initial_task="在原理图 R2 说明末尾追加保护备注",
+                    planner_fn=_planner,
+                    confirm_execute_fn=_confirm_exec,
+                    env={},
+                )
+                # 1. 默认选项必须是「追加说明」。
+                self.assertEqual(app.edit_mode_var.get(), "append")
+
+                # 2. 追加模式生成计划：只高亮新增部分（含前导空格与换行），原文不高亮。
+                self.assertTrue(app.start_planning())
+                _wait_until_idle(root, app)
+                self.assertEqual(seen_modes[-1], "append")
+                self.assertEqual(app.plan_status_var.get(), "等待确认")
+                self.assertEqual(app.plan_mode_var.get(), "追加说明")
+                self.assertEqual(str(app.confirm_btn.cget("state")), "normal")
+                self.assertEqual(app.old_value_text.get("1.0", "end-1c"), "第二个电阻说明")
+                self.assertEqual(app.new_value_text.get("1.0", "end-1c"), "第二个电阻说明 [新增保护]\n追加第二行")
+
+                ranges = app.new_value_text.tag_ranges("appended_highlight")
+                self.assertEqual(len(ranges), 2)
+                self.assertEqual(app.new_value_text.get(ranges[0], ranges[1]), " [新增保护]\n追加第二行")
+                self.assertEqual(app.new_value_text.get("1.0", ranges[0]), "第二个电阻说明")
+                self.assertEqual(app.append_legend_label.winfo_manager(), "pack")
+
+                # 3. 切换到「替换整条说明」：旧计划立即失效，确认按钮禁用，无法执行旧计划。
+                app.edit_mode_var.set("replace")
+                root.update()
+                self.assertEqual(app.plan_status_var.get(), "计划已失效")
+                self.assertEqual(str(app.confirm_btn.cget("state")), "disabled")
+                self.assertFalse(app.confirm_and_execute())
+
+                # 4. 在明确选择替换模式下重新规划并确认执行：原有整段编辑流程可用，且不显示追加高亮。
+                self.assertTrue(app.start_planning())
+                _wait_until_idle(root, app)
+                self.assertEqual(seen_modes[-1], "replace")
+                self.assertEqual(app.plan_status_var.get(), "等待确认")
+                self.assertEqual(app.plan_mode_var.get(), "替换整条说明")
+                self.assertEqual(app.new_value_text.get("1.0", "end-1c"), "用户明确替换的新说明")
+                self.assertEqual(app.new_value_text.tag_ranges("appended_highlight"), ())
+                self.assertEqual(app.append_legend_label.winfo_manager(), "")
+
+                self.assertTrue(app.confirm_and_execute())
+                _wait_until_idle(root, app)
+                self.assertEqual(app.plan_status_var.get(), "验收通过")
+
+                # 5. 切回追加模式，依次测试模型试图删旧文字（旧工具 / 夹带 new_value / 空白后缀）：
+                #    均须在桌面拒绝，无 03_plan.json，无待确认按钮，无工程写入。
+                app.edit_mode_var.set("append")
+                root.update()
+                for label, bad_resp, expected_code in (
+                    (
+                        "旧整段替换工具",
+                        _tool_response("c3", "propose_description", {"new_value": "试图删掉原文"}),
+                        "UNEXPECTED_TOOL_NAME",
+                    ),
+                    (
+                        "追加工具夹带new_value",
+                        _tool_response(
+                            "c3",
+                            "propose_description_append",
+                            {"suffix": " [追加]", "new_value": "试图删掉原文"},
+                        ),
+                        "INVALID_TOOL_ARGUMENTS",
+                    ),
+                    (
+                        "空白后缀",
+                        _tool_response("c3", "propose_description_append", {"suffix": "  \n  "}),
+                        "INVALID_TOOL_ARGUMENTS",
+                    ),
+                ):
+                    with self.subTest(negative=label):
+                        custom_third["resp"] = bad_resp
+                        self.assertTrue(app.start_planning())
+                        _wait_until_idle(root, app)
+                        self.assertEqual(app.stage_badge_var.get(), "执行失败")
+                        self.assertIn(expected_code, app.progress_detail_var.get())
+                        self.assertEqual(str(app.confirm_btn.cget("state")), "disabled")
+                        self.assertFalse(app.confirm_and_execute())
+                        tdir = Path(app._current_task_dir)
+                        self.assertFalse((tdir / "03_plan.json").exists())
+                        self.assertFalse((tdir / "05_execution.json").exists())
+                        self.assertEqual(compute_manifest(project), original_hashes)
             finally:
                 root.destroy()
 

@@ -11,6 +11,11 @@ from boardguard.adapters.deepseek import (
     DeepSeekClient,
     resolve_deepseek_api_key,
 )
+from boardguard.core.contract import (
+    EDIT_MODE_APPEND,
+    EDIT_MODE_REPLACE,
+    normalize_edit_mode,
+)
 from boardguard.core.errors import BoardGuardError
 from boardguard.core.project import REPO_ROOT, compute_manifest
 from boardguard.workflow.session import (
@@ -29,8 +34,23 @@ from 运行变更实验 import read_json, write_json  # noqa: E402
 
 MAX_MODEL_ROUNDS = 6
 
-PLANNER_SYSTEM_PROMPT = (
-    "你是 BoardGuard 的原理图改版规划助手。当前仅支持对本地单板单页嘉立创EDA工程中"
+PLANNER_APPEND_SYSTEM_PROMPT = (
+    "你是 BoardGuard 的原理图改版规划助手。当前处于「追加说明（append）」模式，仅支持对本地单板单页嘉立创EDA工程中"
+    "单个原理图器件实例的 Description（说明）字段末尾追加内容，原始说明文本由本地程序完整保留。\n"
+    "你必须严格按以下三步顺序逐轮调用工具，每轮只能发起 1 个工具调用：\n"
+    "1. 先调用 find_component(designator) 按位号查找器件，获得 component_id。\n"
+    "2. 再调用 get_attribute(component_id, field=\"Description\")，必须使用第一步返回的 component_id 读取当前实际 Description 值。\n"
+    "3. 拿到实际 Description 值后，仅调用 propose_description_append(suffix) 提交要追加到原说明末尾的后缀文本。\n"
+    "要求：\n"
+    "- 只提交需要追加的 suffix（若需在原文与新内容之间留空格或换行，请在 suffix 开头保留）；不要重复原文，也不要试图删除或改写原文。\n"
+    "- 严禁调用 propose_description、严禁传入 new_value、严禁提交空字符串或纯空白后缀。\n"
+    "- 严禁跳步、严禁单轮发送多个工具调用、严禁编造 component_id 或原值。\n"
+    "- 若用户要求含糊、缺少目标位号，或要求删除/替换原有说明，或要求修改 Description 以外的内容（如阻值、料号、删件、连线、PCB 布局等），"
+    "不要调用工具，直接用简洁中文说明需要澄清的点或请用户切换到合适模式。"
+)
+
+PLANNER_REPLACE_SYSTEM_PROMPT = (
+    "你是 BoardGuard 的原理图改版规划助手。当前处于「替换整条说明（replace）」模式，仅支持对本地单板单页嘉立创EDA工程中"
     "单个原理图器件实例的 Description（说明）字段提出修改计划。\n"
     "你必须严格按以下三步顺序逐轮调用工具，每轮只能发起 1 个工具调用：\n"
     "1. 先调用 find_component(designator) 按位号查找器件，获得 component_id。\n"
@@ -43,7 +63,9 @@ PLANNER_SYSTEM_PROMPT = (
     "不要调用工具，直接用简洁中文说明需要澄清的点或超出当前支持范围。"
 )
 
-PLANNER_TOOLS = [
+PLANNER_SYSTEM_PROMPT = PLANNER_APPEND_SYSTEM_PROMPT
+
+_BASE_READONLY_TOOLS = [
     {
         "type": "function",
         "function": {
@@ -85,27 +107,66 @@ PLANNER_TOOLS = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "propose_description",
-            "description": "第三步：在获得真实 Description 原值后，提交修改后的完整 Description 文本以生成待用户确认的结构化计划。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "new_value": {
-                        "type": "string",
-                        "description": "拟修改后的完整 Description 文本。",
-                    }
-                },
-                "required": ["new_value"],
-                "additionalProperties": False,
-            },
-        },
-    },
 ]
 
-ALLOWED_TOOL_NAMES = frozenset({"find_component", "get_attribute", "propose_description"})
+_PROPOSE_APPEND_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "propose_description_append",
+        "description": (
+            "第三步（追加模式）：在获得真实 Description 原值后，仅提交需要追加到原说明末尾的后缀文本（suffix）。"
+            "本地程序会完整保留原文并按「原文 + suffix」生成最终说明。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "suffix": {
+                    "type": "string",
+                    "description": "拟追加到当前 Description 原文末尾的非空白后缀文本（如需前导空格或换行请原样保留）。",
+                }
+            },
+            "required": ["suffix"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+_PROPOSE_REPLACE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "propose_description",
+        "description": "第三步（替换模式）：在获得真实 Description 原值后，提交修改后的完整 Description 文本以生成待用户确认的结构化计划。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "new_value": {
+                    "type": "string",
+                    "description": "拟修改后的完整 Description 文本。",
+                }
+            },
+            "required": ["new_value"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+PLANNER_APPEND_TOOLS = [*_BASE_READONLY_TOOLS, _PROPOSE_APPEND_TOOL]
+PLANNER_REPLACE_TOOLS = [*_BASE_READONLY_TOOLS, _PROPOSE_REPLACE_TOOL]
+PLANNER_TOOLS = PLANNER_APPEND_TOOLS
+
+ALLOWED_APPEND_TOOL_NAMES = frozenset({"find_component", "get_attribute", "propose_description_append"})
+ALLOWED_REPLACE_TOOL_NAMES = frozenset({"find_component", "get_attribute", "propose_description"})
+ALLOWED_TOOL_NAMES = ALLOWED_APPEND_TOOL_NAMES
+
+
+def get_planner_tools(edit_mode=EDIT_MODE_APPEND):
+    mode = normalize_edit_mode(edit_mode)
+    return PLANNER_APPEND_TOOLS if mode == EDIT_MODE_APPEND else PLANNER_REPLACE_TOOLS
+
+
+def get_planner_system_prompt(edit_mode=EDIT_MODE_APPEND):
+    mode = normalize_edit_mode(edit_mode)
+    return PLANNER_APPEND_SYSTEM_PROMPT if mode == EDIT_MODE_APPEND else PLANNER_REPLACE_SYSTEM_PROMPT
 
 
 def _utc_now():
@@ -174,6 +235,7 @@ def _persist_exchange_and_summary(
     task_root,
     project_dir,
     user_task,
+    edit_mode,
     original_hashes_before,
     client,
     rounds,
@@ -198,6 +260,7 @@ def _persist_exchange_and_summary(
         "request_model": getattr(client, "model", DEEPSEEK_MODEL),
         "response_models": response_models,
         "credential_source": getattr(client, "credential_source", "unspecified"),
+        "edit_mode": edit_mode,
         "max_rounds": max_rounds,
         "outcome": status,
         "rounds": rounds,
@@ -205,12 +268,16 @@ def _persist_exchange_and_summary(
     }
     write_json(task_root / "03_model_exchange.json", exchange)
 
+    plan_target = plan.get("target") if isinstance(plan, dict) else None
+    append_text = plan_target.get("append_text") if isinstance(plan_target, dict) else None
     summary = {
         "status": status,
         "recorded_at": _utc_now(),
         "task_dir": str(task_root),
         "project_path": str(project_dir),
         "user_task": user_task,
+        "edit_mode": edit_mode,
+        "append_text": append_text,
         "request_model": exchange["request_model"],
         "response_models": response_models,
         "credential_source": exchange["credential_source"],
@@ -235,6 +302,7 @@ def run_desktop_planning(
     project_input,
     user_task,
     *,
+    edit_mode=EDIT_MODE_APPEND,
     api_key=None,
     env=None,
     model_client=None,
@@ -246,8 +314,11 @@ def run_desktop_planning(
 ):
     """运行桌面端 B 第一步编排：本地初始化任务 + DeepSeek 多轮工具查询 + 本地生成待确认计划。
 
+    默认处于追加模式（`edit_mode="append"`），模型仅可提交追加后缀，由本地保留原文拼接；
+    仅在用户明确选择替换模式（`edit_mode="replace"`）时开放整段提议工具。
     本轮只开放查询和提议计划，绝不执行确认、冻结契约或写入工程。
     """
+    mode = normalize_edit_mode(edit_mode)
     if not isinstance(user_task, str) or not user_task.strip():
         raise BoardGuardError("INVALID_USER_TASK", "请输入要执行的改版要求")
     task_text = user_task.strip()
@@ -283,9 +354,13 @@ def run_desktop_planning(
     task_meta = read_json(task_root / "00_task.json")
     original_hashes_before = task_meta["original_hashes_before"]
 
+    active_tools = get_planner_tools(mode)
+    allowed_tool_names = ALLOWED_APPEND_TOOL_NAMES if mode == EDIT_MODE_APPEND else ALLOWED_REPLACE_TOOL_NAMES
+    system_prompt = get_planner_system_prompt(mode)
+
     # 仅向模型发送系统提示与用户需求；工程路径、整份网表和工程文件留在本地。
     messages = [
-        {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": task_text},
     ]
     rounds = []
@@ -294,7 +369,7 @@ def run_desktop_planning(
     try:
         for round_index in range(1, max_rounds + 1):
             _notify(on_progress, "connecting_model", f"连接模型（第 {round_index}/{max_rounds} 轮）...")
-            response = client.chat_completions(messages=messages, tools=PLANNER_TOOLS)
+            response = client.chat_completions(messages=messages, tools=active_tools)
             assistant_msg = response["message"]
             tool_calls = assistant_msg["tool_calls"]
             assistant_content = assistant_msg.get("content")
@@ -328,6 +403,7 @@ def run_desktop_planning(
                     task_root=task_root,
                     project_dir=project_dir,
                     user_task=task_text,
+                    edit_mode=mode,
                     original_hashes_before=original_hashes_before,
                     client=client,
                     rounds=rounds,
@@ -349,11 +425,23 @@ def run_desktop_planning(
             tool_name = call["function"]["name"]
             raw_args = call["function"]["arguments"]
 
-            if tool_name not in ALLOWED_TOOL_NAMES:
+            if tool_name not in allowed_tool_names:
+                if mode == EDIT_MODE_APPEND and tool_name == "propose_description":
+                    raise BoardGuardError(
+                        "UNEXPECTED_TOOL_NAME",
+                        "当前为「追加说明」模式，禁止调用整段替换工具 propose_description；请仅调用 propose_description_append(suffix)",
+                        details={"tool_name": tool_name, "edit_mode": mode, "allowed_tools": sorted(allowed_tool_names)},
+                    )
+                if mode == EDIT_MODE_REPLACE and tool_name == "propose_description_append":
+                    raise BoardGuardError(
+                        "UNEXPECTED_TOOL_NAME",
+                        "当前为「替换整条说明」模式，请调用 propose_description(new_value) 而非 propose_description_append",
+                        details={"tool_name": tool_name, "edit_mode": mode, "allowed_tools": sorted(allowed_tool_names)},
+                    )
                 raise BoardGuardError(
                     "UNEXPECTED_TOOL_NAME",
                     f"模型请求了未开放的工具：{tool_name}",
-                    details={"tool_name": tool_name, "allowed_tools": sorted(ALLOWED_TOOL_NAMES)},
+                    details={"tool_name": tool_name, "edit_mode": mode, "allowed_tools": sorted(allowed_tool_names)},
                 )
 
             parsed_args = _parse_tool_arguments(tool_name, raw_args)
@@ -473,6 +561,58 @@ def run_desktop_planning(
                 stage = "NEED_PROPOSE"
                 continue
 
+            if tool_name == "propose_description_append":
+                extra_keys = sorted(set(parsed_args) - {"suffix"})
+                suffix = parsed_args.get("suffix")
+                if extra_keys:
+                    raise BoardGuardError(
+                        "INVALID_TOOL_ARGUMENTS",
+                        f"propose_description_append 仅允许传入 suffix 参数，禁止夹带其他参数：{', '.join(extra_keys)}",
+                        details={"arguments": parsed_args, "extra_keys": extra_keys, "edit_mode": mode},
+                    )
+                if not isinstance(suffix, str) or not suffix.strip():
+                    raise BoardGuardError(
+                        "INVALID_TOOL_ARGUMENTS",
+                        "propose_description_append 必须传入包含有效字符的非空白字符串参数 suffix",
+                        details={"arguments": parsed_args, "edit_mode": mode},
+                    )
+                # 若未完成前两步查询，create_plan_step 会以 MISSING_PREREQUISITE 拒绝并记入调用日志。
+                _notify(on_progress, "creating_plan", "正在按追加模式生成待确认计划...")
+                plan_out = create_plan_step(
+                    task_root,
+                    operation="update_schematic_description",
+                    append_text=suffix,
+                )
+                plan = plan_out["plan"]
+                local_result = {
+                    "ok": True,
+                    "status": "PENDING_CONFIRMATION",
+                    "plan_sha256": plan["plan_sha256"],
+                    "designator": plan["target"]["designator"],
+                    "field": plan["target"]["field"],
+                    "edit_mode": EDIT_MODE_APPEND,
+                    "append_text": suffix,
+                }
+                round_record["executed_tool"] = {
+                    "name": tool_name,
+                    "arguments": {"suffix": suffix},
+                    "ok": True,
+                    "local_result": local_result,
+                }
+                _notify(on_progress, "awaiting_confirmation", "等待确认")
+                return _persist_exchange_and_summary(
+                    task_root=task_root,
+                    project_dir=project_dir,
+                    user_task=task_text,
+                    edit_mode=mode,
+                    original_hashes_before=original_hashes_before,
+                    client=client,
+                    rounds=rounds,
+                    status="AWAITING_CONFIRMATION",
+                    plan=plan,
+                    max_rounds=max_rounds,
+                )
+
             if tool_name == "propose_description":
                 extra_keys = sorted(set(parsed_args) - {"new_value"})
                 new_value = parsed_args.get("new_value")
@@ -480,7 +620,7 @@ def run_desktop_planning(
                     raise BoardGuardError(
                         "INVALID_TOOL_ARGUMENTS",
                         "propose_description 必须且仅需传入非空字符串参数 new_value",
-                        details={"arguments": parsed_args},
+                        details={"arguments": parsed_args, "edit_mode": mode},
                     )
                 # 若未完成前两步查询，create_plan_step 会以 MISSING_PREREQUISITE 拒绝并记入调用日志。
                 _notify(on_progress, "creating_plan", "正在生成待确认计划...")
@@ -508,6 +648,7 @@ def run_desktop_planning(
                     task_root=task_root,
                     project_dir=project_dir,
                     user_task=task_text,
+                    edit_mode=mode,
                     original_hashes_before=original_hashes_before,
                     client=client,
                     rounds=rounds,
@@ -538,6 +679,7 @@ def run_desktop_planning(
             task_root=task_root,
             project_dir=project_dir,
             user_task=task_text,
+            edit_mode=mode,
             original_hashes_before=original_hashes_before,
             client=client,
             rounds=rounds,

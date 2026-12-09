@@ -8,7 +8,11 @@ from boardguard.workflow.desktop_actions import (
 )
 from boardguard.workflow.planner import (
     MAX_MODEL_ROUNDS,
+    PLANNER_APPEND_TOOLS,
+    PLANNER_REPLACE_TOOLS,
     PLANNER_TOOLS,
+    get_planner_system_prompt,
+    get_planner_tools,
     resolve_project_directory,
     run_desktop_planning,
 )
@@ -28,6 +32,8 @@ from boardguard.workflow.session import (
 
 __all__ = [
     "MAX_MODEL_ROUNDS",
+    "PLANNER_APPEND_TOOLS",
+    "PLANNER_REPLACE_TOOLS",
     "PLANNER_TOOLS",
     "confirm_plan_step",
     "create_plan_step",
@@ -36,6 +42,8 @@ __all__ = [
     "format_standalone_review_result",
     "format_verification_result_text",
     "get_attribute_step",
+    "get_planner_system_prompt",
+    "get_planner_tools",
     "get_task_status",
     "init_task",
     "is_candidate_delivery_eligible",

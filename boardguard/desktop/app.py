@@ -7,6 +7,7 @@ A 阶段共用确认冻结、嘉立创EDA白名单副本写入与独立重开验
 import argparse
 import copy
 import ctypes
+import inspect
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,12 @@ from tkinter import filedialog, messagebox, ttk
 
 from boardguard.adapters.deepseek import API_KEY_ENV_NAME, DEEPSEEK_MODEL
 from boardguard.adapters.easyeda import open_project_in_gui
+from boardguard.core.contract import (
+    EDIT_MODE_APPEND,
+    EDIT_MODE_LABELS,
+    EDIT_MODE_REPLACE,
+    normalize_edit_mode,
+)
 from boardguard.core.errors import BoardGuardError
 from boardguard.core.project import compute_manifest
 from boardguard.desktop.review_dialog import StandaloneReviewDialog, show_json_report_window
@@ -64,6 +71,22 @@ def _enable_windows_dpi_awareness():
         pass
 
 
+def _accepts_kwarg(fn, name):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 class BoardGuardDesktopApp:
     """BoardGuard 单窗口桌面应用：模型配置、工程与需求、当前进度、修改计划与验收交付。"""
 
@@ -73,6 +96,7 @@ class BoardGuardDesktopApp:
         *,
         initial_project="",
         initial_task="",
+        initial_edit_mode=EDIT_MODE_APPEND,
         cli=None,
         planner_fn=run_desktop_planning,
         confirm_execute_fn=run_desktop_confirm_and_execute,
@@ -114,17 +138,20 @@ class BoardGuardDesktopApp:
 
         self.api_key_var = tk.StringVar(value="")
         self.project_var = tk.StringVar(value=initial_project)
+        self.edit_mode_var = tk.StringVar(value=normalize_edit_mode(initial_edit_mode))
         self.stage_badge_var = tk.StringVar(value="空闲")
         self.progress_detail_var = tk.StringVar(value="请选择 .eprj3 工程并输入改版要求，点击「生成计划」。")
 
         self.plan_status_var = tk.StringVar(value="尚未生成计划")
         self.plan_ref_var = tk.StringVar(value="-")
         self.plan_field_var = tk.StringVar(value="-")
+        self.plan_mode_var = tk.StringVar(value="-")
         self.plan_meta_var = tk.StringVar(value="-")
         self.evidence_dir_var = tk.StringVar(value="-")
 
         self._build_layout(initial_task=initial_task)
         self.project_var.trace_add("write", self._on_input_modified)
+        self.edit_mode_var.trace_add("write", self._on_input_modified)
         self._clear_plan_view()
         self._fit_window_geometry()
         self.root.bind("<Destroy>", self._on_root_destroy, add="+")
@@ -161,6 +188,7 @@ class BoardGuardDesktopApp:
         style.configure("FieldLabel.TLabel", font=bold_font, background="#FFFFFF", foreground="#374151")
         style.configure("ValueText.TLabel", font=base_font, background="#FFFFFF", foreground="#111827")
         style.configure("Hint.TLabel", font=("Microsoft YaHei UI", 9), background="#FFFFFF", foreground="#6B7280")
+        style.configure("Card.TRadiobutton", font=base_font, background="#FFFFFF", foreground="#111827")
         style.configure("Primary.TButton", font=bold_font, padding=(12, 4))
 
     def _build_layout(self, *, initial_task):
@@ -250,7 +278,27 @@ class BoardGuardDesktopApp:
             style="Primary.TButton",
             command=self.start_planning,
         )
-        self.generate_btn.grid(row=1, column=2, sticky="ns", padx=(8, 0), pady=2)
+        self.generate_btn.grid(row=1, column=2, rowspan=2, sticky="ns", padx=(8, 0), pady=2)
+
+        ttk.Label(input_frame, text="修改方式：", style="FieldLabel.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=(2, 0))
+        mode_row = ttk.Frame(input_frame, style="CardInner.TFrame")
+        mode_row.grid(row=2, column=1, sticky="w", pady=(2, 0))
+        self.append_mode_radio = ttk.Radiobutton(
+            mode_row,
+            text=EDIT_MODE_LABELS[EDIT_MODE_APPEND],
+            value=EDIT_MODE_APPEND,
+            variable=self.edit_mode_var,
+            style="Card.TRadiobutton",
+        )
+        self.append_mode_radio.pack(side=tk.LEFT, padx=(0, 16))
+        self.replace_mode_radio = ttk.Radiobutton(
+            mode_row,
+            text=EDIT_MODE_LABELS[EDIT_MODE_REPLACE],
+            value=EDIT_MODE_REPLACE,
+            variable=self.edit_mode_var,
+            style="Card.TRadiobutton",
+        )
+        self.replace_mode_radio.pack(side=tk.LEFT)
 
         # 3. 当前进度区域
         progress_frame = ttk.LabelFrame(outer, text="3. 当前进度", style="Card.TLabelframe")
@@ -303,9 +351,11 @@ class BoardGuardDesktopApp:
         )
         self.plan_status_badge.pack(side=tk.LEFT, padx=(4, 16))
         ttk.Label(summary_row, text="位号：", style="FieldLabel.TLabel").pack(side=tk.LEFT)
-        ttk.Label(summary_row, textvariable=self.plan_ref_var, style="ValueText.TLabel").pack(side=tk.LEFT, padx=(2, 16))
+        ttk.Label(summary_row, textvariable=self.plan_ref_var, style="ValueText.TLabel").pack(side=tk.LEFT, padx=(2, 14))
         ttk.Label(summary_row, text="字段：", style="FieldLabel.TLabel").pack(side=tk.LEFT)
-        ttk.Label(summary_row, textvariable=self.plan_field_var, style="ValueText.TLabel").pack(side=tk.LEFT, padx=(2, 16))
+        ttk.Label(summary_row, textvariable=self.plan_field_var, style="ValueText.TLabel").pack(side=tk.LEFT, padx=(2, 14))
+        ttk.Label(summary_row, text="方式：", style="FieldLabel.TLabel").pack(side=tk.LEFT)
+        ttk.Label(summary_row, textvariable=self.plan_mode_var, style="ValueText.TLabel").pack(side=tk.LEFT, padx=(2, 14))
 
         self.confirm_btn = ttk.Button(
             summary_row,
@@ -357,9 +407,26 @@ class BoardGuardDesktopApp:
         old_box, self.old_value_text = self._make_readonly_text(self.plan_body_frame, height=3)
         old_box.grid(row=1, column=1, sticky="ew", pady=3)
 
-        new_label = ttk.Label(self.plan_body_frame, text="拟改值：", style="FieldLabel.TLabel")
-        new_label.grid(row=2, column=0, sticky="nw", padx=(0, 8), pady=3)
+        new_label_col = ttk.Frame(self.plan_body_frame, style="CardInner.TFrame")
+        new_label_col.grid(row=2, column=0, sticky="nw", padx=(0, 8), pady=3)
+        new_label = ttk.Label(new_label_col, text="拟改值：", style="FieldLabel.TLabel")
+        new_label.pack(anchor="w")
+        self.append_legend_label = tk.Label(
+            new_label_col,
+            text="新增高亮",
+            font=("Microsoft YaHei UI", 8, "bold"),
+            fg="#065F46",
+            bg="#BBF7D0",
+            padx=5,
+            pady=1,
+        )
         new_box, self.new_value_text = self._make_readonly_text(self.plan_body_frame, height=3)
+        self.new_value_text.tag_configure(
+            "appended_highlight",
+            background="#BBF7D0",
+            foreground="#065F46",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        )
         new_box.grid(row=2, column=1, sticky="ew", pady=3)
 
         scope_label = ttk.Label(self.plan_body_frame, text="允许范围：", style="FieldLabel.TLabel")
@@ -378,7 +445,9 @@ class BoardGuardDesktopApp:
             meta_label,
             self.plan_meta_label,
             old_label,
+            new_label_col,
             new_label,
+            self.append_legend_label,
             scope_label,
             result_label,
         ):
@@ -492,8 +561,29 @@ class BoardGuardDesktopApp:
         widget.insert("1.0", text)
         widget.configure(state=tk.DISABLED)
 
+    def _set_new_value_text(self, text, *, append_prefix_len=None):
+        widget = self.new_value_text
+        widget.configure(state=tk.NORMAL)
+        widget.delete("1.0", tk.END)
+        widget.tag_remove("appended_highlight", "1.0", tk.END)
+        if append_prefix_len is not None and 0 <= append_prefix_len < len(text):
+            prefix = text[:append_prefix_len]
+            suffix = text[append_prefix_len:]
+            widget.insert("1.0", prefix)
+            start_idx = widget.index("end-1c")
+            widget.insert(start_idx, suffix, ("appended_highlight",))
+            self.append_legend_label.pack(anchor="w", pady=(3, 0))
+        else:
+            widget.insert("1.0", text)
+            self.append_legend_label.pack_forget()
+        widget.configure(state=tk.DISABLED)
+
     def _current_input_signature(self):
-        return (self.project_var.get().strip(), self.task_text.get("1.0", tk.END).strip())
+        return (
+            self.project_var.get().strip(),
+            self.task_text.get("1.0", tk.END).strip(),
+            self.edit_mode_var.get().strip(),
+        )
 
     def _on_task_text_modified(self, _event=None):
         try:
@@ -513,10 +603,10 @@ class BoardGuardDesktopApp:
         self._plan_input_signature = None
         self.plan_status_var.set("计划已失效")
         self.plan_status_badge.configure(fg="#FFFFFF", bg="#B45309")
-        self._set_stage("plan_stale", "工程或改版要求已修改，旧计划已停止可执行，请重新点击「生成计划」。")
+        self._set_stage("plan_stale", "工程、改版要求或修改方式已变化，旧计划已停止可执行，请重新点击「生成计划」。")
         self._set_text(
             self.result_text,
-            "工程路径或改版要求已变化，当前屏幕计划已失效；请重新点击「生成计划」。",
+            "工程路径、改版要求或修改方式已变化，当前屏幕计划已失效；请重新点击「生成计划」。",
         )
         self._sync_action_buttons()
 
@@ -631,10 +721,11 @@ class BoardGuardDesktopApp:
         self.plan_status_badge.configure(fg="#374151", bg="#E5E7EB")
         self.plan_ref_var.set("-")
         self.plan_field_var.set("-")
+        self.plan_mode_var.set("-")
         self.plan_meta_var.set("-")
         self.evidence_dir_var.set("-")
         self._set_text(self.old_value_text, "")
-        self._set_text(self.new_value_text, "")
+        self._set_new_value_text("")
         self._set_text(self.scope_text, "")
         self._set_text(self.result_text, "")
         self._sync_action_buttons()
@@ -648,6 +739,8 @@ class BoardGuardDesktopApp:
         self.project_entry.configure(state=state)
         self.api_key_entry.configure(state=state)
         self.task_text.configure(state=state)
+        self.append_mode_radio.configure(state=state)
+        self.replace_mode_radio.configure(state=state)
         if busy:
             self.progress_bar.start(12)
         else:
@@ -665,6 +758,7 @@ class BoardGuardDesktopApp:
 
         project_input = self.project_var.get().strip()
         user_task = self.task_text.get("1.0", tk.END).strip()
+        edit_mode = normalize_edit_mode(self.edit_mode_var.get().strip() or EDIT_MODE_APPEND)
         ui_api_key = self.api_key_var.get()
 
         # 新任务开始时立刻清空上一份计划与交付状态，避免误操作旧结果。
@@ -679,31 +773,34 @@ class BoardGuardDesktopApp:
             self._clear_plan_view(status_text="未生成计划")
             return False
 
-        self._active_request_signature = (project_input, user_task)
+        self._active_request_signature = (project_input, user_task, edit_mode)
         self._set_controls_busy(True)
         self._set_stage("initializing", "正在初始化任务并核对工程...")
 
         worker = threading.Thread(
             target=self._run_planning_worker,
-            args=(project_input, user_task, ui_api_key),
+            args=(project_input, user_task, edit_mode, ui_api_key),
             daemon=True,
         )
         worker.start()
         return True
 
-    def _run_planning_worker(self, project_input, user_task, ui_api_key):
+    def _run_planning_worker(self, project_input, user_task, edit_mode, ui_api_key):
         def _on_progress(stage, text):
             self._events.put(("progress", stage, text))
 
         try:
-            summary = self.planner_fn(
-                project_input=project_input,
-                user_task=user_task,
-                api_key=ui_api_key,
-                env=self.env,
-                cli=self.cli,
-                on_progress=_on_progress,
-            )
+            planner_kwargs = {
+                "project_input": project_input,
+                "user_task": user_task,
+                "api_key": ui_api_key,
+                "env": self.env,
+                "cli": self.cli,
+                "on_progress": _on_progress,
+            }
+            if _accepts_kwarg(self.planner_fn, "edit_mode"):
+                planner_kwargs["edit_mode"] = edit_mode
+            summary = self.planner_fn(**planner_kwargs)
             self._events.put(("plan_done", summary))
         except BoardGuardError as exc:
             self._events.put(("plan_error", exc.code, exc.message, exc.details.get("task_dir", "")))
@@ -904,13 +1001,26 @@ class BoardGuardDesktopApp:
             except Exception:
                 baseline_live_ok = False
 
+            edit_mode = target.get("edit_mode") or summary.get("edit_mode") or EDIT_MODE_REPLACE
+            mode_label = EDIT_MODE_LABELS.get(edit_mode, str(edit_mode))
+            append_text = target.get("append_text")
+            highlight_prefix_len = None
+            if (
+                edit_mode == EDIT_MODE_APPEND
+                and isinstance(append_text, str)
+                and append_text
+                and target["new_value"] == target["current_value"] + append_text
+            ):
+                highlight_prefix_len = len(target["current_value"])
+
             self.plan_ref_var.set(target["designator"])
             self.plan_field_var.set(target["field"])
+            self.plan_mode_var.set(mode_label)
             self.plan_meta_var.set(
-                f"器件 ID：{target['component_id']}   |   属性 ID：{target['attribute_id']}   |   计划指纹：{plan['plan_sha256'][:16]}..."
+                f"器件 ID：{target['component_id']} | 属性 ID：{target['attribute_id']} | 计划指纹：{plan['plan_sha256'][:16]}..."
             )
             self._set_text(self.old_value_text, target["current_value"])
-            self._set_text(self.new_value_text, target["new_value"])
+            self._set_new_value_text(target["new_value"], append_prefix_len=highlight_prefix_len)
             scope_lines = [
                 f"允许修改：{scope['allowed_change']}",
                 f"允许变更文件：{', '.join(scope['allowed_files'])}",
@@ -928,14 +1038,21 @@ class BoardGuardDesktopApp:
                 self._plan_input_signature = self._active_request_signature or self._current_input_signature()
                 self._set_stage(
                     "awaiting_confirmation",
-                    f"计划已生成，等待确认（模型：{response_models}，原件校验一致）。核对无误后请点击「确认执行」。",
+                    f"计划已生成，等待确认（{mode_label}，模型：{response_models}，原件校验一致）。核对无误后请点击「确认执行」。",
                 )
                 self.plan_status_var.set("等待确认")
                 self.plan_status_badge.configure(fg="#FFFFFF", bg="#047857")
-                self._set_text(
-                    self.result_text,
-                    "尚未执行写入；点击「确认执行」后将冻结契约，由嘉立创EDA修改独立副本并重开验收。",
-                )
+                if highlight_prefix_len is not None:
+                    awaiting_msg = (
+                        "尚未执行写入；追加模式已由本地保留原文，拟改值中绿色高亮为本次新增内容。"
+                        "点击「确认执行」后将冻结契约，由嘉立创EDA修改独立副本并重开验收。"
+                    )
+                else:
+                    awaiting_msg = (
+                        "尚未执行写入；当前为替换整条说明模式。"
+                        "点击「确认执行」后将冻结契约，由嘉立创EDA修改独立副本并重开验收。"
+                    )
+                self._set_text(self.result_text, awaiting_msg)
             else:
                 self._set_stage(
                     "failed",

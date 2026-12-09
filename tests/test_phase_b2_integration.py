@@ -78,6 +78,14 @@ class SimulatedB2ModelClient:
                 response_id="sim-b2-resp-2",
             )
         if round_no == 3:
+            offered = [t["function"]["name"] for t in tools]
+            if "propose_description_append" in offered:
+                return self._tool_call(
+                    "sim_call_3",
+                    "propose_description_append",
+                    {"suffix": self.suffix},
+                    response_id="sim-b2-resp-3",
+                )
             last_tool = json.loads(messages[-1]["content"])
             current_value = last_tool["current_value"]
             return self._tool_call(
@@ -244,14 +252,15 @@ def main():
     print(run_dir, flush=True)
 
     designator = options.designator
-    suffix = " [BoardGuard B2 桌面联调]"
-    user_task = f"只把原理图器件 {designator} 的说明字段（Description）末尾追加 {suffix}，其他内容保持原样。"
+    suffix = " [BoardGuard 追加保护验证]"
+    user_task = f"只在原理图器件 {designator} 的说明字段（Description）末尾追加{suffix}，其他内容保持原样。"
     sim_client = SimulatedB2ModelClient(designator=designator, suffix=suffix)
 
-    def _sim_planner(*, project_input, user_task, api_key, env, cli, on_progress):
+    def _sim_planner(*, project_input, user_task, edit_mode="append", api_key, env, cli, on_progress):
         return run_desktop_planning(
             project_input=project_input,
             user_task=user_task,
+            edit_mode=edit_mode,
             model_client=sim_client,
             cli=cli,
             task_dir=task_dir,
@@ -278,12 +287,25 @@ def main():
         root.update_idletasks()
         root.update()
 
-        # 1. 从桌面生成待确认计划（真实嘉立创读回 + 明确标注的模拟模型 3 轮请求）
+        # 1. 从桌面生成待确认计划（默认追加模式 + 真实嘉立创读回 + 明确标注的模拟模型 3 轮请求）
+        assert app.edit_mode_var.get() == "append", f"默认模式应为 append，实际为: {app.edit_mode_var.get()}"
         assert app.start_planning(), "未能启动规划任务"
         _wait_idle(root, app)
         assert app.plan_status_var.get() == "等待确认", f"计划状态异常: {app.plan_status_var.get()}"
+        assert app.plan_mode_var.get() == "追加说明", f"计划模式展示异常: {app.plan_mode_var.get()}"
         assert str(app.confirm_btn.cget("state")) == "normal", "确认执行按钮未启用"
         assert len(sim_client.seen_requests) == 3, f"模型请求轮数异常: {len(sim_client.seen_requests)}"
+        for req_meta in sim_client.seen_requests:
+            assert req_meta["tool_names"] == ["find_component", "get_attribute", "propose_description_append"], (
+                f"追加模式暴露工具不符: {req_meta['tool_names']}"
+            )
+        hl_ranges = app.new_value_text.tag_ranges("appended_highlight")
+        assert len(hl_ranges) == 2, f"拟改值缺少新增高亮区间: {hl_ranges}"
+        highlighted_text = app.new_value_text.get(hl_ranges[0], hl_ranges[1])
+        assert highlighted_text == suffix, f"高亮文本应精确等于后缀 {suffix!r}，实际为 {highlighted_text!r}"
+        assert app.new_value_text.get("1.0", hl_ranges[0]) == app.old_value_text.get("1.0", "end-1c"), (
+            "高亮前文本应精确等于原文"
+        )
 
         if options.capture_screenshots:
             root.deiconify()
@@ -334,6 +356,7 @@ def main():
 
         audit = read_json(task_dir / "07_audit_summary.json")
         plan = read_json(task_dir / "03_plan.json")
+        plan_summary = read_json(task_dir / "03_desktop_plan_summary.json")
         confirmation = read_json(task_dir / "04_confirmation.json")
 
         # 2.5 正常可视打开合格候选工程：通过桌面按钮真实调用 lceda-pro open --headless false 并核验会话与路径
@@ -448,6 +471,16 @@ def main():
         checks = {
             "model_is_explicitly_simulated": sim_client.provider == "simulated-b2-integration",
             "model_requests_strictly_three": len(sim_client.seen_requests) == 3,
+            "append_mode_tools_isolated": all(
+                r["tool_names"] == ["find_component", "get_attribute", "propose_description_append"]
+                for r in sim_client.seen_requests
+            ),
+            "append_plan_concatenates_verbatim": plan["target"].get("edit_mode") == "append"
+            and plan["target"].get("append_text") == suffix
+            and plan["target"]["new_value"] == plan["target"]["current_value"] + suffix
+            and plan_summary.get("edit_mode") == "append"
+            and plan_summary.get("append_text") == suffix,
+            "desktop_highlights_only_appended_suffix": highlighted_text == suffix,
             "confirmed_from_desktop_button": confirmation["confirmed_by"] == "desktop_user"
             and "确认执行" in confirmation["confirmation_note"]
             and confirmation["plan_sha256"] == plan["plan_sha256"],
@@ -486,8 +519,11 @@ def main():
                 "model_mode": "SIMULATED_MODEL_WITH_REAL_EASYEDA",
                 "t7_b_note": "本记录使用模拟模型联调真实嘉立创EDA，正式 T7-B 仍需由 Key 持有人使用真实 deepseek-flash 单独实测。",
                 "designator": designator,
+                "edit_mode": plan["target"].get("edit_mode"),
+                "append_text": plan["target"].get("append_text"),
                 "old_value": plan["target"]["current_value"],
                 "new_value": plan["target"]["new_value"],
+                "highlighted_text": highlighted_text,
                 "plan_sha256": plan["plan_sha256"],
                 "model_request_count": len(sim_client.seen_requests),
                 "task_dir": str(task_dir),

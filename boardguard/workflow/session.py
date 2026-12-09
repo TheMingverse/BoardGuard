@@ -232,10 +232,17 @@ def get_attribute_step(task_dir, component_id, field, cli=None, use_eda_probe=Tr
     }
 
 
-def create_plan_step(task_dir, new_value, operation="update_schematic_description"):
-    """步骤 3：根据两次只读查询结果生成结构化修改计划，等待用户确认。"""
+def create_plan_step(task_dir, new_value=None, operation="update_schematic_description", *, append_text=None):
+    """步骤 3：根据两次只读查询结果生成结构化修改计划，等待用户确认。
+
+    传入 `new_value` 表示替换整条说明；仅限关键字传入 `append_text` 表示由本地在原值末尾原样拼接。
+    """
     task_root, task = _load_task(task_dir)
-    args_record = {"operation": operation, "new_value": new_value}
+    args_record = {"operation": operation}
+    if new_value is not None:
+        args_record["new_value"] = new_value
+    if append_text is not None:
+        args_record["append_text"] = append_text
     if (task_root / "05_execution.json").is_file():
         raise BoardGuardError("ALREADY_EXECUTED", "该任务已执行写入，请初始化新任务重新规划")
 
@@ -256,6 +263,7 @@ def create_plan_step(task_dir, new_value, operation="update_schematic_descriptio
             query2_result=q2,
             new_value=new_value,
             operation=operation,
+            append_text=append_text,
         )
     except BoardGuardError as exc:
         _append_tool_call(task_root, "create-plan", args_record, ok=False, error=exc.to_dict())
@@ -268,19 +276,23 @@ def create_plan_step(task_dir, new_value, operation="update_schematic_descriptio
             stale_path.unlink()
 
     write_json(task_root / "03_plan.json", plan)
+    call_summary = {
+        "plan_sha256": plan["plan_sha256"],
+        "designator": plan["target"]["designator"],
+        "field": plan["target"]["field"],
+        "edit_mode": plan["target"]["edit_mode"],
+        "current_value": plan["target"]["current_value"],
+        "new_value": plan["target"]["new_value"],
+    }
+    if "append_text" in plan["target"]:
+        call_summary["append_text"] = plan["target"]["append_text"]
     _append_tool_call(
         task_root,
         step="create-plan",
         arguments=args_record,
         ok=True,
         output_artifact="03_plan.json",
-        summary={
-            "plan_sha256": plan["plan_sha256"],
-            "designator": plan["target"]["designator"],
-            "field": plan["target"]["field"],
-            "current_value": plan["target"]["current_value"],
-            "new_value": plan["target"]["new_value"],
-        },
+        summary=call_summary,
     )
     return {
         "ok": True,

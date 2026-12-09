@@ -54,7 +54,9 @@ def build_parser():
 
     p_plan = sub.add_parser("create-plan", help="根据两次查询结果生成待用户确认的结构化修改计划")
     p_plan.add_argument("--task-dir", type=Path, required=True, help="任务目录")
-    p_plan.add_argument("--new-value", required=True, help="目标属性新值")
+    plan_value_group = p_plan.add_mutually_exclusive_group(required=True)
+    plan_value_group.add_argument("--new-value", default=None, help="目标属性完整新值（替换整条说明）")
+    plan_value_group.add_argument("--append-text", default=None, help="在当前说明末尾原样追加的文本（追加说明模式）")
     p_plan.add_argument("--operation", default="update_schematic_description", help="白名单操作名（首版仅支持 update_schematic_description）")
 
     p_confirm = sub.add_parser("confirm-plan", help="记录用户确认并冻结独立验收规则")
@@ -125,6 +127,7 @@ def main(argv=None):
                 task_dir=options.task_dir,
                 new_value=options.new_value,
                 operation=options.operation,
+                append_text=options.append_text,
             )
             _emit(result)
             return 0

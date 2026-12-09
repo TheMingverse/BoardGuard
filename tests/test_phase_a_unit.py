@@ -13,9 +13,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from boardguard.adapters.easyeda import execute_whitelisted_edit
-from boardguard.core.contract import canonical_sha256
+from boardguard.core.contract import (
+    EDIT_MODE_APPEND,
+    canonical_sha256,
+    compute_plan_sha256,
+    verify_frozen_contract,
+)
 from boardguard.core.errors import BoardGuardError
-from boardguard.core.project import find_component, get_component_attribute
+from boardguard.core.project import compute_manifest, find_component, get_component_attribute
 from boardguard.workflow.session import (
     confirm_plan_step,
     create_plan_step,
@@ -484,6 +489,130 @@ class PhaseAUnitTests(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["result"]["designator"], "R2")
             self.assertEqual(payload["result"]["current_value"], "第二个电阻说明")
+
+    def test_create_plan_step_append_text_keyword_only_preserves_whitespace_and_validates(self):
+        with TemporaryDirectory(prefix="BoardGuard-追加拼接单测-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            # 给 R1 原说明加入尾随空格和换行，验证原文和后缀的空格与换行都按原样保留。
+            sch_path = project / "sch" / "Schematic1" / "P1.esch2"
+            sch_text = sch_path.read_text(encoding="utf-8").replace(
+                '"value": "原始电阻说明"',
+                '"value": "第一行说明 \\n第二行说明 "',
+            )
+            sch_path.write_text(sch_text, encoding="utf-8")
+
+            task_dir = tmp_dir / "task"
+            init_task(project, "在 R1 说明末尾追加备注", model_id="unit-test-model", task_dir=task_dir)
+            q1 = find_component_step(task_dir, "R1")["result"]
+            q2 = get_attribute_step(task_dir, q1["component_id"], "Description", use_eda_probe=False)["result"]
+            self.assertEqual(q2["current_value"], "第一行说明 \n第二行说明 ")
+
+            # 1. append_text 必须为仅限关键字参数，按位置传入应抛 TypeError。
+            with self.assertRaises(TypeError):
+                create_plan_step(task_dir, None, "update_schematic_description", " [追加]")
+
+            # 2. 同时传入 new_value 和 append_text -> CONFLICTING_PLAN_VALUE。
+            with self.assertRaises(BoardGuardError) as ctx_both:
+                create_plan_step(task_dir, "整段替换", append_text=" [追加]")
+            self.assertEqual(ctx_both.exception.code, "CONFLICTING_PLAN_VALUE")
+            self.assertFalse((task_dir / "03_plan.json").exists())
+
+            # 3. 空白 append_text（空串、空格、换行）-> INVALID_APPEND_TEXT。
+            for bad_suffix in ("", "   ", " \n\t "):
+                with self.assertRaises(BoardGuardError) as ctx_blank:
+                    create_plan_step(task_dir, append_text=bad_suffix)
+                self.assertEqual(ctx_blank.exception.code, "INVALID_APPEND_TEXT")
+            self.assertFalse((task_dir / "03_plan.json").exists())
+
+            # 4. 正常追加：原样拼接 current_value + append_text，保留前导空格、尾随空格与换行。
+            suffix = " \n[BoardGuard 追加测试] "
+            plan = create_plan_step(task_dir, append_text=suffix)["plan"]
+            self.assertEqual(plan["target"]["edit_mode"], EDIT_MODE_APPEND)
+            self.assertEqual(plan["target"]["append_text"], suffix)
+            self.assertEqual(plan["target"]["current_value"], "第一行说明 \n第二行说明 ")
+            self.assertEqual(plan["target"]["new_value"], "第一行说明 \n第二行说明  \n[BoardGuard 追加测试] ")
+
+            # 5. 追加计划可正常确认冻结并通过 verify_frozen_contract，契约仍为标准 V1 结构。
+            frozen = confirm_plan_step(task_dir, confirmed_by="user", expected_plan_sha256=plan["plan_sha256"])
+            self.assertEqual(
+                frozen["contract"],
+                {
+                    "version": 1,
+                    "designator": "R1",
+                    "field": "Description",
+                    "before": "第一行说明 \n第二行说明 ",
+                    "after": "第一行说明 \n第二行说明  \n[BoardGuard 追加测试] ",
+                },
+            )
+            verify_frozen_contract(plan, frozen["confirmation"], frozen["contract"], compute_manifest(project))
+
+            # 6. 若有人篡改追加计划中的 new_value 使其删掉旧文字（即使重算 plan_sha256），仍须拦截 PLAN_TAMPERED。
+            tampered_plan = json.loads(json.dumps(plan, ensure_ascii=False))
+            tampered_plan["target"]["new_value"] = "删掉原文后的内容"
+            tampered_plan["plan_sha256"] = compute_plan_sha256(tampered_plan)
+            with self.assertRaises(BoardGuardError) as ctx_tamper:
+                confirm_plan_step(task_dir, confirmed_by="user", expected_plan_sha256=tampered_plan["plan_sha256"])
+            self.assertEqual(ctx_tamper.exception.code, "PLAN_HASH_MISMATCH")
+            (task_dir / "03_plan.json").write_text(
+                json.dumps(tampered_plan, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            with self.assertRaises(BoardGuardError) as ctx_tamper2:
+                confirm_plan_step(task_dir, confirmed_by="user", expected_plan_sha256=tampered_plan["plan_sha256"])
+            self.assertEqual(ctx_tamper2.exception.code, "PLAN_TAMPERED")
+
+    def test_legacy_replace_plan_without_edit_mode_remains_readable_and_confirmable(self):
+        with TemporaryDirectory(prefix="BoardGuard-旧计划兼容-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            task_dir = tmp_dir / "task"
+            init_task(project, "把 R1 说明替换为新说明", model_id="legacy-model", task_dir=task_dir)
+            q1 = find_component_step(task_dir, "R1")["result"]
+            q2 = get_attribute_step(task_dir, q1["component_id"], "Description", use_eda_probe=False)["result"]
+            baseline_manifest = compute_manifest(project)
+
+            # 模拟升级前落盘的旧整段计划（target 中不含 edit_mode 和 append_text）。
+            legacy_body = {
+                "plan_version": 1,
+                "operation": "update_schematic_description",
+                "user_task": "把 R1 说明替换为新说明",
+                "project_path": str(project.resolve()),
+                "baseline_files": baseline_manifest,
+                "target": {
+                    "designator": q2["designator"],
+                    "component_id": q2["component_id"],
+                    "sheet_uuid": q2["sheet_uuid"],
+                    "schematic_path": q2["schematic_path"],
+                    "field": "Description",
+                    "attribute_key": q2["attribute_key"],
+                    "attribute_id": q2["attribute_id"],
+                    "current_value": q2["current_value"],
+                    "new_value": "旧版本完整替换说明",
+                    "value_source": q2["value_source"],
+                },
+                "allowed_scope": {
+                    "allowed_operations": ["update_schematic_description"],
+                    "allowed_files": sorted({q2["schematic_path"], q2["index_path"]}),
+                    "allowed_change": "仅修改 R1 的 Description",
+                    "protected_scope": "其余内容禁止改动",
+                },
+            }
+            legacy_plan = {
+                **legacy_body,
+                "status": "PENDING_CONFIRMATION",
+                "plan_sha256": canonical_sha256(legacy_body),
+                "created_at": "2026-12-08T00:00:00+00:00",
+            }
+            (task_dir / "03_plan.json").write_text(
+                json.dumps(legacy_plan, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+
+            frozen = confirm_plan_step(task_dir, confirmed_by="user", expected_plan_sha256=legacy_plan["plan_sha256"])
+            contract, _ = verify_frozen_contract(
+                legacy_plan, frozen["confirmation"], frozen["contract"], baseline_manifest
+            )
+            self.assertEqual(contract["before"], "原始电阻说明")
+            self.assertEqual(contract["after"], "旧版本完整替换说明")
 
 
 if __name__ == "__main__":

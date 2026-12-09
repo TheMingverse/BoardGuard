@@ -238,6 +238,7 @@ class PhaseBPlannerFakeModelTests(unittest.TestCase):
             summary = run_desktop_planning(
                 project_input=eprj_file,
                 user_task="只在原理图 R2 的现有说明末尾追加 [B阶段计划测试]，其余保持原样。",
+                edit_mode="replace",
                 model_client=fake,
                 task_dir=task_dir,
                 use_eda_probe=False,
@@ -245,6 +246,8 @@ class PhaseBPlannerFakeModelTests(unittest.TestCase):
             )
 
             self.assertEqual(summary["status"], "AWAITING_CONFIRMATION")
+            self.assertEqual(summary["edit_mode"], "replace")
+            self.assertIsNone(summary["append_text"])
             self.assertTrue(summary["original_preserved"])
             self.assertEqual(summary["round_count"], 3)
             self.assertEqual(summary["plan"]["status"], "PENDING_CONFIRMATION")
@@ -420,11 +423,18 @@ class PhaseBPlannerFakeModelTests(unittest.TestCase):
             self.assertIsNone(summary_clarify["plan"])
             self.assertFalse((t4 / "03_plan.json").exists())
 
-            # 5. 跳过前两步直接提交 propose_description -> MISSING_PREREQUISITE，不生成计划。
+            # 5. 替换模式下跳过前两步直接提交 propose_description -> MISSING_PREREQUISITE，不生成计划。
             t5 = tmp_dir / "t_direct_propose"
             fake_direct = FakeModelClient([_tool_response("c1", "propose_description", {"new_value": "编造的值"})])
             with self.assertRaises(BoardGuardError) as ctx5:
-                run_desktop_planning(project, "改 R2 说明", model_client=fake_direct, task_dir=t5, use_eda_probe=False)
+                run_desktop_planning(
+                    project,
+                    "改 R2 说明",
+                    edit_mode="replace",
+                    model_client=fake_direct,
+                    task_dir=t5,
+                    use_eda_probe=False,
+                )
             self.assertEqual(ctx5.exception.code, "MISSING_PREREQUISITE")
             self.assertFalse((t5 / "03_plan.json").exists())
 
@@ -485,22 +495,28 @@ class PhaseBPlannerFakeModelTests(unittest.TestCase):
 
             call_count = {"n": 0}
 
-            def _mock_planner(*, project_input, user_task, api_key, env, cli, on_progress):
+            def _mock_planner(*, project_input, user_task, edit_mode="append", api_key, env, cli, on_progress):
                 call_count["n"] += 1
                 if call_count["n"] == 1:
                     on_progress("connecting_model", "连接模型...")
                     on_progress("finding_component", "查找器件 R2...")
                     on_progress("reading_attribute", "读取说明...")
+                    third = (
+                        _tool_response("c3", "propose_description_append", {"suffix": " [B阶段计划测试]"})
+                        if edit_mode == "append"
+                        else _tool_response("c3", "propose_description", {"new_value": "第二个电阻说明 [B阶段计划测试]"})
+                    )
                     fake = FakeModelClient(
                         [
                             _tool_response("c1", "find_component", {"designator": "R2"}),
                             _tool_response("c2", "get_attribute", {"component_id": "comp-r2-a", "field": "Description"}),
-                            _tool_response("c3", "propose_description", {"new_value": "第二个电阻说明 [B阶段计划测试]"}),
+                            third,
                         ]
                     )
                     return run_desktop_planning(
                         project_input=project_input,
                         user_task=user_task,
+                        edit_mode=edit_mode,
                         model_client=fake,
                         task_dir=tmp_dir / "ui-task-1",
                         use_eda_probe=False,
@@ -561,24 +577,25 @@ class PhaseBPlannerFakeModelTests(unittest.TestCase):
             eprj = project / "demo.eprj3"
             task_dir = tmp_dir / "ui-small-task"
 
-            multiline_new = (
-                "第二个电阻说明；第一行：功率62.5mW，精度±1%，温度系数±100ppm/℃。\n"
+            multiline_suffix = (
+                "；第一行：功率62.5mW，精度±1%，温度系数±100ppm/℃。\n"
                 "第二行：用于核对小窗口下的多行中文自动换行与完整阅读体验。\n"
                 "第三行：超出三行高度的内容可以在文本框内部继续垂直滚动。\n"
                 "第四行：末尾追加 [B阶段小窗口计划测试]。"
             )
 
-            def _mock_planner(*, project_input, user_task, api_key, env, cli, on_progress):
+            def _mock_planner(*, project_input, user_task, edit_mode="append", api_key, env, cli, on_progress):
                 fake = FakeModelClient(
                     [
                         _tool_response("c1", "find_component", {"designator": "R2"}),
                         _tool_response("c2", "get_attribute", {"component_id": "comp-r2-a", "field": "Description"}),
-                        _tool_response("c3", "propose_description", {"new_value": multiline_new}),
+                        _tool_response("c3", "propose_description_append", {"suffix": multiline_suffix}),
                     ]
                 )
                 return run_desktop_planning(
                     project_input=project_input,
                     user_task=user_task,
+                    edit_mode=edit_mode,
                     model_client=fake,
                     task_dir=task_dir if not task_dir.exists() else tmp_dir / "ui-small-task-2",
                     use_eda_probe=False,
@@ -670,8 +687,177 @@ class PhaseBPlannerFakeModelTests(unittest.TestCase):
                 self.assertGreaterEqual(app.old_value_text.winfo_height(), min_three_lines)
                 self.assertGreaterEqual(app.new_value_text.winfo_height(), min_three_lines)
                 self.assertGreaterEqual(app.scope_text.winfo_height(), min_three_lines)
+                # 多行追加场景下，仅高亮新增后缀，原文不带高亮。
+                tag_ranges = app.new_value_text.tag_ranges("appended_highlight")
+                self.assertEqual(len(tag_ranges), 2)
+                self.assertEqual(app.new_value_text.get(tag_ranges[0], tag_ranges[1]), multiline_suffix)
             finally:
                 root.destroy()
+
+    def test_fake_model_default_append_mode_chain_and_summary_fields(self):
+        with TemporaryDirectory(prefix="BoardGuard-追加模式正例-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            eprj_file = project / "demo.eprj3"
+            task_dir = tmp_dir / "task"
+            suffix = " \n[追加保留空白与换行] "
+
+            fake = FakeModelClient(
+                [
+                    _tool_response("call_find", "find_component", {"designator": "R2"}, response_id="resp-a1"),
+                    _tool_response(
+                        "call_attr",
+                        "get_attribute",
+                        {"component_id": "comp-r2-a", "field": "Description"},
+                        response_id="resp-a2",
+                    ),
+                    _tool_response(
+                        "call_append",
+                        "propose_description_append",
+                        {"suffix": suffix},
+                        response_id="resp-a3",
+                    ),
+                ]
+            )
+
+            # 不传 edit_mode，验证默认即为追加模式。
+            summary = run_desktop_planning(
+                project_input=eprj_file,
+                user_task="只在 R2 原说明末尾追加备注",
+                model_client=fake,
+                task_dir=task_dir,
+                use_eda_probe=False,
+            )
+
+            self.assertEqual(summary["status"], "AWAITING_CONFIRMATION")
+            self.assertEqual(summary["edit_mode"], "append")
+            self.assertEqual(summary["append_text"], suffix)
+            self.assertTrue(summary["original_preserved"])
+            self.assertEqual(summary["round_count"], 3)
+            self.assertEqual(len(fake.seen_requests), 3)
+
+            # 每一轮只开放两步只读查询和 propose_description_append，不暴露旧整段替换工具。
+            for req in fake.seen_requests:
+                self.assertEqual(
+                    [t["function"]["name"] for t in req["tools"]],
+                    ["find_component", "get_attribute", "propose_description_append"],
+                )
+
+            plan = summary["plan"]
+            self.assertEqual(plan["target"]["edit_mode"], "append")
+            self.assertEqual(plan["target"]["append_text"], suffix)
+            self.assertEqual(plan["target"]["current_value"], "第二个电阻说明")
+            self.assertEqual(plan["target"]["new_value"], "第二个电阻说明" + suffix)
+
+            exchange = json.loads((task_dir / "03_model_exchange.json").read_text(encoding="utf-8"))
+            self.assertEqual(exchange["edit_mode"], "append")
+            self.assertEqual(
+                [r["executed_tool"]["name"] for r in exchange["rounds"]],
+                ["find_component", "get_attribute", "propose_description_append"],
+            )
+            r3_exec = exchange["rounds"][2]["executed_tool"]
+            self.assertIn("local_result", r3_exec)
+            self.assertNotIn("result_sent_to_model", r3_exec)
+            self.assertEqual(r3_exec["local_result"]["edit_mode"], "append")
+            self.assertEqual(r3_exec["local_result"]["append_text"], suffix)
+
+            disk_summary = json.loads((task_dir / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_summary["edit_mode"], "append")
+            self.assertEqual(disk_summary["append_text"], suffix)
+            self.assertEqual(disk_summary["plan"]["target"]["current_value"], "第二个电阻说明")
+            self.assertEqual(disk_summary["plan"]["target"]["new_value"], "第二个电阻说明" + suffix)
+
+    def test_fake_model_append_mode_rejects_replace_tool_mixed_new_value_blank_and_skip(self):
+        with TemporaryDirectory(prefix="BoardGuard-追加模式负例-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            eprj = project / "demo.eprj3"
+
+            def _after_two_queries(third_resp):
+                return FakeModelClient(
+                    [
+                        _tool_response("c1", "find_component", {"designator": "R2"}, response_id="r1"),
+                        _tool_response(
+                            "c2",
+                            "get_attribute",
+                            {"component_id": "comp-r2-a", "field": "Description"},
+                            response_id="r2",
+                        ),
+                        third_resp,
+                    ]
+                )
+
+            cases = [
+                (
+                    "调用旧整段替换工具试图删掉原文",
+                    "append",
+                    _after_two_queries(_tool_response("c3", "propose_description", {"new_value": "只剩新文字"})),
+                    "UNEXPECTED_TOOL_NAME",
+                ),
+                (
+                    "追加工具夹带new_value",
+                    "append",
+                    _after_two_queries(
+                        _tool_response(
+                            "c3",
+                            "propose_description_append",
+                            {"suffix": " [新增]", "new_value": "删掉旧文字"},
+                        )
+                    ),
+                    "INVALID_TOOL_ARGUMENTS",
+                ),
+                (
+                    "追加工具仅传new_value",
+                    "append",
+                    _after_two_queries(_tool_response("c3", "propose_description_append", {"new_value": "删掉旧文字"})),
+                    "INVALID_TOOL_ARGUMENTS",
+                ),
+                (
+                    "追加空字符串",
+                    "append",
+                    _after_two_queries(_tool_response("c3", "propose_description_append", {"suffix": ""})),
+                    "INVALID_TOOL_ARGUMENTS",
+                ),
+                (
+                    "追加纯空白与换行",
+                    "append",
+                    _after_two_queries(_tool_response("c3", "propose_description_append", {"suffix": "  \n\t  "})),
+                    "INVALID_TOOL_ARGUMENTS",
+                ),
+                (
+                    "追加模式跳过查询直接提议",
+                    "append",
+                    FakeModelClient([_tool_response("c1", "propose_description_append", {"suffix": " [跳步]"})]),
+                    "MISSING_PREREQUISITE",
+                ),
+                (
+                    "替换模式误用追加工具",
+                    "replace",
+                    _after_two_queries(_tool_response("c3", "propose_description_append", {"suffix": " [误用]"})),
+                    "UNEXPECTED_TOOL_NAME",
+                ),
+            ]
+
+            for idx, (label, mode, fake_client, expected_code) in enumerate(cases, start=1):
+                with self.subTest(case=label):
+                    tdir = tmp_dir / f"neg-{idx}"
+                    with self.assertRaises(BoardGuardError) as ctx:
+                        run_desktop_planning(
+                            project_input=eprj,
+                            user_task="给 R2 说明追加后缀",
+                            edit_mode=mode,
+                            model_client=fake_client,
+                            task_dir=tdir,
+                            use_eda_probe=False,
+                        )
+                    self.assertEqual(ctx.exception.code, expected_code)
+                    self.assertFalse((tdir / "03_plan.json").exists())
+                    self.assertFalse((tdir / "04_confirmation.json").exists())
+                    self.assertFalse((tdir / "05_execution.json").exists())
+                    summary = json.loads((tdir / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+                    self.assertEqual(summary["status"], "FAILED")
+                    self.assertIsNone(summary["plan"])
+                    self.assertTrue(summary["original_preserved"])
 
 
 if __name__ == "__main__":

@@ -15,6 +15,25 @@ OPERATION_WHITELIST = {
     }
 }
 
+EDIT_MODE_APPEND = "append"
+EDIT_MODE_REPLACE = "replace"
+VALID_EDIT_MODES = frozenset({EDIT_MODE_APPEND, EDIT_MODE_REPLACE})
+EDIT_MODE_LABELS = {
+    EDIT_MODE_APPEND: "追加说明",
+    EDIT_MODE_REPLACE: "替换整条说明",
+}
+
+
+def normalize_edit_mode(edit_mode):
+    """校验并规范化说明修改模式（append / replace）。"""
+    if not isinstance(edit_mode, str) or edit_mode.strip() not in VALID_EDIT_MODES:
+        raise BoardGuardError(
+            "INVALID_EDIT_MODE",
+            f"不支持的修改模式 {edit_mode!r}；仅允许 append（追加说明）或 replace（替换整条说明）",
+            details={"edit_mode": edit_mode, "allowed_edit_modes": sorted(VALID_EDIT_MODES)},
+        )
+    return edit_mode.strip()
+
 
 def canonical_json_bytes(data):
     return (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -24,8 +43,22 @@ def canonical_sha256(data):
     return sha256(canonical_json_bytes(data)).hexdigest()
 
 
-def build_plan(user_task, baseline_manifest, query1_result, query2_result, new_value, operation="update_schematic_description"):
-    """根据两次只读查询结果生成待用户确认的结构化修改计划。"""
+def build_plan(
+    user_task,
+    baseline_manifest,
+    query1_result,
+    query2_result,
+    new_value=None,
+    operation="update_schematic_description",
+    *,
+    append_text=None,
+):
+    """根据两次只读查询结果生成待用户确认的结构化修改计划。
+
+    支持两种方式二选一：
+    - 替换模式：传入 `new_value`（完整新值）；
+    - 追加模式：仅限关键字传入 `append_text`，本地按 `current_value + append_text` 拼接并原样保留空格与换行。
+    """
     if operation not in OPERATION_WHITELIST:
         raise BoardGuardError(
             "UNSUPPORTED_OPERATION",
@@ -60,15 +93,55 @@ def build_plan(user_task, baseline_manifest, query1_result, query2_result, new_v
             details={"current_value": current_value},
         )
 
-    if not isinstance(new_value, str) or not new_value.strip():
-        raise BoardGuardError("INVALID_NEW_VALUE", "目标新值必须为非空字符串")
-    if new_value == current_value:
-        raise BoardGuardError("NO_OP_PLAN", "目标新值与当前值相同，无需生成修改计划")
+    if new_value is not None and append_text is not None:
+        raise BoardGuardError(
+            "CONFLICTING_PLAN_VALUE",
+            "不能同时传入 new_value 和 append_text，请根据修改模式二选一",
+        )
+
+    if append_text is not None:
+        if not isinstance(append_text, str) or not append_text.strip():
+            raise BoardGuardError(
+                "INVALID_APPEND_TEXT",
+                "追加内容（append_text）必须为包含有效字符的非空白字符串",
+            )
+        # 原文与追加后缀均原样拼接，保留前导/尾随空格与换行。
+        resolved_new_value = current_value + append_text
+        edit_mode = EDIT_MODE_APPEND
+    else:
+        if not isinstance(new_value, str) or not new_value.strip():
+            raise BoardGuardError("INVALID_NEW_VALUE", "目标新值必须为非空字符串")
+        if new_value == current_value:
+            raise BoardGuardError("NO_OP_PLAN", "目标新值与当前值相同，无需生成修改计划")
+        resolved_new_value = new_value
+        edit_mode = EDIT_MODE_REPLACE
 
     designator = query2_result["designator"]
     sheet_uuid = query2_result["sheet_uuid"]
     schematic_path = query2_result["schematic_path"]
     index_path = query2_result["index_path"]
+
+    target = {
+        "designator": designator,
+        "component_id": query2_result["component_id"],
+        "sheet_uuid": sheet_uuid,
+        "schematic_path": schematic_path,
+        "field": actual_field,
+        "attribute_key": query2_result["attribute_key"],
+        "attribute_id": query2_result["attribute_id"],
+        "current_value": current_value,
+        "new_value": resolved_new_value,
+        "value_source": query2_result.get("value_source"),
+        "edit_mode": edit_mode,
+    }
+    if edit_mode == EDIT_MODE_APPEND:
+        target["append_text"] = append_text
+        allowed_change = (
+            f"仅在原理图页 {sheet_uuid} 中器件 {designator} ({query2_result['component_id']}) "
+            f"的 {actual_field} 原说明末尾追加内容（原文保持不变）"
+        )
+    else:
+        allowed_change = f"仅修改原理图页 {sheet_uuid} 中器件 {designator} ({query2_result['component_id']}) 的 {actual_field} 实例属性"
 
     plan_body = {
         "plan_version": 1,
@@ -76,22 +149,11 @@ def build_plan(user_task, baseline_manifest, query1_result, query2_result, new_v
         "user_task": user_task,
         "project_path": query2_result["project_path"],
         "baseline_files": baseline_manifest,
-        "target": {
-            "designator": designator,
-            "component_id": query2_result["component_id"],
-            "sheet_uuid": sheet_uuid,
-            "schematic_path": schematic_path,
-            "field": actual_field,
-            "attribute_key": query2_result["attribute_key"],
-            "attribute_id": query2_result["attribute_id"],
-            "current_value": current_value,
-            "new_value": new_value,
-            "value_source": query2_result.get("value_source"),
-        },
+        "target": target,
         "allowed_scope": {
             "allowed_operations": [operation],
             "allowed_files": sorted({schematic_path, index_path}),
-            "allowed_change": f"仅修改原理图页 {sheet_uuid} 中器件 {designator} ({query2_result['component_id']}) 的 {actual_field} 实例属性",
+            "allowed_change": allowed_change,
             "protected_scope": (
                 "其余器件的存在与属性、引脚与网络连接、PCB/面板等受保护文件、工程结构均禁止改动，"
                 "且不得引入新的原理图规则告警"
@@ -150,6 +212,18 @@ def derive_contract_from_plan(plan):
     after = target.get("new_value")
     if any(not isinstance(val, str) or not val.strip() for val in (designator, before, after)) or before == after:
         raise BoardGuardError("PLAN_TAMPERED", "计划中的位号、当前值或目标新值无效")
+    # 兼容旧整段计划（无 edit_mode 字段）；追加模式计划须确保 new_value 严格等于 current_value + append_text。
+    edit_mode = target.get("edit_mode")
+    if edit_mode is not None:
+        if edit_mode not in VALID_EDIT_MODES:
+            raise BoardGuardError("PLAN_TAMPERED", f"计划中的修改模式无效: {edit_mode!r}")
+        if edit_mode == EDIT_MODE_APPEND:
+            append_val = target.get("append_text")
+            if not isinstance(append_val, str) or not append_val.strip() or after != before + append_val:
+                raise BoardGuardError(
+                    "PLAN_TAMPERED",
+                    "追加模式计划中的 append_text 无效，或拟改值不等于原文与追加内容的拼接结果",
+                )
     return {
         "version": 1,
         "designator": designator,
