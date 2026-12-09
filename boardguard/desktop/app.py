@@ -16,8 +16,9 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from boardguard.adapters.deepseek import API_KEY_ENV_NAME, DEEPSEEK_MODEL
+from boardguard.adapters.deepseek import API_KEY_ENV_NAME, DEEPSEEK_MODEL, DeepSeekClient, resolve_deepseek_api_key
 from boardguard.adapters.easyeda import open_project_in_gui
+from boardguard.adapters.windows_credentials import WindowsCredentialStore
 from boardguard.core.contract import (
     EDIT_MODE_APPEND,
     EDIT_MODE_LABELS,
@@ -105,6 +106,7 @@ class BoardGuardDesktopApp:
         review_fn=run_standalone_review,
         on_close_blocked=None,
         env=None,
+        credential_store=None,
     ):
         self.root = root
         self.cli = cli
@@ -115,6 +117,14 @@ class BoardGuardDesktopApp:
         self.review_fn = review_fn
         self.on_close_blocked = on_close_blocked
         self.env = os.environ if env is None else env
+        self._credential_store = WindowsCredentialStore() if credential_store is None else credential_store
+        self._saved_api_key = None
+        self._connection_testing = False
+        self._model_feedback = ""
+        try:
+            self._saved_api_key = self._credential_store.load()
+        except (OSError, ValueError):
+            self._model_feedback = "无法读取已保存的密钥，请重新输入。"
 
         self._events = queue.Queue()
         self._running = False
@@ -137,6 +147,7 @@ class BoardGuardDesktopApp:
         self._setup_styles()
 
         self.api_key_var = tk.StringVar(value="")
+        self.model_status_var = tk.StringVar(value="")
         self.project_var = tk.StringVar(value=initial_project)
         self.edit_mode_var = tk.StringVar(value=normalize_edit_mode(initial_edit_mode))
         self.stage_badge_var = tk.StringVar(value="空闲")
@@ -150,9 +161,11 @@ class BoardGuardDesktopApp:
         self.evidence_dir_var = tk.StringVar(value="-")
 
         self._build_layout(initial_task=initial_task)
+        self.api_key_var.trace_add("write", self._on_api_key_changed)
         self.project_var.trace_add("write", self._on_input_modified)
         self.edit_mode_var.trace_add("write", self._on_input_modified)
         self._clear_plan_view()
+        self._sync_model_controls()
         self._fit_window_geometry()
         self.root.bind("<Destroy>", self._on_root_destroy, add="+")
         self._poll_job = self.root.after(80, self._poll_events)
@@ -226,18 +239,22 @@ class BoardGuardDesktopApp:
         ttk.Label(model_frame, text="API 凭证：", style="FieldLabel.TLabel").grid(row=0, column=2, sticky="w", padx=(0, 4), pady=2)
         self.api_key_entry = ttk.Entry(model_frame, textvariable=self.api_key_var, show="*")
         self.api_key_entry.grid(row=0, column=3, sticky="ew", pady=2)
+        self.test_connection_btn = ttk.Button(model_frame, text="测试连接", command=self.start_connection_test)
+        self.test_connection_btn.grid(row=0, column=4, sticky="e", padx=(8, 0), pady=2)
 
-        has_env_key = bool(str(self.env.get(API_KEY_ENV_NAME, "")).strip())
-        env_hint = (
-            f"已检测到环境变量 {API_KEY_ENV_NAME}（留空自动使用），凭证仅在本次运行内存中使用。"
-            if has_env_key
-            else f"优先使用窗口凭证，留空读环境变量 {API_KEY_ENV_NAME}（未检测到），凭证仅在本次运行使用。"
-        )
-        self.env_hint_label = ttk.Label(model_frame, text=env_hint, style="Hint.TLabel", wraplength=820)
-        self.env_hint_label.grid(row=1, column=0, columnspan=4, sticky="w", pady=(1, 0))
+        self.model_status_label = ttk.Label(model_frame, textvariable=self.model_status_var, style="Hint.TLabel", wraplength=620)
+        self.model_status_label.grid(row=1, column=0, columnspan=4, sticky="w", pady=(1, 0))
+        credential_actions = ttk.Frame(model_frame, style="CardInner.TFrame")
+        credential_actions.grid(row=1, column=4, sticky="e", padx=(8, 0), pady=(1, 0))
+        self.save_model_settings_btn = ttk.Button(credential_actions, text="保存设置", command=self.save_model_settings)
+        self.save_model_settings_btn.pack(side=tk.LEFT)
+        self.clear_saved_key_btn = ttk.Button(credential_actions, text="移除已存密钥", command=self.clear_saved_model_key)
+        self.clear_saved_key_btn.pack(side=tk.LEFT, padx=(4, 0))
         model_frame.bind(
             "<Configure>",
-            lambda event: self.env_hint_label.configure(wraplength=max(320, event.width - 28)),
+            lambda event: self.model_status_label.configure(
+                wraplength=max(240, event.width - credential_actions.winfo_reqwidth() - 34)
+            ),
         )
 
         # 2. 工程与需求区域
@@ -731,13 +748,98 @@ class BoardGuardDesktopApp:
         self._sync_action_buttons()
         self.scroll_plan_to_top()
 
+    def _sync_model_controls(self):
+        busy = self._running or self._connection_testing
+        state = tk.DISABLED if busy else tk.NORMAL
+        self.generate_btn.configure(state=state)
+        self.api_key_entry.configure(state=state)
+        self.test_connection_btn.configure(state=state)
+        has_input = bool(self.api_key_var.get().strip())
+        self.save_model_settings_btn.configure(state=tk.NORMAL if has_input and not busy else tk.DISABLED)
+        self.clear_saved_key_btn.configure(state=tk.NORMAL if self._saved_api_key and not busy else tk.DISABLED)
+
+        if self._saved_api_key:
+            hint = "已保存密钥" if not has_input else "优先使用输入的密钥"
+        elif has_input:
+            hint = "可将密钥保存到本机"
+        elif str(self.env.get(API_KEY_ENV_NAME, "")).strip():
+            hint = "使用环境变量中的密钥"
+        else:
+            hint = "请输入 DeepSeek API 密钥"
+        self.model_status_var.set(" · ".join(filter(None, (hint, self._model_feedback))))
+
+    def _on_api_key_changed(self, *_args):
+        self._model_feedback = ""
+        self._sync_model_controls()
+
+    def save_model_settings(self):
+        key = self.api_key_var.get().strip()
+        if not key or self._running or self._connection_testing:
+            return False
+        try:
+            self._credential_store.save(key)
+        except (OSError, ValueError):
+            self._model_feedback = "保存失败，请检查 Windows 凭据管理器。"
+            self._sync_model_controls()
+            return False
+        self._saved_api_key = key
+        self.api_key_var.set("")
+        self._model_feedback = "下次打开自动使用。"
+        self._sync_model_controls()
+        return True
+
+    def clear_saved_model_key(self):
+        if not self._saved_api_key or self._running or self._connection_testing:
+            return False
+        try:
+            self._credential_store.clear()
+        except OSError:
+            self._model_feedback = "移除失败，请检查 Windows 凭据管理器。"
+            self._sync_model_controls()
+            return False
+        self._saved_api_key = None
+        self._model_feedback = "已移除本机保存的密钥。"
+        self._sync_model_controls()
+        return True
+
+    def start_connection_test(self):
+        if self._running or self._connection_testing:
+            return False
+        try:
+            key, _ = resolve_deepseek_api_key(self.api_key_var.get(), self.env, saved_key=self._saved_api_key)
+        except BoardGuardError:
+            self._model_feedback = "填入密钥后即可测试。"
+            self._sync_model_controls()
+            return False
+        self._connection_testing = True
+        self._model_feedback = "正在测试连接…"
+        self._sync_model_controls()
+        threading.Thread(target=self._run_connection_test, args=(key,), daemon=True).start()
+        return True
+
+    def _run_connection_test(self, key):
+        try:
+            DeepSeekClient(key).test_connection()
+        except BoardGuardError as exc:
+            message = {
+                "MODEL_AUTH_FAILED": "密钥验证失败，请重新输入或更换密钥。",
+                "MODEL_RATE_LIMITED": "请求太频繁，请稍后重试。",
+                "MODEL_TIMEOUT": "连接超时，请检查网络后重试。",
+                "MODEL_NETWORK_ERROR": "无法连接，请检查网络后重试。",
+                "MODEL_SERVICE_ERROR": "模型服务暂不可用，请稍后重试。",
+                "MODEL_RESPONSE_INVALID": "模型返回异常，请重试。",
+            }.get(exc.code, "测试未通过，请检查 DeepSeek 账号状态或稍后重试。")
+        except Exception:
+            message = "测试未完成，请重试。"
+        else:
+            message = "连接成功，DeepSeek 已返回测试消息。"
+        self._events.put(("connection_test_done", message))
+
     def _set_controls_busy(self, busy):
         self._running = busy
         state = tk.DISABLED if busy else tk.NORMAL
-        self.generate_btn.configure(state=state)
         self.browse_btn.configure(state=state)
         self.project_entry.configure(state=state)
-        self.api_key_entry.configure(state=state)
         self.task_text.configure(state=state)
         self.append_mode_radio.configure(state=state)
         self.replace_mode_radio.configure(state=state)
@@ -750,10 +852,11 @@ class BoardGuardDesktopApp:
             except tk.TclError:
                 pass
         self._sync_action_buttons()
+        self._sync_model_controls()
 
     def start_planning(self):
         """启动后台规划任务；同一时间只允许运行一个任务，开始时清空旧计划。"""
-        if self._running:
+        if self._running or self._connection_testing:
             return False
 
         project_input = self.project_var.get().strip()
@@ -779,13 +882,13 @@ class BoardGuardDesktopApp:
 
         worker = threading.Thread(
             target=self._run_planning_worker,
-            args=(project_input, user_task, edit_mode, ui_api_key),
+            args=(project_input, user_task, edit_mode, ui_api_key, self._saved_api_key),
             daemon=True,
         )
         worker.start()
         return True
 
-    def _run_planning_worker(self, project_input, user_task, edit_mode, ui_api_key):
+    def _run_planning_worker(self, project_input, user_task, edit_mode, ui_api_key, saved_api_key):
         def _on_progress(stage, text):
             self._events.put(("progress", stage, text))
 
@@ -800,6 +903,8 @@ class BoardGuardDesktopApp:
             }
             if _accepts_kwarg(self.planner_fn, "edit_mode"):
                 planner_kwargs["edit_mode"] = edit_mode
+            if saved_api_key and _accepts_kwarg(self.planner_fn, "saved_api_key"):
+                planner_kwargs["saved_api_key"] = saved_api_key
             summary = self.planner_fn(**planner_kwargs)
             self._events.put(("plan_done", summary))
         except BoardGuardError as exc:
@@ -922,6 +1027,12 @@ class BoardGuardDesktopApp:
 
     def _handle_event(self, event):
         kind = event[0]
+        if kind == "connection_test_done":
+            self._connection_testing = False
+            self._model_feedback = event[1]
+            self._sync_model_controls()
+            return
+
         if kind == "progress":
             _, stage, text = event
             self._set_stage(stage, text)

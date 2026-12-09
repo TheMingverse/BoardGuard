@@ -304,6 +304,7 @@ def run_desktop_planning(
     *,
     edit_mode=EDIT_MODE_APPEND,
     api_key=None,
+    saved_api_key=None,
     env=None,
     model_client=None,
     cli=None,
@@ -326,7 +327,7 @@ def run_desktop_planning(
     project_dir = resolve_project_directory(project_input)
 
     if model_client is None:
-        resolved_key, cred_source = resolve_deepseek_api_key(ui_key=api_key, env=env)
+        resolved_key, cred_source = resolve_deepseek_api_key(ui_key=api_key, env=env, saved_key=saved_api_key)
         client = DeepSeekClient(
             resolved_key,
             model=DEEPSEEK_MODEL,

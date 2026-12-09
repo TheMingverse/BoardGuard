@@ -23,13 +23,12 @@ def _sanitize_secret(text, secret):
     return cleaned
 
 
-def resolve_deepseek_api_key(ui_key=None, env=None):
-    """解析本次运行使用的 DeepSeek 凭证：优先窗口输入，其次环境变量 DEEPSEEK_API_KEY。
-
-    仅返回内存中的凭证与来源标签；凭证绝不写入磁盘、日志或异常详情。
-    """
+def resolve_deepseek_api_key(ui_key=None, env=None, *, saved_key=None):
+    """按窗口输入、已保存密钥、环境变量的顺序选择凭证。"""
     if isinstance(ui_key, str) and ui_key.strip():
         return ui_key.strip(), "window_input"
+    if isinstance(saved_key, str) and saved_key.strip():
+        return saved_key.strip(), "windows_credential_manager"
     source_env = os.environ if env is None else env
     env_key = source_env.get(API_KEY_ENV_NAME, "")
     if isinstance(env_key, str) and env_key.strip():
@@ -149,15 +148,17 @@ class DeepSeekClient:
         self.timeout = float(timeout)
         self.credential_source = credential_source
 
-    def chat_completions(self, messages, tools):
+    def chat_completions(self, messages, tools, *, max_tokens=None):
         body_dict = {
             "model": self.model,
             "messages": messages,
-            "tools": tools,
-            "tool_choice": "auto",
             "stream": False,
             "thinking": {"type": "disabled"},
         }
+        if tools is not None:
+            body_dict.update(tools=tools, tool_choice="auto")
+        if max_tokens is not None:
+            body_dict["max_tokens"] = max_tokens
         payload_bytes = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
         request = Request(
             self.endpoint,
@@ -235,3 +236,13 @@ class DeepSeekClient:
             ) from exc
 
         return _parse_chat_completion_response(raw_text, self.model, self._api_key)
+
+    def test_connection(self):
+        result = self.chat_completions(
+            messages=[{"role": "user", "content": "只回复 OK。"}],
+            tools=None,
+            max_tokens=8,
+        )
+        content = result["message"]["content"]
+        if not content or not content.strip() or result["message"]["tool_calls"]:
+            raise BoardGuardError("MODEL_RESPONSE_INVALID", "DeepSeek 未返回有效的连接测试消息", exit_code=2)
