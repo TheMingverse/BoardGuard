@@ -18,6 +18,22 @@ from tkinter import filedialog, messagebox, ttk
 
 from boardguard.adapters.deepseek import API_KEY_ENV_NAME, DEEPSEEK_MODEL, DeepSeekClient, resolve_deepseek_api_key
 from boardguard.adapters.easyeda import open_project_in_gui
+from boardguard.adapters.model_settings import (
+    DEEPSEEK_CREDENTIAL_TARGET,
+    InMemoryCredentialStore,
+    InMemoryModelSettingsStore,
+    ModelSettingsStore,
+    custom_endpoint_credential_target,
+    default_model_settings,
+)
+from boardguard.adapters.openai_compatible import (
+    MODEL_PROVIDER_CUSTOM,
+    MODEL_PROVIDER_DEEPSEEK,
+    MODEL_PROVIDER_LABELS,
+    OpenAICompatibleClient,
+    normalize_openai_endpoint,
+    resolve_custom_api_key,
+)
 from boardguard.adapters.windows_credentials import WindowsCredentialStore
 from boardguard.core.contract import (
     EDIT_MODE_APPEND,
@@ -107,6 +123,8 @@ class BoardGuardDesktopApp:
         on_close_blocked=None,
         env=None,
         credential_store=None,
+        credential_store_factory=None,
+        settings_store=None,
     ):
         self.root = root
         self.cli = cli
@@ -117,14 +135,49 @@ class BoardGuardDesktopApp:
         self.review_fn = review_fn
         self.on_close_blocked = on_close_blocked
         self.env = os.environ if env is None else env
-        self._credential_store = WindowsCredentialStore() if credential_store is None else credential_store
+
+        # 离线测试传入隔离 env（无 APPDATA/USERPROFILE）或自定义凭据桩且未显式给 settings_store 时，
+        # 使用内存设置存储，避免读写本机真实用户的模型配置与凭据。
+        isolated_test_env = (
+            env is not None
+            and not str(env.get("APPDATA", "")).strip()
+            and not str(env.get("USERPROFILE", "")).strip()
+        )
+        self._memory_credentials = {}
+        if credential_store_factory is not None:
+            self._credential_store_factory = credential_store_factory
+        elif credential_store is not None or isolated_test_env:
+            self._credential_store_factory = lambda target: InMemoryCredentialStore(target, self._memory_credentials)
+        else:
+            self._credential_store_factory = WindowsCredentialStore
+
+        self._deepseek_credential_store = (
+            credential_store
+            if credential_store is not None
+            else self._credential_store_factory(DEEPSEEK_CREDENTIAL_TARGET)
+        )
+        # 保留原属性名兼容现有测试引用。
+        self._credential_store = self._deepseek_credential_store
+
+        if settings_store is not None:
+            self._settings_store = settings_store
+        elif credential_store is not None or isolated_test_env:
+            self._settings_store = InMemoryModelSettingsStore()
+        else:
+            self._settings_store = ModelSettingsStore(env=self.env)
+
         self._saved_api_key = None
+        self._saved_custom_endpoint = None
         self._connection_testing = False
         self._model_feedback = ""
+        self._suppress_model_watch = False
+
         try:
-            self._saved_api_key = self._credential_store.load()
-        except (OSError, ValueError):
-            self._model_feedback = "无法读取已保存的密钥，请重新输入。"
+            loaded_settings = self._settings_store.load()
+        except (OSError, ValueError, json.JSONDecodeError):
+            loaded_settings = default_model_settings()
+            self._model_feedback = "本地模型设置无法读取，已恢复默认 DeepSeek。"
+        self._persisted_settings = dict(loaded_settings)
 
         self._events = queue.Queue()
         self._running = False
@@ -146,6 +199,9 @@ class BoardGuardDesktopApp:
 
         self._setup_styles()
 
+        self.model_provider_var = tk.StringVar(value=loaded_settings["provider"])
+        self.custom_endpoint_var = tk.StringVar(value=loaded_settings["custom_endpoint"])
+        self.custom_model_var = tk.StringVar(value=loaded_settings["custom_model"])
         self.api_key_var = tk.StringVar(value="")
         self.model_status_var = tk.StringVar(value="")
         self.project_var = tk.StringVar(value=initial_project)
@@ -161,6 +217,10 @@ class BoardGuardDesktopApp:
         self.evidence_dir_var = tk.StringVar(value="-")
 
         self._build_layout(initial_task=initial_task)
+        self._refresh_active_saved_key(report_error=True)
+        self.model_provider_var.trace_add("write", self._on_model_provider_changed)
+        self.custom_endpoint_var.trace_add("write", self._on_custom_endpoint_changed)
+        self.custom_model_var.trace_add("write", self._on_custom_model_changed)
         self.api_key_var.trace_add("write", self._on_api_key_changed)
         self.project_var.trace_add("write", self._on_input_modified)
         self.edit_mode_var.trace_add("write", self._on_input_modified)
@@ -227,25 +287,56 @@ class BoardGuardDesktopApp:
         )
         self.open_review_btn.pack(side=tk.RIGHT)
 
-        # 1. 模型区域
+        # 1. 模型区域（默认 DeepSeek 与自定义 OpenAI 兼容共用同一套测试、保存与移除操作）
         model_frame = ttk.LabelFrame(outer, text="1. 模型", style="Card.TLabelframe")
         model_frame.grid(row=1, column=0, sticky="ew", pady=(0, 4))
-        model_frame.columnconfigure(3, weight=1)
+        model_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(model_frame, text="服务：", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 4), pady=2)
-        ttk.Label(model_frame, text=f"DeepSeek · {DEEPSEEK_MODEL}", style="ValueText.TLabel").grid(
-            row=0, column=1, sticky="w", padx=(0, 16), pady=2
+        ttk.Label(model_frame, text="配置：", style="FieldLabel.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        provider_row = ttk.Frame(model_frame, style="CardInner.TFrame")
+        provider_row.grid(row=0, column=1, columnspan=2, sticky="w", pady=2)
+        self.deepseek_provider_radio = ttk.Radiobutton(
+            provider_row,
+            text=f"{MODEL_PROVIDER_LABELS[MODEL_PROVIDER_DEEPSEEK]}（{DEEPSEEK_MODEL}）",
+            value=MODEL_PROVIDER_DEEPSEEK,
+            variable=self.model_provider_var,
+            style="Card.TRadiobutton",
         )
-        ttk.Label(model_frame, text="API 凭证：", style="FieldLabel.TLabel").grid(row=0, column=2, sticky="w", padx=(0, 4), pady=2)
+        self.deepseek_provider_radio.pack(side=tk.LEFT, padx=(0, 16))
+        self.custom_provider_radio = ttk.Radiobutton(
+            provider_row,
+            text=MODEL_PROVIDER_LABELS[MODEL_PROVIDER_CUSTOM],
+            value=MODEL_PROVIDER_CUSTOM,
+            variable=self.model_provider_var,
+            style="Card.TRadiobutton",
+        )
+        self.custom_provider_radio.pack(side=tk.LEFT)
+
+        # 自定义 OpenAI 兼容专用行：仅在选择自定义时显示。
+        self.custom_endpoint_label = ttk.Label(model_frame, text="服务地址：", style="FieldLabel.TLabel")
+        self.custom_endpoint_label.grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.custom_fields_row = ttk.Frame(model_frame, style="CardInner.TFrame")
+        self.custom_fields_row.grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
+        self.custom_fields_row.columnconfigure(0, weight=3)
+        self.custom_fields_row.columnconfigure(2, weight=1)
+        self.custom_endpoint_entry = ttk.Entry(self.custom_fields_row, textvariable=self.custom_endpoint_var)
+        self.custom_endpoint_entry.grid(row=0, column=0, sticky="ew")
+        ttk.Label(self.custom_fields_row, text="模型名称：", style="FieldLabel.TLabel").grid(
+            row=0, column=1, sticky="w", padx=(10, 4)
+        )
+        self.custom_model_entry = ttk.Entry(self.custom_fields_row, textvariable=self.custom_model_var, width=22)
+        self.custom_model_entry.grid(row=0, column=2, sticky="ew")
+
+        ttk.Label(model_frame, text="API 密钥：", style="FieldLabel.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
         self.api_key_entry = ttk.Entry(model_frame, textvariable=self.api_key_var, show="*")
-        self.api_key_entry.grid(row=0, column=3, sticky="ew", pady=2)
+        self.api_key_entry.grid(row=2, column=1, sticky="ew", pady=2)
         self.test_connection_btn = ttk.Button(model_frame, text="测试连接", command=self.start_connection_test)
-        self.test_connection_btn.grid(row=0, column=4, sticky="e", padx=(8, 0), pady=2)
+        self.test_connection_btn.grid(row=2, column=2, sticky="e", padx=(8, 0), pady=2)
 
         self.model_status_label = ttk.Label(model_frame, textvariable=self.model_status_var, style="Hint.TLabel", wraplength=620)
-        self.model_status_label.grid(row=1, column=0, columnspan=4, sticky="w", pady=(1, 0))
+        self.model_status_label.grid(row=3, column=0, columnspan=2, sticky="w", pady=(1, 0))
         credential_actions = ttk.Frame(model_frame, style="CardInner.TFrame")
-        credential_actions.grid(row=1, column=4, sticky="e", padx=(8, 0), pady=(1, 0))
+        credential_actions.grid(row=3, column=2, sticky="e", padx=(8, 0), pady=(1, 0))
         self.save_model_settings_btn = ttk.Button(credential_actions, text="保存设置", command=self.save_model_settings)
         self.save_model_settings_btn.pack(side=tk.LEFT)
         self.clear_saved_key_btn = ttk.Button(credential_actions, text="移除已存密钥", command=self.clear_saved_model_key)
@@ -748,63 +839,291 @@ class BoardGuardDesktopApp:
         self._sync_action_buttons()
         self.scroll_plan_to_top()
 
+    def _get_custom_credential_store(self, normalized_endpoint):
+        target = custom_endpoint_credential_target(normalized_endpoint)
+        return self._credential_store_factory(target)
+
+    def _try_normalize_custom_endpoint(self):
+        raw = self.custom_endpoint_var.get().strip()
+        if not raw:
+            return None
+        try:
+            return normalize_openai_endpoint(raw)
+        except BoardGuardError:
+            return None
+
+    def _load_saved_key_for_custom_endpoint(self, normalized_endpoint):
+        if not normalized_endpoint:
+            return None
+        return self._get_custom_credential_store(normalized_endpoint).load()
+
+    def _refresh_active_saved_key(self, *, report_error=False):
+        provider = self.model_provider_var.get()
+        self._saved_api_key = None
+        self._saved_custom_endpoint = None
+        if provider == MODEL_PROVIDER_CUSTOM:
+            normalized = self._try_normalize_custom_endpoint()
+            if not normalized:
+                return
+            try:
+                self._saved_api_key = self._load_saved_key_for_custom_endpoint(normalized)
+                self._saved_custom_endpoint = normalized
+            except (OSError, ValueError):
+                if report_error:
+                    self._model_feedback = "无法读取当前服务地址已保存的密钥，请重新输入。"
+            return
+
+        try:
+            self._saved_api_key = self._deepseek_credential_store.load()
+        except (OSError, ValueError):
+            if report_error:
+                self._model_feedback = "无法读取已保存的密钥，请重新输入。"
+
+    def _current_model_settings_snapshot(self):
+        return {
+            "settings_version": 1,
+            "provider": self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK,
+            "custom_endpoint": self.custom_endpoint_var.get().strip(),
+            "custom_model": self.custom_model_var.get().strip(),
+        }
+
     def _sync_model_controls(self):
         busy = self._running or self._connection_testing
         state = tk.DISABLED if busy else tk.NORMAL
+        is_custom = self.model_provider_var.get() == MODEL_PROVIDER_CUSTOM
+
+        if is_custom:
+            self.custom_endpoint_label.grid()
+            self.custom_fields_row.grid()
+        else:
+            self.custom_endpoint_label.grid_remove()
+            self.custom_fields_row.grid_remove()
+
+        self.deepseek_provider_radio.configure(state=state)
+        self.custom_provider_radio.configure(state=state)
+        self.custom_endpoint_entry.configure(state=state)
+        self.custom_model_entry.configure(state=state)
         self.generate_btn.configure(state=state)
         self.api_key_entry.configure(state=state)
         self.test_connection_btn.configure(state=state)
+
         has_input = bool(self.api_key_var.get().strip())
-        self.save_model_settings_btn.configure(state=tk.NORMAL if has_input and not busy else tk.DISABLED)
+        settings_dirty = self._current_model_settings_snapshot() != self._persisted_settings
+        can_save = (has_input or settings_dirty) and not busy
+        self.save_model_settings_btn.configure(state=tk.NORMAL if can_save else tk.DISABLED)
         self.clear_saved_key_btn.configure(state=tk.NORMAL if self._saved_api_key and not busy else tk.DISABLED)
 
-        if self._saved_api_key:
-            hint = "已保存密钥" if not has_input else "优先使用输入的密钥"
-        elif has_input:
-            hint = "可将密钥保存到本机"
-        elif str(self.env.get(API_KEY_ENV_NAME, "")).strip():
-            hint = "使用环境变量中的密钥"
+        if is_custom:
+            raw_endpoint = self.custom_endpoint_var.get().strip()
+            normalized = self._try_normalize_custom_endpoint()
+            model_name = self.custom_model_var.get().strip()
+            if not raw_endpoint:
+                hint = "请输入自定义 OpenAI 兼容服务地址与模型名称"
+            elif normalized is None:
+                hint = "请核对服务地址（网络服务需 HTTPS，本机可用 localhost / 127.0.0.1）"
+            elif not model_name:
+                hint = "请输入模型名称"
+            elif self._saved_api_key:
+                hint = "当前地址已保存密钥" if not has_input else "优先使用输入的密钥"
+            elif has_input:
+                hint = "可保存设置与当前地址密钥"
+            else:
+                hint = "请输入当前服务地址的 API 密钥"
         else:
-            hint = "请输入 DeepSeek API 密钥"
+            if self._saved_api_key:
+                hint = "已保存密钥" if not has_input else "优先使用输入的密钥"
+            elif has_input:
+                hint = "可将密钥保存到本机"
+            elif str(self.env.get(API_KEY_ENV_NAME, "")).strip():
+                hint = "使用环境变量中的密钥"
+            else:
+                hint = "请输入 DeepSeek API 密钥"
         self.model_status_var.set(" · ".join(filter(None, (hint, self._model_feedback))))
 
+    def _on_model_provider_changed(self, *_args):
+        if self._suppress_model_watch:
+            return
+        self._suppress_model_watch = True
+        try:
+            # 切换模型配置时清空尚未保存的输入框密钥，避免把一个服务的密钥发到另一个服务。
+            self.api_key_var.set("")
+        finally:
+            self._suppress_model_watch = False
+        self._model_feedback = ""
+        self._refresh_active_saved_key(report_error=True)
+        self._sync_model_controls()
+
+    def _on_custom_endpoint_changed(self, *_args):
+        if self._suppress_model_watch:
+            return
+        self._model_feedback = ""
+        if self.model_provider_var.get() == MODEL_PROVIDER_CUSTOM:
+            self._refresh_active_saved_key(report_error=True)
+        self._sync_model_controls()
+
+    def _on_custom_model_changed(self, *_args):
+        if self._suppress_model_watch:
+            return
+        self._model_feedback = ""
+        self._sync_model_controls()
+
     def _on_api_key_changed(self, *_args):
+        if self._suppress_model_watch:
+            return
         self._model_feedback = ""
         self._sync_model_controls()
 
     def save_model_settings(self):
-        key = self.api_key_var.get().strip()
-        if not key or self._running or self._connection_testing:
+        if self._running or self._connection_testing:
             return False
+
+        provider = self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK
+        key = self.api_key_var.get().strip()
+
+        if provider == MODEL_PROVIDER_CUSTOM:
+            raw_endpoint = self.custom_endpoint_var.get().strip()
+            model_name = self.custom_model_var.get().strip()
+            try:
+                normalized_endpoint = normalize_openai_endpoint(raw_endpoint)
+            except BoardGuardError as exc:
+                self._model_feedback = exc.message
+                self._sync_model_controls()
+                return False
+            if not model_name:
+                self._model_feedback = "请输入模型名称后再保存。"
+                self._sync_model_controls()
+                return False
+
+            if key:
+                try:
+                    self._get_custom_credential_store(normalized_endpoint).save(key)
+                except (OSError, ValueError):
+                    self._model_feedback = "保存密钥失败，请检查 Windows 凭据管理器。"
+                    self._sync_model_controls()
+                    return False
+
+            new_settings = {
+                "settings_version": 1,
+                "provider": MODEL_PROVIDER_CUSTOM,
+                "custom_endpoint": raw_endpoint,
+                "custom_model": model_name,
+            }
+            try:
+                self._persisted_settings = self._settings_store.save(new_settings)
+            except OSError:
+                self._model_feedback = "保存本地模型设置失败，请检查用户目录写入权限。"
+                self._sync_model_controls()
+                return False
+
+            if key:
+                self._saved_api_key = key
+                self._saved_custom_endpoint = normalized_endpoint
+                self._suppress_model_watch = True
+                try:
+                    self.api_key_var.set("")
+                finally:
+                    self._suppress_model_watch = False
+                self._model_feedback = "已保存自定义设置与密钥，下次打开自动使用。"
+            else:
+                self._refresh_active_saved_key()
+                self._model_feedback = "已保存自定义设置，下次打开自动使用。"
+            self._sync_model_controls()
+            return True
+
+        # 默认 DeepSeek 配置
+        settings_dirty = self._current_model_settings_snapshot() != self._persisted_settings
+        if not key and not settings_dirty:
+            return False
+
+        if key:
+            try:
+                self._deepseek_credential_store.save(key)
+            except (OSError, ValueError):
+                self._model_feedback = "保存失败，请检查 Windows 凭据管理器。"
+                self._sync_model_controls()
+                return False
+
+        new_settings = self._current_model_settings_snapshot()
         try:
-            self._credential_store.save(key)
-        except (OSError, ValueError):
-            self._model_feedback = "保存失败，请检查 Windows 凭据管理器。"
+            self._persisted_settings = self._settings_store.save(new_settings)
+        except OSError:
+            self._model_feedback = "保存本地模型设置失败，请检查用户目录写入权限。"
             self._sync_model_controls()
             return False
-        self._saved_api_key = key
-        self.api_key_var.set("")
-        self._model_feedback = "下次打开自动使用。"
+
+        if key:
+            self._saved_api_key = key
+            self._suppress_model_watch = True
+            try:
+                self.api_key_var.set("")
+            finally:
+                self._suppress_model_watch = False
+            self._model_feedback = "下次打开自动使用。"
+        else:
+            self._refresh_active_saved_key()
+            self._model_feedback = "已切换并保存默认 DeepSeek 配置。"
         self._sync_model_controls()
         return True
 
     def clear_saved_model_key(self):
         if not self._saved_api_key or self._running or self._connection_testing:
             return False
+        provider = self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK
         try:
-            self._credential_store.clear()
+            if provider == MODEL_PROVIDER_CUSTOM:
+                normalized = self._try_normalize_custom_endpoint()
+                if not normalized:
+                    return False
+                self._get_custom_credential_store(normalized).clear()
+            else:
+                self._deepseek_credential_store.clear()
         except OSError:
             self._model_feedback = "移除失败，请检查 Windows 凭据管理器。"
             self._sync_model_controls()
             return False
         self._saved_api_key = None
-        self._model_feedback = "已移除本机保存的密钥。"
+        self._saved_custom_endpoint = None
+        self._model_feedback = "已移除当前配置在本机保存的密钥。"
         self._sync_model_controls()
         return True
 
     def start_connection_test(self):
         if self._running or self._connection_testing:
             return False
+
+        provider = self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK
+        if provider == MODEL_PROVIDER_CUSTOM:
+            try:
+                normalized_endpoint = normalize_openai_endpoint(self.custom_endpoint_var.get())
+            except BoardGuardError as exc:
+                self._model_feedback = exc.message
+                self._sync_model_controls()
+                return False
+            model_name = self.custom_model_var.get().strip()
+            if not model_name:
+                self._model_feedback = "填入模型名称后即可测试。"
+                self._sync_model_controls()
+                return False
+            try:
+                saved_for_endpoint = self._load_saved_key_for_custom_endpoint(normalized_endpoint)
+            except (OSError, ValueError):
+                saved_for_endpoint = None
+            try:
+                key, _ = resolve_custom_api_key(self.api_key_var.get(), saved_key=saved_for_endpoint)
+            except BoardGuardError:
+                self._model_feedback = "填入密钥后即可测试。"
+                self._sync_model_controls()
+                return False
+            self._connection_testing = True
+            self._model_feedback = "正在测试连接…"
+            self._sync_model_controls()
+            threading.Thread(
+                target=self._run_connection_test,
+                args=(provider, key, normalized_endpoint, model_name),
+                daemon=True,
+            ).start()
+            return True
+
         try:
             key, _ = resolve_deepseek_api_key(self.api_key_var.get(), self.env, saved_key=self._saved_api_key)
         except BoardGuardError:
@@ -814,25 +1133,37 @@ class BoardGuardDesktopApp:
         self._connection_testing = True
         self._model_feedback = "正在测试连接…"
         self._sync_model_controls()
-        threading.Thread(target=self._run_connection_test, args=(key,), daemon=True).start()
+        threading.Thread(
+            target=self._run_connection_test,
+            args=(provider, key, None, DEEPSEEK_MODEL),
+            daemon=True,
+        ).start()
         return True
 
-    def _run_connection_test(self, key):
+    def _run_connection_test(self, provider, key, endpoint, model_name):
         try:
-            DeepSeekClient(key).test_connection()
+            if provider == MODEL_PROVIDER_CUSTOM:
+                OpenAICompatibleClient(key, model=model_name, endpoint=endpoint).test_connection()
+            else:
+                DeepSeekClient(key).test_connection()
         except BoardGuardError as exc:
             message = {
                 "MODEL_AUTH_FAILED": "密钥验证失败，请重新输入或更换密钥。",
+                "MODEL_REDIRECT_BLOCKED": "服务返回了重定向，已停止请求，请核对服务地址是否正确。",
                 "MODEL_RATE_LIMITED": "请求太频繁，请稍后重试。",
-                "MODEL_TIMEOUT": "连接超时，请检查网络后重试。",
-                "MODEL_NETWORK_ERROR": "无法连接，请检查网络后重试。",
+                "MODEL_TIMEOUT": "连接超时，请检查网络或服务地址后重试。",
+                "MODEL_NETWORK_ERROR": "无法连接，请检查网络或服务地址后重试。",
                 "MODEL_SERVICE_ERROR": "模型服务暂不可用，请稍后重试。",
-                "MODEL_RESPONSE_INVALID": "模型返回异常，请重试。",
-            }.get(exc.code, "测试未通过，请检查 DeepSeek 账号状态或稍后重试。")
+                "MODEL_RESPONSE_INVALID": "模型返回格式异常，请核对接口是否兼容 OpenAI Chat Completions。",
+                "MODEL_HTTP_ERROR": "接口返回错误，请核对服务地址、模型名称或服务状态。",
+            }.get(exc.code, "测试未通过，请检查模型服务配置或稍后重试。")
         except Exception:
             message = "测试未完成，请重试。"
         else:
-            message = "连接成功，DeepSeek 已返回测试消息。"
+            if provider == MODEL_PROVIDER_CUSTOM:
+                message = f"连接成功，{model_name} 已返回测试消息。"
+            else:
+                message = "连接成功，DeepSeek 已返回测试消息。"
         self._events.put(("connection_test_done", message))
 
     def _set_controls_busy(self, busy):
@@ -862,6 +1193,7 @@ class BoardGuardDesktopApp:
         project_input = self.project_var.get().strip()
         user_task = self.task_text.get("1.0", tk.END).strip()
         edit_mode = normalize_edit_mode(self.edit_mode_var.get().strip() or EDIT_MODE_APPEND)
+        provider = self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK
         ui_api_key = self.api_key_var.get()
 
         # 新任务开始时立刻清空上一份计划与交付状态，避免误操作旧结果。
@@ -876,19 +1208,38 @@ class BoardGuardDesktopApp:
             self._clear_plan_view(status_text="未生成计划")
             return False
 
+        if provider == MODEL_PROVIDER_CUSTOM:
+            raw_endpoint = self.custom_endpoint_var.get().strip()
+            custom_model = self.custom_model_var.get().strip()
+            normalized = self._try_normalize_custom_endpoint()
+            try:
+                saved_key_for_run = self._load_saved_key_for_custom_endpoint(normalized) if normalized else None
+            except (OSError, ValueError):
+                saved_key_for_run = None
+            model_config = {
+                "provider": MODEL_PROVIDER_CUSTOM,
+                "endpoint": raw_endpoint,
+                "model": custom_model,
+            }
+        else:
+            saved_key_for_run = self._saved_api_key
+            model_config = {
+                "provider": MODEL_PROVIDER_DEEPSEEK,
+            }
+
         self._active_request_signature = (project_input, user_task, edit_mode)
         self._set_controls_busy(True)
         self._set_stage("initializing", "正在初始化任务并核对工程...")
 
         worker = threading.Thread(
             target=self._run_planning_worker,
-            args=(project_input, user_task, edit_mode, ui_api_key, self._saved_api_key),
+            args=(project_input, user_task, edit_mode, model_config, ui_api_key, saved_key_for_run),
             daemon=True,
         )
         worker.start()
         return True
 
-    def _run_planning_worker(self, project_input, user_task, edit_mode, ui_api_key, saved_api_key):
+    def _run_planning_worker(self, project_input, user_task, edit_mode, model_config, ui_api_key, saved_api_key):
         def _on_progress(stage, text):
             self._events.put(("progress", stage, text))
 
@@ -903,6 +1254,8 @@ class BoardGuardDesktopApp:
             }
             if _accepts_kwarg(self.planner_fn, "edit_mode"):
                 planner_kwargs["edit_mode"] = edit_mode
+            if _accepts_kwarg(self.planner_fn, "model_config"):
+                planner_kwargs["model_config"] = model_config
             if saved_api_key and _accepts_kwarg(self.planner_fn, "saved_api_key"):
                 planner_kwargs["saved_api_key"] = saved_api_key
             summary = self.planner_fn(**planner_kwargs)
@@ -1184,6 +1537,12 @@ class BoardGuardDesktopApp:
             clarification = summary.get("clarification") or "模型需要进一步澄清改版目标。"
             self._set_stage("needs_clarification", f"需要澄清：{clarification}")
             self._clear_plan_view(status_text="需要澄清（未生成计划）")
+            self._set_text(
+                self.result_text,
+                "模型仅返回文字回复，未发起器件查询工具调用，未生成可确认计划。\n"
+                "若改版要求已明确，请核对当前模型或服务是否支持 OpenAI 工具调用协议。\n"
+                f"模型回复：{clarification}",
+            )
             if task_dir:
                 self._current_task_dir = task_dir
                 self.evidence_dir_var.set(task_dir)

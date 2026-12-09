@@ -1,4 +1,4 @@
-"""外部工具适配器（嘉立创EDA CLI、独立验收器与 DeepSeek 模型客户端）。"""
+"""外部工具适配器（嘉立创EDA CLI、独立验收器、DeepSeek 与通用 OpenAI 兼容模型客户端）。"""
 
 from boardguard.adapters.deepseek import (
     API_KEY_ENV_NAME,
@@ -19,21 +19,57 @@ from boardguard.adapters.easyeda import (
     resolve_cli,
     run_independent_verifier,
 )
+from boardguard.adapters.model_settings import (
+    CUSTOM_CREDENTIAL_PREFIX,
+    DEEPSEEK_CREDENTIAL_TARGET,
+    InMemoryCredentialStore,
+    InMemoryModelSettingsStore,
+    ModelSettingsStore,
+    custom_endpoint_credential_target,
+    default_model_settings,
+    default_model_settings_path,
+)
+from boardguard.adapters.openai_compatible import (
+    MODEL_PROVIDER_CUSTOM,
+    MODEL_PROVIDER_DEEPSEEK,
+    MODEL_PROVIDER_LABELS,
+    OpenAICompatibleClient,
+    VALID_MODEL_PROVIDERS,
+    normalize_model_provider,
+    normalize_openai_endpoint,
+    resolve_custom_api_key,
+)
 
 __all__ = [
     "API_KEY_ENV_NAME",
+    "CUSTOM_CREDENTIAL_PREFIX",
     "DEEPSEEK_API_URL",
+    "DEEPSEEK_CREDENTIAL_TARGET",
     "DEEPSEEK_MODEL",
     "DEFAULT_TIMEOUT_SECONDS",
     "DeepSeekClient",
+    "InMemoryCredentialStore",
+    "InMemoryModelSettingsStore",
+    "MODEL_PROVIDER_CUSTOM",
+    "MODEL_PROVIDER_DEEPSEEK",
+    "MODEL_PROVIDER_LABELS",
+    "ModelSettingsStore",
+    "OpenAICompatibleClient",
+    "VALID_MODEL_PROVIDERS",
     "VERIFIER_SCRIPT",
     "WRITE_SCRIPT",
+    "custom_endpoint_credential_target",
+    "default_model_settings",
+    "default_model_settings_path",
     "execute_whitelisted_edit",
     "native_modify_attribute",
+    "normalize_model_provider",
+    "normalize_openai_endpoint",
     "open_project_in_gui",
     "query_doctor",
     "read_schematic_probe",
     "resolve_cli",
+    "resolve_custom_api_key",
     "resolve_deepseek_api_key",
     "run_independent_verifier",
 ]

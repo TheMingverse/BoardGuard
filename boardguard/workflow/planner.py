@@ -11,6 +11,14 @@ from boardguard.adapters.deepseek import (
     DeepSeekClient,
     resolve_deepseek_api_key,
 )
+from boardguard.adapters.openai_compatible import (
+    MODEL_PROVIDER_CUSTOM,
+    MODEL_PROVIDER_DEEPSEEK,
+    OpenAICompatibleClient,
+    normalize_model_provider,
+    normalize_openai_endpoint,
+    resolve_custom_api_key,
+)
 from boardguard.core.contract import (
     EDIT_MODE_APPEND,
     EDIT_MODE_REPLACE,
@@ -278,6 +286,8 @@ def _persist_exchange_and_summary(
         "user_task": user_task,
         "edit_mode": edit_mode,
         "append_text": append_text,
+        "provider": exchange["provider"],
+        "endpoint": exchange["endpoint"],
         "request_model": exchange["request_model"],
         "response_models": response_models,
         "credential_source": exchange["credential_source"],
@@ -303,6 +313,7 @@ def run_desktop_planning(
     user_task,
     *,
     edit_mode=EDIT_MODE_APPEND,
+    model_config=None,
     api_key=None,
     saved_api_key=None,
     env=None,
@@ -313,10 +324,11 @@ def run_desktop_planning(
     max_rounds=MAX_MODEL_ROUNDS,
     on_progress=None,
 ):
-    """运行桌面端 B 第一步编排：本地初始化任务 + DeepSeek 多轮工具查询 + 本地生成待确认计划。
+    """运行桌面端 B 第一步编排：本地初始化任务 + 模型多轮工具查询 + 本地生成待确认计划。
 
     默认处于追加模式（`edit_mode="append"`），模型仅可提交追加后缀，由本地保留原文拼接；
     仅在用户明确选择替换模式（`edit_mode="replace"`）时开放整段提议工具。
+    支持默认 DeepSeek 预设与自定义 OpenAI Chat Completions 兼容服务。
     本轮只开放查询和提议计划，绝不执行确认、冻结契约或写入工程。
     """
     mode = normalize_edit_mode(edit_mode)
@@ -327,13 +339,28 @@ def run_desktop_planning(
     project_dir = resolve_project_directory(project_input)
 
     if model_client is None:
-        resolved_key, cred_source = resolve_deepseek_api_key(ui_key=api_key, env=env, saved_key=saved_api_key)
-        client = DeepSeekClient(
-            resolved_key,
-            model=DEEPSEEK_MODEL,
-            endpoint=DEEPSEEK_API_URL,
-            credential_source=cred_source,
-        )
+        cfg = model_config if isinstance(model_config, dict) else {}
+        provider = normalize_model_provider(cfg.get("provider", MODEL_PROVIDER_DEEPSEEK))
+        if provider == MODEL_PROVIDER_CUSTOM:
+            endpoint = normalize_openai_endpoint(cfg.get("endpoint", ""))
+            model_name = cfg.get("model", "")
+            if not isinstance(model_name, str) or not model_name.strip():
+                raise BoardGuardError("INVALID_MODEL_NAME", "请输入自定义模型名称", exit_code=2)
+            resolved_key, cred_source = resolve_custom_api_key(ui_key=api_key, saved_key=saved_api_key)
+            client = OpenAICompatibleClient(
+                resolved_key,
+                model=model_name.strip(),
+                endpoint=endpoint,
+                credential_source=cred_source,
+            )
+        else:
+            resolved_key, cred_source = resolve_deepseek_api_key(ui_key=api_key, env=env, saved_key=saved_api_key)
+            client = DeepSeekClient(
+                resolved_key,
+                model=DEEPSEEK_MODEL,
+                endpoint=DEEPSEEK_API_URL,
+                credential_source=cred_source,
+            )
     else:
         client = model_client
 
