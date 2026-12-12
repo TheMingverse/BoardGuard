@@ -4,11 +4,10 @@ from pathlib import Path
 import sys
 
 from boardguard.core.errors import BoardGuardError
+from boardguard.core.paths import ensure_runtime_import_paths, get_resource_root
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_PHASE0_SCRIPTS = REPO_ROOT / "阶段零技术验证" / "实验脚本"
-if str(_PHASE0_SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(_PHASE0_SCRIPTS))
+REPO_ROOT = get_resource_root()
+ensure_runtime_import_paths()
 
 from 运行变更实验 import hashes, part_info, project_state, read_json  # noqa: E402
 

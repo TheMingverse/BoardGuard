@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -49,6 +50,11 @@ from boardguard.core.contract import (
     normalize_edit_mode,
 )
 from boardguard.core.errors import BoardGuardError
+from boardguard.core.paths import (
+    INTERNAL_VERIFY_FLAG,
+    configure_utf8_stdio,
+    ensure_runtime_import_paths,
+)
 from boardguard.core.project import compute_manifest
 from boardguard.desktop.review_dialog import StandaloneReviewDialog, show_json_report_window
 from boardguard.workflow.desktop_actions import (
@@ -1842,12 +1848,25 @@ class BoardGuardDesktopApp:
         self.scroll_to_verification_result()
 
 
+def _run_internal_verifier_cli(verifier_argv):
+    """打包版 BoardGuard.exe 的内部验收分发入口：仅运行独立验收器并返回原退出码。"""
+    configure_utf8_stdio()
+    ensure_runtime_import_paths()
+    from 独立验收 import main as verifier_main
+
+    return verifier_main(verifier_argv)
+
+
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == INTERNAL_VERIFY_FLAG:
+        return _run_internal_verifier_cli(raw_argv[1:])
+
     parser = argparse.ArgumentParser(description="启动 BoardGuard B 阶段桌面规划与验收窗口")
     parser.add_argument("--project", default="", help="可选：预填本地 .eprj3 工程路径")
     parser.add_argument("--task", default="", help="可选：预填中文改版需求")
     parser.add_argument("--cli", default=None, help="可选：嘉立创专业版 CLI 路径，默认从 PATH 查找")
-    options = parser.parse_args(argv)
+    options = parser.parse_args(raw_argv)
 
     _enable_windows_dpi_awareness()
     root = tk.Tk()

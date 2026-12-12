@@ -8,10 +8,19 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from time import sleep
 
 
-LAB = Path(__file__).resolve().parent.parent
+def _resolve_lab_root():
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", None)
+        root = Path(base).resolve() if base else Path(sys.executable).resolve().parent
+        return root / "阶段零技术验证"
+    return Path(__file__).resolve().parent.parent
+
+
+LAB = _resolve_lab_root()
 DOCUMENTS = {"schematic": ("sheets", "SCH_PAGE", "*.esch2"), "pcb": ("pcbs", "PCB", "*.epcb2")}
 
 
@@ -108,7 +117,12 @@ class Client:
         self.evidence = evidence
 
     def call(self, name, *args):
-        work = subprocess.run([self.exe, *map(str, args)], capture_output=True, encoding="utf-8", timeout=95)
+        run_kwargs = {}
+        if sys.platform == "win32":
+            no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if no_window:
+                run_kwargs["creationflags"] = no_window
+        work = subprocess.run([self.exe, *map(str, args)], capture_output=True, encoding="utf-8", timeout=95, **run_kwargs)
         (self.evidence / f"{name}.exit.txt").write_text(f"{work.returncode}\n{work.stderr}", encoding="utf-8")
         try:
             response = json.loads(work.stdout)
@@ -142,7 +156,7 @@ class Client:
                     name = f"{case}-{kind}"
                     try:
                         probes[kind] = self.call(name, "invoke", "--session", si,
-                                                 "--code-file", LAB / "实验脚本" / "读取嘉立创工程.js", "--args",
+                                                 "--code-file", _resolve_lab_root() / "实验脚本" / "读取嘉立创工程.js", "--args",
                                                  json.dumps({"uuid": source(project, kind)[2], "kind": kind, "path": str(path)}))
                         break
                     except RuntimeError as error:

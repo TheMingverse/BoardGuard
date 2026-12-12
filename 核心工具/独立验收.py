@@ -12,7 +12,9 @@ from tempfile import TemporaryDirectory
 
 
 # 复用 Phase 0 已验证的编辑器会话和工程读取。候选判断在本模块实现。
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "阶段零技术验证" / "实验脚本"))
+_PHASE0_SCRIPTS = Path(__file__).resolve().parent.parent / "阶段零技术验证" / "实验脚本"
+if _PHASE0_SCRIPTS.is_dir() and str(_PHASE0_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_PHASE0_SCRIPTS))
 from 运行变更实验 import Client, compare, hashes, only, part_info, project_state, read_json, write_json
 
 
@@ -164,14 +166,14 @@ def judge(baseline, candidate, probes, manifests, contract):
             "new_schematic_drc_issues": new_issues}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, required=True, help="基线工程目录")
     parser.add_argument("--candidate", type=Path, required=True, help="候选工程目录")
     parser.add_argument("--contract", type=Path, required=True, help="一项原理图实例属性的验收规则")
     parser.add_argument("--output", type=Path, required=True, help="新的报告目录")
     parser.add_argument("--cli", default=shutil.which("lceda-pro"), help="嘉立创专业版 CLI 路径")
-    options = parser.parse_args()
+    options = parser.parse_args(argv)
     projects = [options.baseline.resolve(), options.candidate.resolve()]
     output = options.output.resolve()
     if any(output.is_relative_to(project) for project in projects):
@@ -205,7 +207,8 @@ def main():
         report.update(status="UNKNOWN", error=str(exc))
     destination = output / "验收报告.json"
     write_json(destination, report)
-    print(f"{report['status']}  {destination}")
+    if sys.stdout is not None:
+        print(f"{report['status']}  {destination}", flush=True)
     return RESULT_CODES[report["status"]]
 
 

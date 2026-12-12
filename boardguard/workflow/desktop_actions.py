@@ -7,12 +7,11 @@ import sys
 
 from boardguard.adapters.easyeda import open_project_in_gui
 from boardguard.core.errors import BoardGuardError
+from boardguard.core.paths import ensure_runtime_import_paths
 from boardguard.core.project import REPO_ROOT, compute_manifest
 from boardguard.workflow.session import confirm_plan_step, execute_and_verify_step
 
-_PHASE0_SCRIPTS = REPO_ROOT / "阶段零技术验证" / "实验脚本"
-if str(_PHASE0_SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(_PHASE0_SCRIPTS))
+ensure_runtime_import_paths()
 
 from 运行变更实验 import read_json, write_json  # noqa: E402
 

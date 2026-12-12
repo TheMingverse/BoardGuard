@@ -11,23 +11,29 @@ from time import sleep
 
 from boardguard.core.contract import OPERATION_WHITELIST
 from boardguard.core.errors import BoardGuardError
+from boardguard.core.paths import (
+    INTERNAL_VERIFY_FLAG,
+    ensure_runtime_import_paths,
+    get_resource_root,
+    get_verifier_script,
+    get_write_script,
+    is_frozen,
+    subprocess_no_window_kwargs,
+    subprocess_utf8_env,
+)
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_CORE_TOOLS = REPO_ROOT / "核心工具"
-_PHASE0_SCRIPTS = REPO_ROOT / "阶段零技术验证" / "实验脚本"
-for _dir in (_CORE_TOOLS, _PHASE0_SCRIPTS):
-    if str(_dir) not in sys.path:
-        sys.path.insert(0, str(_dir))
+REPO_ROOT = get_resource_root()
+ensure_runtime_import_paths()
 
 from 独立验收 import read_json, resolve_attribute  # noqa: E402
 from 运行变更实验 import Client, hashes, only, source  # noqa: E402
 
-WRITE_SCRIPT = _CORE_TOOLS / "修改原理图属性.js"
-VERIFIER_SCRIPT = _CORE_TOOLS / "独立验收.py"
+WRITE_SCRIPT = get_write_script()
+VERIFIER_SCRIPT = get_verifier_script()
 
 # 严格映射白名单操作到仓库内固定脚本，绝不接受模型生成的脚本或命令。
 _WHITELIST_SCRIPTS = {
-    "update_schematic_description": WRITE_SCRIPT,
+    "update_schematic_description": get_write_script,
 }
 
 
@@ -86,8 +92,9 @@ def read_schematic_probe(cli, project_path, evidence_dir, label="baseline"):
     return probe
 
 
-def native_modify_attribute(cli, project_path, designator, field, new_value, evidence_dir, script_path=WRITE_SCRIPT):
+def native_modify_attribute(cli, project_path, designator, field, new_value, evidence_dir, script_path=None):
     """在指定独立副本上调用嘉立创EDA修改单个原理图属性并保存，随后关闭并销毁会话。"""
+    resolved_script = Path(script_path) if script_path is not None else get_write_script()
     project = Path(project_path).resolve()
     evidence_dir = Path(evidence_dir)
     evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -115,7 +122,7 @@ def native_modify_attribute(cli, project_path, designator, field, new_value, evi
                     "--session",
                     session_id,
                     "--code-file",
-                    script_path,
+                    resolved_script,
                     "--args",
                     args_json,
                 )
@@ -201,7 +208,7 @@ def execute_whitelisted_edit(cli, candidate_copy, operation, target, evidence_di
             field=field,
             new_value=target["new_value"],
             evidence_dir=evidence_dir,
-            script_path=_WHITELIST_SCRIPTS[operation],
+            script_path=_WHITELIST_SCRIPTS[operation](),
         )
     except BoardGuardError:
         raise
@@ -209,15 +216,9 @@ def execute_whitelisted_edit(cli, candidate_copy, operation, target, evidence_di
         raise BoardGuardError("EDA_WRITE_FAILED", f"嘉立创白名单写入失败: {exc}", exit_code=2) from exc
 
 
-def run_independent_verifier(cli, baseline_dir, candidate_dir, contract_path, output_dir):
-    """调用现有独立验收器（核心工具/独立验收.py）重新打开并核验候选工程。"""
-    output_dir = Path(output_dir).resolve()
-    command = [
-        sys.executable,
-        "-B",
-        "-X",
-        "utf8",
-        str(VERIFIER_SCRIPT),
+def build_verifier_command(cli, baseline_dir, candidate_dir, contract_path, output_dir):
+    """构造独立验收子进程命令：源码模式调用脚本，打包模式经 BoardGuard.exe 内部参数分发。"""
+    common_args = [
         "--baseline",
         str(Path(baseline_dir).resolve()),
         "--candidate",
@@ -225,11 +226,34 @@ def run_independent_verifier(cli, baseline_dir, candidate_dir, contract_path, ou
         "--contract",
         str(Path(contract_path).resolve()),
         "--output",
-        str(output_dir),
+        str(Path(output_dir).resolve()),
         "--cli",
         str(cli),
     ]
-    process = subprocess.run(command, capture_output=True, encoding="utf-8")
+    if is_frozen():
+        return [sys.executable, INTERNAL_VERIFY_FLAG, *common_args]
+    return [
+        sys.executable,
+        "-B",
+        "-X",
+        "utf8",
+        str(get_verifier_script()),
+        *common_args,
+    ]
+
+
+def run_independent_verifier(cli, baseline_dir, candidate_dir, contract_path, output_dir):
+    """调用现有独立验收器（核心工具/独立验收.py 或打包内置验收入口）重新打开并核验候选工程。"""
+    output_dir = Path(output_dir).resolve()
+    command = build_verifier_command(cli, baseline_dir, candidate_dir, contract_path, output_dir)
+    process = subprocess.run(
+        command,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=subprocess_utf8_env(),
+        **subprocess_no_window_kwargs(),
+    )
     report_path = output_dir / "验收报告.json"
     if not report_path.is_file():
         raise BoardGuardError(
@@ -258,7 +282,13 @@ def open_project_in_gui(cli, project_dir, evidence_dir=None):
     eprj_path = indices[0]
     command = [resolved_cli, "open", "--path", str(eprj_path), "--headless", "false"]
     try:
-        process = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=95)
+        process = subprocess.run(
+            command,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=95,
+            **subprocess_no_window_kwargs(),
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise BoardGuardError("EDA_OPEN_FAILED", f"调用嘉立创打开候选工程失败：{exc}", exit_code=2) from exc
 

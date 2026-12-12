@@ -8,14 +8,11 @@ import sys
 
 from boardguard.adapters.easyeda import resolve_cli, run_independent_verifier
 from boardguard.core.errors import BoardGuardError
+from boardguard.core.paths import ensure_runtime_import_paths, get_rules_dir
 from boardguard.core.project import REPO_ROOT, compute_manifest
 from boardguard.workflow.session import DEFAULT_ARCHIVE_ROOT
 
-_CORE_TOOLS = REPO_ROOT / "核心工具"
-_PHASE0_SCRIPTS = REPO_ROOT / "阶段零技术验证" / "实验脚本"
-for _dir in (_CORE_TOOLS, _PHASE0_SCRIPTS):
-    if str(_dir) not in sys.path:
-        sys.path.insert(0, str(_dir))
+ensure_runtime_import_paths()
 
 from 独立验收 import read_contract  # noqa: E402
 from 运行变更实验 import write_json  # noqa: E402
@@ -25,7 +22,7 @@ FIELD_DISPLAY_NAMES = {
     "Value": "参数值",
 }
 
-DEFAULT_RULES_DIR = _CORE_TOOLS / "规则样例"
+DEFAULT_RULES_DIR = get_rules_dir()
 
 
 def _utc_now():
