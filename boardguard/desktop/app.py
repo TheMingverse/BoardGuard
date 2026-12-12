@@ -37,6 +37,7 @@ from boardguard.adapters.openai_compatible import (
     MODEL_PROVIDER_DEEPSEEK,
     MODEL_PROVIDER_LABELS,
     OpenAICompatibleClient,
+    list_openai_models,
     normalize_openai_endpoint,
     resolve_custom_api_key,
 )
@@ -176,6 +177,8 @@ class BoardGuardDesktopApp:
         self._saved_custom_endpoint = None
         self._input_key_binding = None
         self._connection_testing = False
+        self._fetching_models = False
+        self._model_list_endpoint = None
         self._model_feedback = ""
         self._suppress_model_watch = False
 
@@ -340,8 +343,10 @@ class BoardGuardDesktopApp:
         ttk.Label(self.custom_fields_row, text="模型名称：", style="FieldLabel.TLabel").grid(
             row=0, column=1, sticky="w", padx=(10, 4)
         )
-        self.custom_model_entry = ttk.Entry(self.custom_fields_row, textvariable=self.custom_model_var, width=22)
+        self.custom_model_entry = ttk.Combobox(self.custom_fields_row, textvariable=self.custom_model_var, width=22)
         self.custom_model_entry.grid(row=0, column=2, sticky="ew")
+        self.fetch_models_btn = ttk.Button(self.custom_fields_row, text="获取模型", command=self.start_model_discovery)
+        self.fetch_models_btn.grid(row=0, column=3, padx=(6, 0))
 
         ttk.Label(model_frame, text="API 密钥：", style="FieldLabel.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
         self.api_key_entry = ttk.Entry(model_frame, textvariable=self.api_key_var, show="*")
@@ -871,7 +876,7 @@ class BoardGuardDesktopApp:
     def _custom_endpoint_validation_hint(self):
         raw = self.custom_endpoint_var.get().strip()
         if not raw:
-            return "请输入自定义 OpenAI 兼容服务地址与模型名称"
+            return "请输入自定义服务地址"
         try:
             normalize_openai_endpoint(raw)
         except BoardGuardError as exc:
@@ -994,7 +999,7 @@ class BoardGuardDesktopApp:
         }
 
     def _sync_model_controls(self):
-        busy = self._running or self._connection_testing
+        busy = self._running or self._connection_testing or self._fetching_models
         state = tk.DISABLED if busy else tk.NORMAL
         is_custom = self.model_provider_var.get() == MODEL_PROVIDER_CUSTOM
 
@@ -1012,6 +1017,7 @@ class BoardGuardDesktopApp:
         self.generate_btn.configure(state=state)
         self.api_key_entry.configure(state=state)
         self.test_connection_btn.configure(state=state)
+        self.fetch_models_btn.configure(state=state)
 
         active_scope = self._active_key_binding_scope()
         has_bound_input = bool(self.api_key_var.get().strip()) and (self._input_key_binding == active_scope)
@@ -1025,8 +1031,10 @@ class BoardGuardDesktopApp:
             model_name = self.custom_model_var.get().strip()
             if endpoint_error_hint is not None:
                 hint = endpoint_error_hint
+            elif not (has_bound_input or self._saved_api_key):
+                hint = "请输入当前服务地址的 API 密钥"
             elif not model_name:
-                hint = "请输入模型名称"
+                hint = "" if self._model_feedback else "点击「获取模型」，或手动输入模型名称"
             elif self._saved_api_key:
                 hint = "当前地址已保存密钥" if not has_bound_input else "优先使用输入的密钥"
             elif has_bound_input:
@@ -1048,11 +1056,19 @@ class BoardGuardDesktopApp:
             parts.append(self._model_feedback)
         self.model_status_var.set(" · ".join(filter(None, parts)))
 
+    def _clear_model_choices(self, *, clear_selection=False):
+        was_discovered = self.custom_model_var.get() in self.custom_model_entry["values"]
+        self.custom_model_entry.configure(values=())
+        self._model_list_endpoint = None
+        if clear_selection and was_discovered:
+            self.custom_model_var.set("")
+
     def _on_model_provider_changed(self, *_args):
         if self._suppress_model_watch:
             return
         # 切换模型配置时清空并解绑输入框中的密钥，防止跨配置误发。
         self._clear_input_key()
+        self._clear_model_choices()
         self._model_feedback = ""
         self._refresh_active_saved_key(report_error=True)
         self._sync_model_controls()
@@ -1063,6 +1079,8 @@ class BoardGuardDesktopApp:
         self._model_feedback = ""
         if self.model_provider_var.get() == MODEL_PROVIDER_CUSTOM:
             new_scope = self._active_key_binding_scope()
+            if self._model_list_endpoint and (new_scope is None or new_scope[1] != self._model_list_endpoint):
+                self._clear_model_choices(clear_selection=True)
             # 仅当修改前后规范化地址等价时保留原输入密钥；切到其他服务或无效地址时立刻清空并解绑。
             if self.api_key_var.get() and (new_scope is None or self._input_key_binding != new_scope):
                 self._clear_input_key()
@@ -1085,11 +1103,13 @@ class BoardGuardDesktopApp:
             self._input_key_binding = self._active_key_binding_scope()
         else:
             self._input_key_binding = None
+        if self.model_provider_var.get() == MODEL_PROVIDER_CUSTOM:
+            self._clear_model_choices()
         self._model_feedback = ""
         self._sync_model_controls()
 
     def save_model_settings(self):
-        if self._running or self._connection_testing:
+        if self._running or self._connection_testing or self._fetching_models:
             return False
 
         provider = self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK
@@ -1182,7 +1202,7 @@ class BoardGuardDesktopApp:
         return True
 
     def clear_saved_model_key(self):
-        if not self._saved_api_key or self._running or self._connection_testing:
+        if not self._saved_api_key or self._running or self._connection_testing or self._fetching_models:
             return False
         provider = self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK
         try:
@@ -1191,6 +1211,7 @@ class BoardGuardDesktopApp:
                 if not normalized:
                     return False
                 self._get_custom_credential_store(normalized).clear()
+                self._clear_model_choices()
             else:
                 self._deepseek_credential_store.clear()
         except OSError:
@@ -1203,8 +1224,47 @@ class BoardGuardDesktopApp:
         self._sync_model_controls()
         return True
 
+    def start_model_discovery(self):
+        if self._running or self._connection_testing or self._fetching_models:
+            return False
+        if self.model_provider_var.get() != MODEL_PROVIDER_CUSTOM:
+            return False
+        try:
+            profile = self._resolve_model_profile_for_action(require_key=True, require_model=False)
+        except BoardGuardError as exc:
+            self._model_feedback = exc.message
+            self._sync_model_controls()
+            return False
+
+        self._fetching_models = True
+        self._model_feedback = "正在获取模型…"
+        self._sync_model_controls()
+        threading.Thread(
+            target=self._run_model_discovery,
+            args=(profile["normalized_endpoint"], profile["resolved_key"]),
+            daemon=True,
+        ).start()
+        return True
+
+    def _run_model_discovery(self, endpoint, key):
+        models = []
+        try:
+            models = list_openai_models(endpoint, key)
+        except BoardGuardError as exc:
+            if exc.details.get("http_status") in (404, 405, 501):
+                message = "当前服务未提供模型列表，请手动输入模型名称。"
+            elif exc.code == "MODEL_AUTH_FAILED":
+                message = "无法获取模型列表，请检查密钥和列表接口权限，也可以手动输入模型名称。"
+            else:
+                message = f"{exc.message}。可手动输入模型名称。"
+        except Exception:
+            message = "获取模型未完成，请重试或手动输入模型名称。"
+        else:
+            message = f"已获取 {len(models)} 个模型，请从下拉列表选择。" if models else "服务返回空模型列表，可手动输入。"
+        self._events.put(("model_discovery_done", endpoint, models, message))
+
     def start_connection_test(self):
-        if self._running or self._connection_testing:
+        if self._running or self._connection_testing or self._fetching_models:
             return False
 
         try:
@@ -1283,7 +1343,7 @@ class BoardGuardDesktopApp:
 
     def start_planning(self):
         """启动后台规划任务；同一时间只允许运行一个任务，开始时清空旧计划。"""
-        if self._running or self._connection_testing:
+        if self._running or self._connection_testing or self._fetching_models:
             return False
 
         project_input = self.project_var.get().strip()
@@ -1484,6 +1544,15 @@ class BoardGuardDesktopApp:
         if kind == "connection_test_done":
             self._connection_testing = False
             self._model_feedback = event[1]
+            self._sync_model_controls()
+            return
+        if kind == "model_discovery_done":
+            _, endpoint, models, message = event
+            self._fetching_models = False
+            if self._active_key_binding_scope() == (MODEL_PROVIDER_CUSTOM, endpoint):
+                self.custom_model_entry.configure(values=models)
+                self._model_list_endpoint = endpoint if models else None
+                self._model_feedback = message
             self._sync_model_controls()
             return
 

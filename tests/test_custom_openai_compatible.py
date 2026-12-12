@@ -27,6 +27,7 @@ from boardguard.adapters.openai_compatible import (
     MODEL_PROVIDER_CUSTOM,
     MODEL_PROVIDER_DEEPSEEK,
     OpenAICompatibleClient,
+    list_openai_models,
     normalize_openai_endpoint,
 )
 from boardguard.adapters.windows_credentials import WindowsCredentialStore
@@ -50,6 +51,7 @@ class LocalMockOpenAIServer:
         suffix=" [通用HTTP追加]",
         redirect_location=None,
         redirect_status=302,
+        model_list=None,
     ):
         self.expected_api_key = expected_api_key
         self.expected_model = expected_model
@@ -59,6 +61,7 @@ class LocalMockOpenAIServer:
         self.redirect_location = redirect_location
         self.redirect_status = redirect_status
         self.requests = []
+        self.model_requests = []
         self._lock = threading.Lock()
         self._tool_round = 0
 
@@ -90,6 +93,19 @@ class LocalMockOpenAIServer:
                         self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(raw_bytes)
+
+            def do_GET(self):
+                authorization = self.headers.get("Authorization")
+                outer.model_requests.append((self.path, authorization, self.headers.get("Content-Length")))
+                if outer.mode == "redirect":
+                    self._write_json(outer.redirect_status, {}, {"Location": outer.redirect_location})
+                elif authorization != f"Bearer {outer.expected_api_key}":
+                    self._write_json(401, {"error": {"message": "Unauthorized"}})
+                elif self.path != "/v1/models" or outer.mode == "no_model_list":
+                    self._write_json(404, {})
+                else:
+                    models = [{"id": outer.expected_model}] if model_list is None else model_list
+                    self._write_json(200, {"object": "list", "data": models})
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0") or "0")
@@ -834,6 +850,7 @@ class CustomOpenAICompatibleTests(unittest.TestCase):
                 mode="append_tools",
                 designator="R2",
                 suffix=" [小窗口验证]",
+                model_list=[{"id": "other-model"}, {"id": "custom-small-model"}, {"id": "other-model"}],
             ) as server:
                 def _local_planner(**kwargs):
                     return run_desktop_planning(task_dir=tmp_dir / "task", use_eda_probe=False, **kwargs)
@@ -855,12 +872,20 @@ class CustomOpenAICompatibleTests(unittest.TestCase):
                     )
                     app.model_provider_var.set(MODEL_PROVIDER_CUSTOM)
                     app.custom_endpoint_var.set(server.base_url)
-                    app.custom_model_var.set("custom-small-model")
                     app.api_key_var.set("sk-small-ok")
                     root.geometry("920x668")
                     root.update_idletasks()
                     root.update()
 
+                    self.assertEqual(app.custom_model_var.get(), "")
+                    self.assertTrue(app.start_model_discovery())
+                    self.assertFalse(app.start_model_discovery())
+                    _wait_idle(root, lambda: app._fetching_models)
+                    self.assertEqual(server.model_requests, [("/v1/models", "Bearer sk-small-ok", None)])
+                    self.assertEqual(server.requests, [])
+                    self.assertEqual(tuple(app.custom_model_entry["values"]), ("custom-small-model", "other-model"))
+                    app.custom_model_entry.current(0)
+                    self.assertEqual(app.custom_model_var.get(), "custom-small-model")
                     self.assertTrue(app.start_planning())
                     _wait_idle(root, lambda: app._running)
                     self.assertEqual(app.plan_status_var.get(), "等待确认")
@@ -872,6 +897,7 @@ class CustomOpenAICompatibleTests(unittest.TestCase):
                     for widget in (
                         app.custom_endpoint_entry,
                         app.custom_model_entry,
+                        app.fetch_models_btn,
                         app.test_connection_btn,
                         app.save_model_settings_btn,
                         app.plan_status_badge,
@@ -890,6 +916,61 @@ class CustomOpenAICompatibleTests(unittest.TestCase):
                     self.assertGreaterEqual(app.new_value_text.winfo_height(), linespace * 3)
                 finally:
                     root.destroy()
+
+    def test_model_discovery_uses_current_service_and_preserves_manual_entry_on_failure(self):
+        with (
+            LocalMockOpenAIServer(expected_api_key="sk-first", model_list=[{"id": "first-model"}]) as first,
+            LocalMockOpenAIServer(expected_api_key="sk-second", mode="no_model_list") as second,
+        ):
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                app = BoardGuardDesktopApp(root, env={})
+                app.model_provider_var.set(MODEL_PROVIDER_CUSTOM)
+                app.custom_endpoint_var.set(first.full_url)
+                app.api_key_var.set("sk-first")
+                self.assertTrue(app.start_model_discovery())
+                _wait_idle(root, lambda: app._fetching_models)
+                app.custom_model_entry.current(0)
+                app.custom_endpoint_var.set(first.base_url)
+                self.assertEqual(app.custom_model_var.get(), "first-model")
+                self.assertEqual(tuple(app.custom_model_entry["values"]), ("first-model",))
+
+                app.custom_endpoint_var.set(second.base_url)
+                self.assertEqual(app.api_key_var.get(), "")
+                self.assertEqual(app.custom_model_var.get(), "")
+                self.assertFalse(app.custom_model_entry["values"])
+                self.assertFalse(app.start_model_discovery())
+                self.assertEqual(second.model_requests, [])
+                app.api_key_var.set("sk-second")
+                app.custom_model_entry.insert(0, "manual-model")
+                self.assertTrue(app.start_model_discovery())
+                _wait_idle(root, lambda: app._fetching_models)
+                self.assertIn("请手动输入模型名称", app.model_status_var.get())
+                self.assertEqual(app.custom_model_var.get(), "manual-model")
+                self.assertEqual(second.model_requests, [("/v1/models", "Bearer sk-second", None)])
+                self.assertEqual(app._current_task_dir, "")
+            finally:
+                root.destroy()
+
+    def test_model_discovery_rejects_redirect_and_credentials_in_model_ids(self):
+        key = "sk-model-list-secret"
+        with (
+            LocalMockOpenAIServer(expected_api_key=key, model_list=[{"id": key}]) as target,
+            LocalMockOpenAIServer(
+                expected_api_key=key,
+                mode="redirect",
+            ) as redirect,
+        ):
+            redirect.redirect_location = target.base_url + "/models"
+            with self.assertRaises(BoardGuardError) as caught:
+                list_openai_models(redirect.base_url, key)
+            self.assertEqual(caught.exception.code, "MODEL_REDIRECT_BLOCKED")
+            self.assertEqual(target.model_requests, [])
+            with self.assertRaises(BoardGuardError) as caught:
+                list_openai_models(target.base_url, key)
+            self.assertEqual(caught.exception.code, "MODEL_RESPONSE_CONTAINS_CREDENTIAL")
+            self.assertNotIn(key, caught.exception.message)
 
     @unittest.skipUnless(sys.platform == "win32", "需要 Windows 凭据管理器")
     def test_unsaved_input_key_bound_to_endpoint_cleared_on_switch_and_kept_for_equivalent_url(self):

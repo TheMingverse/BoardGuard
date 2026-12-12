@@ -372,6 +372,148 @@ def parse_chat_completion_response(raw_body, request_model, secret, *, provider_
     }
 
 
+def _read_model_response(request, *, api_key, provider_label, timeout, urlopen_fn=None, tools_sent=False):
+    try:
+        with (urlopen_fn or no_redirect_urlopen)(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            if isinstance(status, int) and 300 <= status < 400:
+                raise BoardGuardError(
+                    "MODEL_REDIRECT_BLOCKED",
+                    f"{provider_label}返回了重定向（HTTP {status}），出于安全保护已停止请求，请核对服务地址是否正确",
+                    details={"http_status": status},
+                    exit_code=2,
+                )
+            raw_text = response.read().decode("utf-8")
+    except BoardGuardError:
+        raise
+    except HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        detail_msg = extract_http_error_message(err_body, api_key)
+        status = exc.code
+        if 300 <= status < 400:
+            location = ""
+            try:
+                location = exc.headers.get("Location", "") if exc.headers else ""
+            except Exception:
+                location = ""
+            raise BoardGuardError(
+                "MODEL_REDIRECT_BLOCKED",
+                f"{provider_label}返回了重定向（HTTP {status}），出于安全保护已停止请求，请核对服务地址是否正确",
+                details={"http_status": status, "location": sanitize_secret(location, api_key)},
+                exit_code=2,
+            ) from exc
+        if status in (401, 403):
+            raise BoardGuardError(
+                "MODEL_AUTH_FAILED",
+                f"{provider_label}鉴权失败（HTTP {status}），请检查 API 密钥是否有效"
+                + (f"：{detail_msg}" if detail_msg else ""),
+                details={"http_status": status},
+                exit_code=2,
+            ) from exc
+        if status == 429:
+            raise BoardGuardError(
+                "MODEL_RATE_LIMITED",
+                f"{provider_label}请求触发限流（HTTP 429），请稍后重试"
+                + (f"：{detail_msg}" if detail_msg else ""),
+                details={"http_status": status},
+                exit_code=2,
+            ) from exc
+        if _looks_like_tools_unsupported(status, detail_msg, tools_sent):
+            raise BoardGuardError(
+                "MODEL_TOOLS_UNSUPPORTED",
+                f"当前模型或服务不支持 OpenAI 工具调用协议（HTTP {status}），无法完成受控查询与规划"
+                + (f"：{detail_msg}" if detail_msg else ""),
+                details={"http_status": status},
+                exit_code=2,
+            ) from exc
+        if status >= 500:
+            raise BoardGuardError(
+                "MODEL_SERVICE_ERROR",
+                f"{provider_label}服务端异常（HTTP {status}），请稍后重试"
+                + (f"：{detail_msg}" if detail_msg else ""),
+                details={"http_status": status},
+                exit_code=2,
+            ) from exc
+        raise BoardGuardError(
+            "MODEL_HTTP_ERROR",
+            f"{provider_label}接口请求失败（HTTP {status}）" + (f"：{detail_msg}" if detail_msg else ""),
+            details={"http_status": status},
+            exit_code=2,
+        ) from exc
+    except (TimeoutError, socket.timeout) as exc:
+        raise BoardGuardError(
+            "MODEL_TIMEOUT",
+            f"请求{provider_label}超时（超过 {int(timeout)} 秒），请检查网络或服务地址后重试",
+            details={"timeout_seconds": timeout},
+            exit_code=2,
+        ) from exc
+    except URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise BoardGuardError(
+                "MODEL_TIMEOUT",
+                f"请求{provider_label}超时（超过 {int(timeout)} 秒），请检查网络或服务地址后重试",
+                details={"timeout_seconds": timeout},
+                exit_code=2,
+            ) from exc
+        raise BoardGuardError(
+            "MODEL_NETWORK_ERROR",
+            f"无法连接{provider_label}接口：{sanitize_secret(exc.reason, api_key)}",
+            exit_code=2,
+        ) from exc
+    except OSError as exc:
+        raise BoardGuardError(
+            "MODEL_NETWORK_ERROR",
+            f"请求{provider_label}发生网络错误：{sanitize_secret(exc, api_key)}",
+            exit_code=2,
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise BoardGuardError(
+            "MODEL_RESPONSE_INVALID",
+            f"{provider_label}返回的响应编码无效",
+            exit_code=2,
+        ) from exc
+
+    return raw_text
+
+
+def list_openai_models(endpoint, api_key, *, timeout=DEFAULT_TIMEOUT_SECONDS):
+    """从同一服务的模型列表入口读取模型 ID，无需指定模型。"""
+    completion_url = normalize_openai_endpoint(endpoint)
+    models_url = completion_url.removesuffix("/chat/completions") + "/models"
+    key, _ = resolve_custom_api_key(api_key)
+    request = Request(
+        models_url,
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {key}",
+            "User-Agent": "BoardGuard/1.0",
+        },
+        method="GET",
+    )
+    raw_text = _read_model_response(request, api_key=key, provider_label="模型服务", timeout=timeout)
+    _raise_if_credential_echoed(key, raw_body=raw_text)
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise BoardGuardError("MODEL_RESPONSE_INVALID", "模型列表响应格式无效", exit_code=2) from exc
+    _raise_if_credential_echoed(key, parsed_data=payload)
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        raise BoardGuardError("MODEL_RESPONSE_INVALID", "模型列表响应格式无效", exit_code=2)
+    model_ids = set()
+    for entry in entries:
+        model_id = entry.get("id") if isinstance(entry, dict) else None
+        if isinstance(model_id, str) and model_id.strip() and model_id.strip().isprintable():
+            model_ids.add(model_id.strip())
+    if entries and not model_ids:
+        raise BoardGuardError("MODEL_RESPONSE_INVALID", "模型列表没有有效的模型名称", exit_code=2)
+    return sorted(model_ids)
+
+
 class OpenAICompatibleClient:
     """使用 Python 标准库调用 OpenAI Chat Completions 兼容接口的通用客户端。"""
 
@@ -403,10 +545,6 @@ class OpenAICompatibleClient:
         self._extra_body = dict(extra_body) if extra_body else {}
         self._urlopen_fn = urlopen_fn
 
-    def _send_request(self, request):
-        fn = self._urlopen_fn or no_redirect_urlopen
-        return fn(request, timeout=self.timeout)
-
     def chat_completions(self, messages, tools, *, max_tokens=None):
         body_dict = {
             "model": self.model,
@@ -432,104 +570,14 @@ class OpenAICompatibleClient:
             },
             method="POST",
         )
-        try:
-            with self._send_request(request) as response:
-                status = getattr(response, "status", 200)
-                if isinstance(status, int) and 300 <= status < 400:
-                    raise BoardGuardError(
-                        "MODEL_REDIRECT_BLOCKED",
-                        f"{self.provider_label}返回了重定向（HTTP {status}），出于安全保护已停止请求，请核对服务地址是否正确",
-                        details={"http_status": status},
-                        exit_code=2,
-                    )
-                raw_text = response.read().decode("utf-8")
-        except BoardGuardError:
-            raise
-        except HTTPError as exc:
-            err_body = ""
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            detail_msg = extract_http_error_message(err_body, self._api_key)
-            status = exc.code
-            if 300 <= status < 400:
-                location = ""
-                try:
-                    location = exc.headers.get("Location", "") if exc.headers else ""
-                except Exception:
-                    location = ""
-                raise BoardGuardError(
-                    "MODEL_REDIRECT_BLOCKED",
-                    f"{self.provider_label}返回了重定向（HTTP {status}），出于安全保护已停止请求，请核对服务地址是否正确",
-                    details={"http_status": status, "location": sanitize_secret(location, self._api_key)},
-                    exit_code=2,
-                ) from exc
-            if status in (401, 403):
-                raise BoardGuardError(
-                    "MODEL_AUTH_FAILED",
-                    f"{self.provider_label}鉴权失败（HTTP {status}），请检查 API 密钥是否有效"
-                    + (f"：{detail_msg}" if detail_msg else ""),
-                    details={"http_status": status},
-                    exit_code=2,
-                ) from exc
-            if status == 429:
-                raise BoardGuardError(
-                    "MODEL_RATE_LIMITED",
-                    f"{self.provider_label}请求触发限流（HTTP 429），请稍后重试"
-                    + (f"：{detail_msg}" if detail_msg else ""),
-                    details={"http_status": status},
-                    exit_code=2,
-                ) from exc
-            if _looks_like_tools_unsupported(status, detail_msg, tools is not None):
-                raise BoardGuardError(
-                    "MODEL_TOOLS_UNSUPPORTED",
-                    f"当前模型或服务不支持 OpenAI 工具调用协议（HTTP {status}），无法完成受控查询与规划"
-                    + (f"：{detail_msg}" if detail_msg else ""),
-                    details={"http_status": status},
-                    exit_code=2,
-                ) from exc
-            if status >= 500:
-                raise BoardGuardError(
-                    "MODEL_SERVICE_ERROR",
-                    f"{self.provider_label}服务端异常（HTTP {status}），请稍后重试"
-                    + (f"：{detail_msg}" if detail_msg else ""),
-                    details={"http_status": status},
-                    exit_code=2,
-                ) from exc
-            raise BoardGuardError(
-                "MODEL_HTTP_ERROR",
-                f"{self.provider_label}接口请求失败（HTTP {status}）" + (f"：{detail_msg}" if detail_msg else ""),
-                details={"http_status": status},
-                exit_code=2,
-            ) from exc
-        except (TimeoutError, socket.timeout) as exc:
-            raise BoardGuardError(
-                "MODEL_TIMEOUT",
-                f"请求{self.provider_label}超时（超过 {int(self.timeout)} 秒），请检查网络或服务地址后重试",
-                details={"timeout_seconds": self.timeout},
-                exit_code=2,
-            ) from exc
-        except URLError as exc:
-            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-                raise BoardGuardError(
-                    "MODEL_TIMEOUT",
-                    f"请求{self.provider_label}超时（超过 {int(self.timeout)} 秒），请检查网络或服务地址后重试",
-                    details={"timeout_seconds": self.timeout},
-                    exit_code=2,
-                ) from exc
-            raise BoardGuardError(
-                "MODEL_NETWORK_ERROR",
-                f"无法连接{self.provider_label}接口：{sanitize_secret(exc.reason, self._api_key)}",
-                exit_code=2,
-            ) from exc
-        except OSError as exc:
-            raise BoardGuardError(
-                "MODEL_NETWORK_ERROR",
-                f"请求{self.provider_label}发生网络错误：{sanitize_secret(exc, self._api_key)}",
-                exit_code=2,
-            ) from exc
-
+        raw_text = _read_model_response(
+            request,
+            api_key=self._api_key,
+            provider_label=self.provider_label,
+            timeout=self.timeout,
+            urlopen_fn=self._urlopen_fn,
+            tools_sent=tools is not None,
+        )
         return parse_chat_completion_response(
             raw_text,
             self.model,

@@ -107,10 +107,16 @@ def main():
                 )
                 app1.model_provider_var.set(MODEL_PROVIDER_CUSTOM)
                 app1.custom_endpoint_var.set(server.base_url)
-                app1.custom_model_var.set(model_name)
                 app1.api_key_var.set(api_key_token)
                 root1.update_idletasks()
                 root1.update()
+
+                assert not app1.custom_model_var.get()
+                assert app1.start_model_discovery(), "模型列表获取未启动"
+                _wait_idle(root1, lambda: app1._fetching_models, timeout=30.0)
+                models = tuple(app1.custom_model_entry["values"])
+                assert model_name in models, app1.model_status_var.get()
+                app1.custom_model_entry.current(models.index(model_name))
 
                 assert app1.start_connection_test(), "首次连接测试启动失败"
                 _wait_idle(root1, lambda: app1._connection_testing, timeout=30.0)
@@ -230,6 +236,8 @@ def main():
             )
 
             checks = {
+                "model_selected_from_service_list": models == (model_name,)
+                and server.model_requests == [("/v1/models", f"Bearer {api_key_token}", None)],
                 "probe_requests_count_two": len(probe_requests) == 2,
                 "tool_requests_strictly_three": len(tool_requests) == 3,
                 "all_requests_hit_chat_completions_path": all(
