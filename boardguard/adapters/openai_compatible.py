@@ -377,6 +377,8 @@ class OpenAICompatibleClient:
 
     provider = MODEL_PROVIDER_CUSTOM
     provider_label = "模型服务"
+    # 部分兼容服务把生成可见回复之前的推理也计入输出额度。
+    _connection_test_max_tokens = 128
 
     def __init__(
         self,
@@ -539,10 +541,17 @@ class OpenAICompatibleClient:
         result = self.chat_completions(
             messages=[{"role": "user", "content": "只回复 OK。"}],
             tools=None,
-            max_tokens=8,
+            max_tokens=self._connection_test_max_tokens,
         )
-        content = result["message"]["content"]
-        if not content or not content.strip() or result["message"]["tool_calls"]:
+        message = result["message"]
+        has_text = bool((message["content"] or "").strip())
+        if not has_text and not message["tool_calls"] and result["finish_reason"] == "length":
+            raise BoardGuardError(
+                "MODEL_PROBE_TRUNCATED",
+                "模型已响应，但连接测试达到输出上限时还没有返回文字。",
+                exit_code=2,
+            )
+        if not has_text or message["tool_calls"]:
             raise BoardGuardError(
                 "MODEL_RESPONSE_INVALID",
                 f"{self.provider_label}未返回有效的连接测试消息",

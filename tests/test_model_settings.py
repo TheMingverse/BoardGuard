@@ -1,4 +1,5 @@
 import json
+from io import BytesIO
 import sys
 import time
 import tkinter as tk
@@ -7,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 from boardguard.adapters.deepseek import DeepSeekClient, resolve_deepseek_api_key
+from boardguard.adapters.openai_compatible import OpenAICompatibleClient
 from boardguard.adapters.windows_credentials import WindowsCredentialStore
 from boardguard.core.errors import BoardGuardError
 from boardguard.desktop.app import BoardGuardDesktopApp
@@ -45,8 +47,27 @@ class ModelSettingsTests(unittest.TestCase):
             payload = json.loads(request.data)
             self.assertEqual(payload["messages"], [{"role": "user", "content": "只回复 OK。"}])
             self.assertEqual(payload["model"], client.model)
+            self.assertEqual(payload["max_tokens"], 8)
             self.assertNotIn("tools", payload)
             self.assertNotIn("tool_choice", payload)
+
+    def test_custom_connection_probe_allows_room_for_visible_reply(self):
+        def respond(request, timeout):
+            payload = json.loads(request.data)
+            self.assertEqual(payload["max_tokens"], 128)
+            self.assertNotIn("tools", payload)
+            self.assertNotIn("thinking", payload)
+            return BytesIO(json.dumps({"choices": [choice]}).encode())
+
+        client = OpenAICompatibleClient("dummy-key", model="example", endpoint="https://example.com/v1", urlopen_fn=respond)
+        choice = {"finish_reason": "stop", "message": {"content": "OK"}}
+        self.assertEqual(client.test_connection()["message"]["content"], "OK")
+        for reason, code in (("length", "MODEL_PROBE_TRUNCATED"), ("stop", "MODEL_RESPONSE_INVALID")):
+            with self.subTest(reason=reason):
+                choice = {"finish_reason": reason, "message": {"content": None}}
+                with self.assertRaises(BoardGuardError) as caught:
+                    client.test_connection()
+                self.assertEqual(caught.exception.code, code)
 
     def test_desktop_saves_reuses_and_removes_key_with_no_engineering_task(self):
         store = MagicMock()

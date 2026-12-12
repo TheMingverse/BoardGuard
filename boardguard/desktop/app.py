@@ -1247,6 +1247,7 @@ class BoardGuardDesktopApp:
                 "MODEL_RESPONSE_CONTAINS_CREDENTIAL": "检测到服务响应回显了当前密钥，出于安全保护已拦截，请核对服务地址与服务行为。",
                 "MODEL_RATE_LIMITED": "请求太频繁，请稍后重试。",
                 "MODEL_TIMEOUT": "连接超时，请检查网络或服务地址后重试。",
+                "MODEL_PROBE_TRUNCATED": exc.message,
                 "MODEL_NETWORK_ERROR": "无法连接，请检查网络或服务地址后重试。",
                 "MODEL_SERVICE_ERROR": "模型服务暂不可用，请稍后重试。",
                 "MODEL_RESPONSE_INVALID": "模型返回格式异常，请核对接口是否兼容 OpenAI Chat Completions。",

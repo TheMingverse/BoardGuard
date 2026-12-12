@@ -42,6 +42,7 @@ class DeepSeekClient(OpenAICompatibleClient):
 
     provider = MODEL_PROVIDER_DEEPSEEK
     provider_label = "DeepSeek"
+    _connection_test_max_tokens = 8  # 此预设已显式关闭思考模式。
 
     def __init__(
         self,
