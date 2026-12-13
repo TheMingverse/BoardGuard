@@ -66,13 +66,33 @@ def protected_documents(lines, sheet, attribute):
 
 
 def target_presentation_change(old_body, new_body):
-    """只接受本次编辑的未显示、无画布坐标属性的保存层级变化。"""
-    keys = ("x", "y", "rotation", "keyVisible", "valueVisible")
+    """记录目标隐藏属性在原生保存时已验证的元数据变化。"""
+    bodies = (old_body, new_body)
+    if not all("x" in body and "y" in body and body["x"] is None and body["y"] is None
+               and body.get("positionX") is None and body.get("positionY") is None for body in bodies):
+        return {}
+
+    display_keys = ("rotation", "keyVisible", "valueVisible")
+    hidden = all(key in body and body[key] is None for body in bodies for key in display_keys)
+    # 旧版工程的隐藏说明由嘉立创保存时转换，实测同时移除了版本标记与空分组字段。
+    legacy_description = all(
+        body.get("key") == "Description"
+        and type(body.get("rotation")) is int and body["rotation"] == 0
+        and body.get("keyVisible") is False and body.get("valueVisible") is False
+        for body in bodies
+    )
+    legacy_fields = {"version": "2.0", "groupId": ""}
+    removed_defaults = legacy_description and all(
+        old_body.get(key) == value and key not in new_body for key, value in legacy_fields.items()
+    )
+    if not (hidden or removed_defaults):
+        return {}
+
+    changes = {key: [value, None] for key, value in legacy_fields.items()} if removed_defaults else {}
     old_z, new_z = old_body.get("zIndex"), new_body.get("zIndex")
-    if (all(key in body and body[key] is None for body in (old_body, new_body) for key in keys)
-            and type(old_z) is int and type(new_z) is int and old_z != new_z):
-        return {"zIndex": [old_z, new_z]}
-    return {}
+    if type(old_z) is int and type(new_z) is int and old_z != new_z:
+        changes["zIndex"] = [old_z, new_z]
+    return changes
 
 
 def normalized_index(path):
@@ -143,8 +163,11 @@ def judge(baseline, candidate, probes, manifests, contract):
         allowed_body = old_body | {"value": source_value}
         if new_key == attribute and new_doc.relative_to(candidate).as_posix() == schematic_path:
             presentation_change = target_presentation_change(old_body, new_body)
-            if presentation_change:
-                allowed_body["zIndex"] = new_body["zIndex"]
+            for key in presentation_change:
+                if key in new_body:
+                    allowed_body[key] = new_body[key]
+                else:
+                    del allowed_body[key]
         scope_matches = (new_doc.relative_to(candidate).as_posix() == schematic_path
                          and new_key == attribute
                          and value_matches

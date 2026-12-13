@@ -29,6 +29,7 @@ from boardguard.workflow.session import (
     get_attribute_step,
     init_task,
 )
+from 独立验收 import target_presentation_change
 
 
 def _rec(meta, body):
@@ -123,6 +124,24 @@ def _create_synthetic_project(root: Path, *, duplicate_r1=False, omit_descriptio
 
 
 class PhaseAUnitTests(unittest.TestCase):
+    def test_native_save_can_normalize_the_legacy_hidden_description_only(self):
+        original = {
+            "key": "Description", "x": None, "y": None, "rotation": 0,
+            "keyVisible": False, "valueVisible": False, "version": "2.0",
+            "groupId": "", "zIndex": 472,
+        }
+        saved = {key: value for key, value in original.items() if key not in {"version", "groupId"}}
+        saved["zIndex"] = 36
+        self.assertEqual(
+            target_presentation_change(original, saved),
+            {"version": ["2.0", None], "groupId": ["", None], "zIndex": [472, 36]},
+        )
+        self.assertEqual(target_presentation_change(original | {"groupId": "existing"}, saved), {})
+        self.assertEqual(target_presentation_change(original | {"version": "3.0"}, saved), {})
+        self.assertEqual(target_presentation_change(original, saved | {"valueVisible": True}), {})
+        self.assertEqual(target_presentation_change(original, saved | {"x": 12}), {})
+        self.assertEqual(target_presentation_change(original, saved | {"groupId": None}), {})
+
     def test_two_step_query_and_not_leaking_description_value(self):
         with TemporaryDirectory(prefix="BoardGuard-单测中文路径-") as tmp:
             project = _create_synthetic_project(Path(tmp) / "sample-proj")
