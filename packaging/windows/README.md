@@ -1,4 +1,20 @@
-# Windows 自包含测试版构建与复跑
+# Windows 安装与构建
+
+## 安装和启动
+
+在 Windows x64 上运行 `BoardGuard-Setup.exe`。安装使用当前用户权限，默认在开始菜单添加 BoardGuard。需要桌面快捷方式时，在安装向导中勾选对应选项。
+
+工程读取和验收使用本机的嘉立创 EDA 专业版。若 BoardGuard 提示找不到嘉立创 CLI，请检查 `lceda-pro.exe` 是否可从 Windows 的 `PATH` 找到。安装版的验收报告存放在 `%LOCALAPPDATA%\BoardGuard\运行归档`。可从 Windows「已安装的应用」卸载，用户的报告和设置会保留。
+
+## 生成安装包
+
+在仓库根目录运行以下命令。脚本先构建目录版，再用 Inno Setup 7 生成安装包。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build_setup.ps1 -ISCCPath 'C:\你的 Inno Setup 安装目录\ISCC.exe'
+```
+
+安装包和 SHA-256 校验文件位于 `阶段零技术验证\运行缓存\windows-installer\release`。
 
 ## 构建目录版成品
 
