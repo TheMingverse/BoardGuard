@@ -1,6 +1,8 @@
 # BoardGuard
 
-BoardGuard 是面向嘉立创EDA工程的 AI 受控改版工具，核心是可独立复跑的工程验收。当前已实现 A 阶段共用工具、Codex Skill 与本地单页工程独立验收，通过嘉立创EDA专业版重新打开并核验实际工程。
+BoardGuard 是面向嘉立创 EDA 已有工程的 AI 改版与自动验收工作台。AI 根据你的要求提出计划和验收条件，你确认后，BoardGuard 调用嘉立创修改工程副本，再重开核对目标是否达成、改动是否越界。
+
+当前 Windows 桌面版支持单板单页 `.eprj3` 工程的器件说明改版与已有改版审查。产品后续按实际验收逐步扩展到换料、局部原理图调整、PCB 同步和指定网络布线。 [Windows 安装说明](packaging/windows/README.md)
 
 参赛话题 `#嘉立创EDA AI生态热身赛`
 
@@ -11,13 +13,13 @@ BoardGuard 是面向嘉立创EDA工程的 AI 受控改版工具，核心是可�
 ## 前置条件
 
 - **系统**：Windows
-- **Python**：Python 3（仅使用标准库，实测 `3.13`）
+- **源码运行与构建**：Python 3（实测 `3.13`）
 - **嘉立创EDA专业版与 CLI**：本机已安装嘉立创EDA专业版（已实测 `4.1.126`），内置 CLI `lceda-pro` 可在 `PATH` 中调用，或通过 `--cli` 指定 `lceda-pro.exe` 路径
 - **样例来源**：可访问 GitHub 自动下载官方公开样例，或手动下载固定提交样例后通过 `--sample-dir` 指定本地目录
 
 ## A 阶段：受控改版工具与 Codex Skill
 
-首版受控写入仅支持本地单板单页 `.eprj3` 工程的原理图器件实例说明字段 `Description`（白名单操作 `update_schematic_description`）。工具包 `boardguard/` 供 Codex Skill 与后续 B 桌面版共用。
+当前受控写入支持本地单板单页 `.eprj3` 工程的原理图器件实例说明字段 `Description`（白名单操作 `update_schematic_description`）。工具包 `boardguard/` 供 Codex Skill 和 Windows 桌面版共用。
 
 **T7-A 已通过。** 新 Codex 会话使用 `gpt-6.2-sol`，在用户确认后为公开电子徽章工程的 C1 说明追加备注。嘉立创保存副本，重开后独立验收通过。[T7-A 实测记录](项目文档/技术调研报告.md#t7-a-实测记录)
 
