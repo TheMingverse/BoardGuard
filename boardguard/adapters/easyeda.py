@@ -172,8 +172,15 @@ def execute_whitelisted_edit(cli, candidate_copy, operation, target, evidence_di
         )
 
     copy_root = Path(candidate_copy).resolve()
-    _, _, live_sheet_uuid = source(copy_root, "schematic")
-    _, _, live_attr_key, live_body = resolve_attribute(copy_root, target["designator"], field)
+    try:
+        _, _, live_sheet_uuid = source(copy_root, "schematic")
+        _, _, live_attr_key, live_body = resolve_attribute(copy_root, target["designator"], field)
+    except (ValueError, KeyError, OSError) as exc:
+        raise BoardGuardError(
+            "PLAN_TARGET_MISMATCH",
+            f"副本中目标器件 {target.get('designator')} 的 {field} 属性缺失或无法唯一定位：{exc}",
+            details={"designator": target.get("designator"), "field": field},
+        ) from exc
 
     if live_sheet_uuid != target["sheet_uuid"]:
         raise BoardGuardError(
@@ -193,7 +200,26 @@ def execute_whitelisted_edit(cli, candidate_copy, operation, target, evidence_di
             "副本目标器件 ID 与冻结计划不匹配",
             details={"expected": target["component_id"], "actual": live_body.get("parentId")},
         )
-    if live_body.get("value") not in (None, "", target["current_value"]):
+    if target["current_value"] == "":
+        # 首次填写分支：不得将缺少 value 键、None 或空白字符与严格空字符串 "" 视为等价。
+        if target.get("value_source") != "easyeda_native_and_source":
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID",
+                "首次填写空白说明缺少嘉立创原生读回证据，禁止写入",
+                details={"value_source": target.get("value_source")},
+                exit_code=2,
+            )
+        if "value" not in live_body or not isinstance(live_body["value"], str) or live_body["value"] != "":
+            raise BoardGuardError(
+                "PLAN_TARGET_MISMATCH",
+                "副本当前属性值不满足已批准的明确空字符串条件（缺少 value 键、为 null 或已发生变化）",
+                details={
+                    "expected": "",
+                    "has_value_key": "value" in live_body,
+                    "actual": live_body.get("value"),
+                },
+            )
+    elif live_body.get("value") not in (None, "", target["current_value"]):
         raise BoardGuardError(
             "PLAN_TARGET_MISMATCH",
             "副本当前属性值与冻结计划原值不匹配",

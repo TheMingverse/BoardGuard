@@ -1643,6 +1643,7 @@ class BoardGuardDesktopApp:
 
             edit_mode = target.get("edit_mode") or summary.get("edit_mode") or EDIT_MODE_REPLACE
             mode_label = EDIT_MODE_LABELS.get(edit_mode, str(edit_mode))
+            is_initial_fill = target["current_value"] == ""
             append_text = target.get("append_text")
             highlight_prefix_len = None
             if (
@@ -1655,11 +1656,13 @@ class BoardGuardDesktopApp:
 
             self.plan_ref_var.set(target["designator"])
             self.plan_field_var.set(target["field"])
-            self.plan_mode_var.set(mode_label)
+            self.plan_mode_var.set(f"{mode_label}（首次填写）" if is_initial_fill else mode_label)
             self.plan_meta_var.set(
                 f"器件 ID：{target['component_id']} | 属性 ID：{target['attribute_id']} | 计划指纹：{plan['plan_sha256'][:16]}..."
             )
-            self._set_text(self.old_value_text, target["current_value"])
+            # 仅用于界面提示，真实计划与契约中的 current_value 始终严格保存为 ""。
+            old_display = "原说明为空（已有空白 Description 字段，本次将首次填写）" if is_initial_fill else target["current_value"]
+            self._set_text(self.old_value_text, old_display)
             self._set_new_value_text(target["new_value"], append_prefix_len=highlight_prefix_len)
             scope_lines = [
                 f"允许修改：{scope['allowed_change']}",
@@ -1676,13 +1679,24 @@ class BoardGuardDesktopApp:
                     "project_path": plan["project_path"],
                 }
                 self._plan_input_signature = self._active_request_signature or self._current_input_signature()
+                stage_mode_desc = f"首次填写已有说明 · {mode_label}" if is_initial_fill else mode_label
                 self._set_stage(
                     "awaiting_confirmation",
-                    f"计划已生成，等待确认（{mode_label}，模型：{response_models}，原件校验一致）。核对无误后请点击「确认执行」。",
+                    f"计划已生成，等待确认（{stage_mode_desc}，模型：{response_models}，原件校验一致）。核对无误后请点击「确认执行」。",
                 )
                 self.plan_status_var.set("等待确认")
                 self.plan_status_badge.configure(fg="#FFFFFF", bg="#047857")
-                if highlight_prefix_len is not None:
+                if is_initial_fill and highlight_prefix_len is not None:
+                    awaiting_msg = (
+                        "尚未执行写入；当前器件已有空白说明字段，本次将首次填写，拟改值中绿色高亮为本次全部新增内容。"
+                        "点击「确认执行」后将冻结契约，由嘉立创EDA修改独立副本并重开验收。"
+                    )
+                elif is_initial_fill:
+                    awaiting_msg = (
+                        "尚未执行写入；当前器件已有空白说明字段，本次将首次填写已有说明。"
+                        "点击「确认执行」后将冻结契约，由嘉立创EDA修改独立副本并重开验收。"
+                    )
+                elif highlight_prefix_len is not None:
                     awaiting_msg = (
                         "尚未执行写入；追加模式已由本地保留原文，拟改值中绿色高亮为本次新增内容。"
                         "点击「确认执行」后将冻结契约，由嘉立创EDA修改独立副本并重开验收。"

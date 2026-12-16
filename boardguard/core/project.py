@@ -242,7 +242,9 @@ def get_component_attribute(project_path, component_id, field, probe=None):
         )
 
     attr_id, body = attr_matches[0]
-    source_value = body.get("value")
+    source_has_value_key = "value" in body
+    source_value = body["value"] if source_has_value_key else None
+    native_field_present = None
     native_value = None
     value_source = "schematic_source_only"
     current_value = source_value
@@ -256,20 +258,53 @@ def get_component_attribute(project_path, component_id, field, probe=None):
                 details={"designator": designator, "component_id": comp_id},
                 exit_code=2,
             )
-        native_value = parts[designator]["fields"].get(field_name)
-        if source_value not in (None, "", native_value):
+        native_fields = parts[designator]["fields"]
+        native_field_present = field_name in native_fields
+        if not native_field_present:
+            raise BoardGuardError(
+                "NATIVE_FIELD_MISSING",
+                f"嘉立创原生网表中缺少器件 {designator} 的 {field_name} 字段",
+                details={
+                    "designator": designator,
+                    "component_id": comp_id,
+                    "field": field_name,
+                    "native_available_fields": sorted(native_fields),
+                },
+                exit_code=2,
+            )
+        native_value = native_fields[field_name]
+        exact_string_match = (
+            source_has_value_key
+            and isinstance(source_value, str)
+            and isinstance(native_value, str)
+            and source_value == native_value
+        )
+        valid_inherited_value = (
+            source_value in (None, "")
+            and isinstance(native_value, str)
+            and bool(native_value.strip())
+        )
+        source_null_or_missing_without_inherited = source_value is None and native_value in (None, "")
+
+        if exact_string_match or valid_inherited_value:
+            current_value = native_value
+        elif source_null_or_missing_without_inherited:
+            # 源记录缺失 value 键或为 null 时，即使原生值为 "" 也不得误判为已证实的明确空字符串。
+            current_value = None
+        else:
             raise BoardGuardError(
                 "VALUE_MISMATCH",
                 f"源文件与嘉立创原生网表读回的 {designator}.{field_name} 不一致",
                 details={
                     "designator": designator,
                     "field": field_name,
+                    "source_has_value_key": source_has_value_key,
                     "source_value": source_value,
+                    "native_field_present": native_field_present,
                     "native_value": native_value,
                 },
                 exit_code=2,
             )
-        current_value = native_value
         value_source = "easyeda_native_and_source"
 
     return {
@@ -282,7 +317,9 @@ def get_component_attribute(project_path, component_id, field, probe=None):
         "field": field_name,
         "attribute_key": ["ATTR", attr_id],
         "attribute_id": attr_id,
+        "source_has_value_key": source_has_value_key,
         "source_value": source_value,
+        "native_field_present": native_field_present,
         "native_value": native_value,
         "current_value": current_value,
         "value_source": value_source,

@@ -14,6 +14,7 @@ from boardguard.adapters.easyeda import (
 )
 from boardguard.core.contract import (
     build_plan,
+    canonical_sha256,
     freeze_contract,
     verify_frozen_contract,
 )
@@ -29,7 +30,7 @@ from boardguard.core.project import (
 
 ensure_runtime_import_paths()
 
-from 运行变更实验 import read_json, write_json  # noqa: E402
+from 运行变更实验 import part_info, read_json, write_json  # noqa: E402
 
 DEFAULT_ARCHIVE_ROOT = get_default_archive_root()
 
@@ -65,6 +66,80 @@ def _append_tool_call(task_root, step, arguments, ok, output_artifact=None, summ
     entries.append(record)
     write_json(log_path, entries)
     return record
+
+
+def _verify_initial_fill_native_evidence(task_root, task, approved_target, current_manifest):
+    """首次填写空白说明分支写入前复核：确认原生空值证据完整且绑定当前工程基线。"""
+    q2_path = task_root / "02_get_attribute.json"
+    if not q2_path.is_file():
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            "首次填写空白说明缺少属性查询证据 02_get_attribute.json，已中止写入",
+            exit_code=2,
+        )
+    q2 = read_json(q2_path)
+    expected_pairs = (
+        ("project_path", task["project_path"]),
+        ("designator", approved_target["designator"]),
+        ("component_id", approved_target["component_id"]),
+        ("attribute_id", approved_target["attribute_id"]),
+        ("field", approved_target["field"]),
+        ("sheet_uuid", approved_target["sheet_uuid"]),
+    )
+    mismatched = [k for k, expected in expected_pairs if q2.get(k) != expected]
+    if mismatched:
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"属性查询证据与当前工程或批准目标不匹配（差异项: {', '.join(mismatched)}）",
+            details={"mismatched_fields": mismatched},
+            exit_code=2,
+        )
+    if (
+        q2.get("value_source") != "easyeda_native_and_source"
+        or q2.get("source_has_value_key") is not True
+        or not isinstance(q2.get("source_value"), str)
+        or q2.get("source_value") != ""
+        or q2.get("native_field_present") is not True
+        or not isinstance(q2.get("native_value"), str)
+        or q2.get("native_value") != ""
+    ):
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            "02_get_attribute.json 未能证明源文件与嘉立创原生读回均为严格空字符串，禁止写入",
+            details={
+                "value_source": q2.get("value_source"),
+                "source_has_value_key": q2.get("source_has_value_key"),
+                "source_value": q2.get("source_value"),
+                "native_field_present": q2.get("native_field_present"),
+                "native_value": q2.get("native_value"),
+            },
+            exit_code=2,
+        )
+    current_manifest_sha = canonical_sha256(current_manifest)
+    if q2.get("baseline_manifest_sha256") != current_manifest_sha:
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            "原生空值查询证据与当前原工程基线指纹不一致，已中止写入",
+            details={
+                "expected_manifest_sha256": current_manifest_sha,
+                "actual_manifest_sha256": q2.get("baseline_manifest_sha256"),
+            },
+            exit_code=2,
+        )
+    probe_file = task_root / "evidence" / "baseline-probe" / "baseline-schematic.json"
+    if probe_file.is_file():
+        probe_payload = read_json(probe_file).get("value")
+        parts = part_info(probe_payload["netlist"]) if isinstance(probe_payload, dict) and "netlist" in probe_payload else {}
+        ref = approved_target["designator"]
+        fld = approved_target["field"]
+        native_fields = parts.get(ref, {}).get("fields", {})
+        if ref not in parts or fld not in native_fields or not isinstance(native_fields[fld], str) or native_fields[fld] != "":
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID",
+                f"嘉立创原生网表证据未确认 {ref}.{fld} 为严格空字符串，禁止写入",
+                details={"designator": ref, "field": fld, "native_value": native_fields.get(fld)},
+                exit_code=2,
+            )
 
 
 def _assert_original_unchanged(task):
@@ -189,7 +264,7 @@ def get_attribute_step(task_dir, component_id, field, cli=None, use_eda_probe=Tr
                     "requested_component_id": requested_component_id or component_id,
                 },
             )
-        _assert_original_unchanged(task)
+        current_manifest = _assert_original_unchanged(task)
         # 先在源码快速校验器件 ID 与字段存在性，缺件或缺字段立即返回明确原因。
         source_result = get_component_attribute(task["project_path"], requested_component_id, field, probe=None)
         if use_eda_probe:
@@ -203,6 +278,7 @@ def get_attribute_step(task_dir, component_id, field, cli=None, use_eda_probe=Tr
             result = get_component_attribute(task["project_path"], requested_component_id, field, probe=probe)
         else:
             result = source_result
+        result = {**result, "baseline_manifest_sha256": canonical_sha256(current_manifest)}
     except BoardGuardError as exc:
         _append_tool_call(task_root, "get-attribute", args_record, ok=False, error=exc.to_dict())
         raise
@@ -380,6 +456,8 @@ def execute_and_verify_step(task_dir, cli=None):
         _, verified_contract_sha = verify_frozen_contract(plan, confirmation, contract, current_manifest)
         approved_operation = plan["operation"]
         approved_target = plan["target"]
+        if approved_target.get("current_value") == "":
+            _verify_initial_fill_native_evidence(task_root, task, approved_target, current_manifest)
         resolved_cli = resolve_cli(cli or task.get("cli"))
     except BoardGuardError as exc:
         _append_tool_call(task_root, "execute-and-verify", args_record, ok=False, error=exc.to_dict())

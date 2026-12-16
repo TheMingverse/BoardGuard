@@ -43,6 +43,55 @@ def canonical_sha256(data):
     return sha256(canonical_json_bytes(data)).hexdigest()
 
 
+def _validate_confirmed_empty_description(query2_result, actual_field):
+    """核验已有空白 Description 首次填写的全部前置证据：源文件与嘉立创原生读回均严格为 ""。"""
+    designator = query2_result.get("designator")
+    if actual_field != "Description":
+        raise BoardGuardError(
+            "EMPTY_CURRENT_VALUE",
+            f"器件 {designator} 的 {actual_field} 当前值为空，仅 Description 允许经双源证实后首次填写",
+            details={"field": actual_field, "current_value": query2_result.get("current_value")},
+        )
+    if query2_result.get("source_has_value_key") is not True:
+        raise BoardGuardError(
+            "MISSING_ATTRIBUTE_VALUE_KEY",
+            f"器件 {designator} 的 {actual_field} 源记录缺少 value 键，不能当作已证实的空字符串执行首次填写",
+            details={
+                "source_has_value_key": query2_result.get("source_has_value_key"),
+                "source_value": query2_result.get("source_value"),
+            },
+        )
+    source_value = query2_result.get("source_value")
+    if not isinstance(source_value, str) or source_value != "":
+        raise BoardGuardError(
+            "EMPTY_CURRENT_VALUE",
+            f"器件 {designator} 的 {actual_field} 工程源文件原值不是明确空字符串，无法执行首次填写",
+            details={"source_value": source_value, "native_value": query2_result.get("native_value")},
+        )
+    if query2_result.get("value_source") != "easyeda_native_and_source":
+        raise BoardGuardError(
+            "MISSING_NATIVE_EMPTY_EVIDENCE",
+            f"器件 {designator} 的 {actual_field} 缺少嘉立创原生读回核对证据，禁止仅凭源文件执行首次填写",
+            details={"value_source": query2_result.get("value_source"), "current_value": ""},
+            exit_code=2,
+        )
+    if query2_result.get("native_field_present") is not True:
+        raise BoardGuardError(
+            "NATIVE_FIELD_MISSING",
+            f"嘉立创原生网表中未确认器件 {designator} 存在 {actual_field} 字段，无法执行首次填写",
+            details={"native_field_present": query2_result.get("native_field_present")},
+            exit_code=2,
+        )
+    native_value = query2_result.get("native_value")
+    if not isinstance(native_value, str) or native_value != "":
+        raise BoardGuardError(
+            "EMPTY_CURRENT_VALUE",
+            f"器件 {designator} 的 {actual_field} 嘉立创原生读回值不是明确空字符串，无法执行首次填写",
+            details={"source_value": source_value, "native_value": native_value},
+            exit_code=2,
+        )
+
+
 def build_plan(
     user_task,
     baseline_manifest,
@@ -85,11 +134,43 @@ def build_plan(
             },
         )
 
+    designator_hint = query2_result.get("designator")
     current_value = query2_result.get("current_value")
-    if not isinstance(current_value, str) or not current_value.strip():
+    is_initial_fill = False
+    if not isinstance(current_value, str):
+        if query2_result.get("source_has_value_key") is False:
+            raise BoardGuardError(
+                "MISSING_ATTRIBUTE_VALUE_KEY",
+                f"器件 {designator_hint} 的 {actual_field} 源记录缺少 value 键，无法确认属性原值",
+                details={
+                    "source_has_value_key": False,
+                    "source_value": query2_result.get("source_value"),
+                    "native_value": query2_result.get("native_value"),
+                },
+            )
+        if query2_result.get("native_field_present") is False:
+            raise BoardGuardError(
+                "NATIVE_FIELD_MISSING",
+                f"嘉立创原生网表中缺少器件 {designator_hint} 的 {actual_field} 字段",
+                details={"native_field_present": False},
+                exit_code=2,
+            )
         raise BoardGuardError(
-            "EMPTY_CURRENT_VALUE",
-            f"器件 {query2_result.get('designator')} 的 {actual_field} 当前值为空，V1 验收规则要求非空原值",
+            "NULL_CURRENT_VALUE",
+            f"器件 {designator_hint} 的 {actual_field} 当前值为空对象（None/null），不能当作已证实的空字符串执行首次填写",
+            details={
+                "current_value": current_value,
+                "source_value": query2_result.get("source_value"),
+                "native_value": query2_result.get("native_value"),
+            },
+        )
+    if current_value == "":
+        _validate_confirmed_empty_description(query2_result, actual_field)
+        is_initial_fill = True
+    elif not current_value.strip():
+        raise BoardGuardError(
+            "WHITESPACE_ONLY_CURRENT_VALUE",
+            f"器件 {designator_hint} 的 {actual_field} 当前值仅包含空白字符，禁止当作空字符串执行首次填写",
             details={"current_value": current_value},
         )
 
@@ -136,12 +217,27 @@ def build_plan(
     }
     if edit_mode == EDIT_MODE_APPEND:
         target["append_text"] = append_text
-        allowed_change = (
-            f"仅在原理图页 {sheet_uuid} 中器件 {designator} ({query2_result['component_id']}) "
-            f"的 {actual_field} 原说明末尾追加内容（原文保持不变）"
-        )
+        if is_initial_fill:
+            allowed_change = (
+                f"仅在原理图页 {sheet_uuid} 中首次填写器件 {designator} ({query2_result['component_id']}) "
+                f"已有的空白 {actual_field} 说明属性（原说明为空字符串）"
+            )
+        else:
+            allowed_change = (
+                f"仅在原理图页 {sheet_uuid} 中器件 {designator} ({query2_result['component_id']}) "
+                f"的 {actual_field} 原说明末尾追加内容（原文保持不变）"
+            )
     else:
-        allowed_change = f"仅修改原理图页 {sheet_uuid} 中器件 {designator} ({query2_result['component_id']}) 的 {actual_field} 实例属性"
+        if is_initial_fill:
+            allowed_change = (
+                f"仅在原理图页 {sheet_uuid} 中首次填写器件 {designator} ({query2_result['component_id']}) "
+                f"已有的空白 {actual_field} 说明属性（替换模式，原说明为空字符串）"
+            )
+        else:
+            allowed_change = (
+                f"仅修改原理图页 {sheet_uuid} 中器件 {designator} ({query2_result['component_id']}) "
+                f"的 {actual_field} 实例属性"
+            )
 
     plan_body = {
         "plan_version": 1,
@@ -210,7 +306,22 @@ def derive_contract_from_plan(plan):
     designator = target.get("designator")
     before = target.get("current_value")
     after = target.get("new_value")
-    if any(not isinstance(val, str) or not val.strip() for val in (designator, before, after)) or before == after:
+    before_valid = isinstance(before, str) and (
+        bool(before.strip())
+        or (
+            before == ""
+            and expected_field == "Description"
+            and target.get("value_source") == "easyeda_native_and_source"
+        )
+    )
+    if (
+        not isinstance(designator, str)
+        or not designator.strip()
+        or not before_valid
+        or not isinstance(after, str)
+        or not after.strip()
+        or before == after
+    ):
         raise BoardGuardError("PLAN_TAMPERED", "计划中的位号、当前值或目标新值无效")
     # 兼容旧整段计划（无 edit_mode 字段）；追加模式计划须确保 new_value 严格等于 current_value + append_text。
     edit_mode = target.get("edit_mode")

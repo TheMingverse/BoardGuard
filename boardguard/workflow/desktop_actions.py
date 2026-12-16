@@ -300,7 +300,9 @@ def format_verification_result_text(audit_summary):
     if findings:
         lines.append(f"拒绝原因：{'；'.join(findings)}")
     if target and target.get("actual") != target.get("expected"):
-        lines.append(f"目标核对：期望值={target.get('expected')}；重开实际值={target.get('actual')}")
+        actual_val = target.get("actual")
+        actual_display = '原说明为空（""）' if actual_val == "" else ("（未读到）" if actual_val is None else actual_val)
+        lines.append(f"目标核对：期望值={target.get('expected')}；重开实际值={actual_display}")
     if unapproved:
         parts = []
         if unapproved.get("removed"):

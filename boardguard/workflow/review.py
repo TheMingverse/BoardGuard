@@ -139,7 +139,8 @@ def format_standalone_review_result(review_result):
     else:
         lines.append(f"目标核对：{designator} 的{field_cn}未达到目标")
         lines.append(f"期望值：{expected if expected is not None else '-'}")
-        lines.append(f"实际读回值：{actual if actual is not None else '（未读到）'}")
+        actual_display = '原说明为空（""）' if actual == "" else (actual if actual is not None else "（未读到）")
+        lines.append(f"实际读回值：{actual_display}")
 
     issues = []
     unapproved = report.get("unapproved_native_changes") if isinstance(report.get("unapproved_native_changes"), dict) else {}

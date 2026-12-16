@@ -111,11 +111,14 @@ def read_contract(raw):
     contract = json.loads(raw.decode("utf-8-sig"))
     if (not isinstance(contract, dict) or contract.keys() != {"version", "designator", "field", "before", "after"}
             or type(contract["version"]) is not int or contract["version"] != 1
-            or any(not isinstance(contract[key], str) or not contract[key].strip()
-                   for key in ("designator", "field", "before", "after"))
             or contract["field"] not in SUPPORTED_FIELDS
+            or any(not isinstance(contract[key], str) or not contract[key].strip()
+                   for key in ("designator", "field", "after"))
+            or not isinstance(contract["before"], str)
+            or (not contract["before"].strip()
+                and not (contract["field"] == "Description" and contract["before"] == ""))
             or contract["before"] == contract["after"]):
-        raise ValueError("验收规则须指定 version=1、位号、Value 或 Description 字段，以及不同的原值和目标值")
+        raise ValueError("验收规则须指定 version=1、位号、Value 或 Description 字段，以及不同的原值和目标值（仅 Description 允许明确空字符串原值）")
     return contract
 
 
@@ -130,13 +133,25 @@ def judge(baseline, candidate, probes, manifests, contract):
     before_manifest, after_manifest = manifests
     ref, field, old, requested = (contract[key] for key in ("designator", "field", "before", "after"))
     native_parts = [part_info(probe["netlist"]) for probe in probes]
+    before_fields = native_parts[0].get(ref, {}).get("fields", {})
+    if ref not in native_parts[0] or field not in before_fields:
+        raise ValueError(f"基线嘉立创原生网表中缺少器件 {ref} 的 {field} 字段")
     values = [parts.get(ref, {}).get("fields", {}).get(field) for parts in native_parts]
     indices = [only(project.glob("*.eprj3")) for project in (baseline, candidate)]
     old_index, new_index = map(normalized_index, indices)
     sheet = only(old_index["profile"]["sheets"])
     document, lines, attribute, old_body = resolve_attribute(baseline, ref, field)
-    if old_body["value"] not in (None, "", old) or values[0] != old:
-        raise ValueError(f"基线读回的 {field} 与契约原值不同")
+    if old == "":
+        if (field != "Description"
+                or "value" not in old_body
+                or not isinstance(old_body["value"], str)
+                or old_body["value"] != ""
+                or not isinstance(values[0], str)
+                or values[0] != ""):
+            raise ValueError(f"基线 {ref}.{field} 不满足明确空字符串原值条件")
+    else:
+        if "value" not in old_body or old_body["value"] not in (None, "", old) or values[0] != old:
+            raise ValueError(f"基线读回的 {field} 与契约原值不同")
 
     changes = compare(before_probe, after_probe)
     allowed_change = [ref, field, old, requested]
@@ -157,22 +172,27 @@ def judge(baseline, candidate, probes, manifests, contract):
     presentation_change = {}
     if ref in native_parts[1] and values[1] is not None:
         new_doc, new_lines, new_key, new_body = resolve_attribute(candidate, ref, field)
-        source_value = new_body["value"]
-        # 实例值为空时，原生网表可以从元件库解析出继承值。
-        value_matches = source_value == values[1] or (values[1] == old and source_value == old_body["value"])
-        allowed_body = old_body | {"value": source_value}
-        if new_key == attribute and new_doc.relative_to(candidate).as_posix() == schematic_path:
-            presentation_change = target_presentation_change(old_body, new_body)
-            for key in presentation_change:
-                if key in new_body:
-                    allowed_body[key] = new_body[key]
-                else:
-                    del allowed_body[key]
-        scope_matches = (new_doc.relative_to(candidate).as_posix() == schematic_path
-                         and new_key == attribute
-                         and value_matches
-                         and new_body == allowed_body
-                         and protected_documents(lines, sheet, attribute) == protected_documents(new_lines, sheet, attribute))
+        if "value" not in new_body:
+            scope_matches = False
+        else:
+            source_value = new_body["value"]
+            # 实例值为空时，原生网表可以从元件库解析出继承值。
+            value_matches = source_value == values[1] or (
+                old != "" and values[1] == old and source_value == old_body["value"]
+            )
+            allowed_body = old_body | {"value": source_value}
+            if new_key == attribute and new_doc.relative_to(candidate).as_posix() == schematic_path:
+                presentation_change = target_presentation_change(old_body, new_body)
+                for key in presentation_change:
+                    if key in new_body:
+                        allowed_body[key] = new_body[key]
+                    else:
+                        del allowed_body[key]
+            scope_matches = (new_doc.relative_to(candidate).as_posix() == schematic_path
+                             and new_key == attribute
+                             and value_matches
+                             and new_body == allowed_body
+                             and protected_documents(lines, sheet, attribute) == protected_documents(new_lines, sheet, attribute))
         if not scope_matches and "发现未授权变更" not in findings:
             findings.append("发现未授权的工程源记录变更")
 
