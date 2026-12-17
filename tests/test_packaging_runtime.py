@@ -146,9 +146,10 @@ class PackagingRuntimeUnitTests(unittest.TestCase):
         self.assertEqual(m_portable.group(1), version)
         self.assertEqual(m_setup.group(1), version)
         self.assertEqual(m_iss.group(1), version)
-        # 正式安装包必须始终保留生产 AppId，确保用户可平滑覆盖升级。
+        # 正式安装包必须始终保留生产 AppId，确保用户可平滑覆盖升级，并在覆盖升级时清理旧 _internal 残留。
         self.assertIn("AppId={{B8ADE93A-BEF8-49C1-A2C6-DE167A0044B1}", iss_text)
         self.assertIn("VersionInfoVersion={#AppVersion}.0", iss_text)
+        self.assertIn('Type: filesandordirs; Name: "{app}\\_internal"', iss_text)
 
 
 if __name__ == "__main__":
