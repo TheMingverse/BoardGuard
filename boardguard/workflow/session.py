@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -15,6 +16,7 @@ from boardguard.adapters.easyeda import (
     run_independent_verifier,
 )
 from boardguard.core.contract import (
+    OPERATION_WHITELIST,
     build_plan,
     canonical_sha256,
     freeze_contract,
@@ -128,112 +130,445 @@ def _append_tool_call(task_root, step, arguments, ok, output_artifact=None, summ
     return record
 
 
-def _verify_initial_fill_native_evidence(task_root, task, approved_target, current_manifest):
-    """首次填写空白说明写入前复核：确认属性查询记录与嘉立创原生响应文件完整、有效且彼此一致。"""
-    if not isinstance(approved_target, dict):
+def _same_path(left, right):
+    if not isinstance(left, str) or not isinstance(right, str) or not left.strip() or not right.strip():
+        return False
+    try:
+        return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve()))
+    except (OSError, ValueError):
+        return False
+
+
+def _norm_rel_path(value):
+    if not isinstance(value, str):
+        return ""
+    return value.strip().replace("\\", "/")
+
+
+def _invalidate_executable_plan_artifacts(task_root, *, reason):
+    """在未执行任务重新查询或重新规划时，将旧的可执行计划/确认/契约移入历史归档，防止失败后沿用旧状态。"""
+    if (task_root / "05_execution.json").is_file():
+        return
+    existing = [name for name in ("03_plan.json", "04_confirmation.json", "04_contract.json") if (task_root / name).is_file()]
+    if not existing:
+        return
+    history_dir = task_root / "superseded_history"
+    history_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    for name in existing:
+        src = task_root / name
+        dst = history_dir / f"{stamp}_{reason}_{name}"
+        shutil.move(str(src), str(dst))
+
+
+def _require_record_str(mapping, key, *, role_label, stage_label, error_code="INVALID_QUERY_EVIDENCE", designator=None):
+    target_hint = f"器件 {designator} 的" if isinstance(designator, str) and designator.strip() else ""
+    if key not in mapping:
         raise BoardGuardError(
-            "EMPTY_VALUE_EVIDENCE_INVALID",
-            "批准目标结构无效，无法确认首次填写前提，本次尚未写入，请重新生成修改计划。",
+            error_code,
+            f"{stage_label}失败：{role_label}缺少必要字段（{key}），当前无法确认{target_hint}修改对象，本次尚未写入，请重新读取工程。",
+            details={"missing_field": key, "role": role_label, "stage": stage_label, "designator": designator},
             exit_code=2,
         )
-    ref = approved_target.get("designator")
-    fld = approved_target.get("field")
-    expected_sheet = approved_target.get("sheet_uuid")
-    target_label = f"器件 {ref}" if isinstance(ref, str) and ref else "目标器件"
-    target_prefix = f"{ref} " if isinstance(ref, str) and ref else "目标器件"
+    value = mapping[key]
+    if not isinstance(value, str) or not value.strip():
+        raise BoardGuardError(
+            error_code,
+            f"{stage_label}失败：{role_label}中的字段 {key} 无效，当前无法确认{target_hint}修改对象，本次尚未写入，请重新读取工程。",
+            details={"invalid_field": key, "value": value, "role": role_label, "stage": stage_label, "designator": designator},
+            exit_code=2,
+        )
+    return value
 
+
+def _validate_record_attribute_identity(mapping, *, role_label, stage_label, error_code="INVALID_QUERY_EVIDENCE", designator=None):
+    attr_id = _require_record_str(
+        mapping, "attribute_id", role_label=role_label, stage_label=stage_label, error_code=error_code, designator=designator
+    )
+    target_hint = f"器件 {designator} 的" if isinstance(designator, str) and designator.strip() else ""
+    if "attribute_key" not in mapping:
+        raise BoardGuardError(
+            error_code,
+            f"{stage_label}失败：{role_label}缺少必要的目标编号（attribute_key），当前无法确认{target_hint}修改对象，本次尚未写入，请重新读取工程。",
+            details={"missing_field": "attribute_key", "role": role_label, "stage": stage_label, "designator": designator},
+            exit_code=2,
+        )
+    attr_key = mapping["attribute_key"]
+    if (
+        not isinstance(attr_key, (list, tuple))
+        or len(attr_key) != 2
+        or attr_key[0] != "ATTR"
+        or not isinstance(attr_key[1], str)
+        or not attr_key[1].strip()
+    ):
+        raise BoardGuardError(
+            error_code,
+            f"{stage_label}失败：{role_label}中的属性记录编号（attribute_key）格式无效，当前无法确认{target_hint}修改对象，本次尚未写入，请重新读取工程。",
+            details={"attribute_key": attr_key, "role": role_label, "stage": stage_label, "designator": designator},
+            exit_code=2,
+        )
+    if attr_key[1] != attr_id:
+        raise BoardGuardError(
+            "QUERY_IDENTITY_MISMATCH" if error_code == "INVALID_QUERY_EVIDENCE" else error_code,
+            f"{stage_label}失败：{target_hint}属性编号（attribute_id={attr_id}）与属性记录编号（attribute_key={list(attr_key)}）不一致，"
+            "本次尚未写入，请重新读取工程并生成修改计划。",
+            details={"designator": designator, "attribute_id": attr_id, "attribute_key": list(attr_key), "stage": stage_label},
+            exit_code=2,
+        )
+    return attr_id, [attr_key[0], attr_key[1]]
+
+
+def _verify_task_attribute_evidence(
+    task_root,
+    task,
+    current_manifest,
+    *,
+    stage,
+    operation="update_schematic_description",
+    q1=None,
+    q2=None,
+    approved_target=None,
+):
+    """统一核对工程源数据、有效原生读取证据、查询记录与目标身份（覆盖计划前、确认前、执行前三个阶段）。"""
+    stage_labels = {"plan": "生成计划", "confirm": "确认计划", "execute": "执行写入前核对"}
+    stage_label = stage_labels.get(stage, stage)
+    is_plan_stage = stage == "plan"
+    evidence_error_code = "INVALID_QUERY_EVIDENCE" if is_plan_stage else "EMPTY_VALUE_EVIDENCE_INVALID"
+
+    if not isinstance(operation, str) or operation not in OPERATION_WHITELIST:
+        raise BoardGuardError(
+            "UNSUPPORTED_OPERATION",
+            f"不支持的写入操作 {operation}；当前白名单仅允许: {sorted(OPERATION_WHITELIST)}",
+            details={"operation": operation, "allowed_operations": sorted(OPERATION_WHITELIST)},
+        )
+    expected_field = OPERATION_WHITELIST[operation]["field"]
+
+    # 1. 从真实工程重新核对项目路径、索引、原理图路径与页面 UUID，不盲信缓存元数据。
+    live_info = inspect_project(task["project_path"])
     task_info = task.get("project_info")
-    if isinstance(task_info, dict) and isinstance(task_info.get("sheet_uuid"), str):
-        if expected_sheet != task_info["sheet_uuid"]:
+    if isinstance(task_info, dict):
+        if (
+            (isinstance(task_info.get("project_path"), str) and not _same_path(task_info["project_path"], live_info["project_path"]))
+            or (isinstance(task_info.get("index_path"), str) and _norm_rel_path(task_info["index_path"]) != live_info["index_path"])
+            or (isinstance(task_info.get("schematic_path"), str) and _norm_rel_path(task_info["schematic_path"]) != live_info["schematic_path"])
+            or (isinstance(task_info.get("sheet_uuid"), str) and task_info["sheet_uuid"] != live_info["sheet_uuid"])
+        ):
             raise BoardGuardError(
-                "EMPTY_VALUE_EVIDENCE_INVALID",
-                f"批准目标所属原理图页面（{expected_sheet}）与任务初始化页面（{task_info['sheet_uuid']}）不一致，"
-                "为避免修改错误的器件，已停止执行。",
-                details={"task_sheet_uuid": task_info["sheet_uuid"], "target_sheet_uuid": expected_sheet},
+                "EMPTY_VALUE_EVIDENCE_INVALID" if not is_plan_stage else "QUERY_IDENTITY_MISMATCH",
+                f"{stage_label}失败：任务初始化记录中的工程或页面信息与当前实际工程不一致，为避免修改错误对象，本次尚未写入，请重新初始化任务。",
+                details={"task_project_info": task_info, "live_project_info": live_info},
                 exit_code=2,
             )
 
+    # 2. 若已存在批准目标（confirm / execute 阶段），先校验目标身份结构并与实时工程比对。
+    if approved_target is not None:
+        if not isinstance(approved_target, dict):
+            raise BoardGuardError(
+                "PLAN_TAMPERED",
+                f"{stage_label}失败：批准目标结构无效，本次尚未写入，请重新生成修改计划。",
+                exit_code=2,
+            )
+        target_ref = _require_record_str(
+            approved_target, "designator", role_label="批准目标", stage_label=stage_label, error_code="PLAN_TAMPERED"
+        )
+        target_comp_id = _require_record_str(
+            approved_target, "component_id", role_label="批准目标", stage_label=stage_label, error_code="PLAN_TAMPERED", designator=target_ref
+        )
+        target_sheet = _require_record_str(
+            approved_target, "sheet_uuid", role_label="批准目标", stage_label=stage_label, error_code="PLAN_TAMPERED", designator=target_ref
+        )
+        target_sch = _require_record_str(
+            approved_target, "schematic_path", role_label="批准目标", stage_label=stage_label, error_code="PLAN_TAMPERED", designator=target_ref
+        )
+        target_field = _require_record_str(
+            approved_target, "field", role_label="批准目标", stage_label=stage_label, error_code="PLAN_TAMPERED", designator=target_ref
+        )
+        target_attr_id, target_attr_key = _validate_record_attribute_identity(
+            approved_target, role_label="批准目标", stage_label=stage_label, error_code="PLAN_TAMPERED", designator=target_ref
+        )
+        if target_field != expected_field:
+            raise BoardGuardError(
+                "UNSUPPORTED_WRITE_FIELD",
+                f"操作 {operation} 仅允许修改 {expected_field} 字段，批准目标字段为 {target_field}",
+                details={"operation": operation, "expected_field": expected_field, "actual_field": target_field},
+            )
+        if target_sheet != live_info["sheet_uuid"] or _norm_rel_path(target_sch) != live_info["schematic_path"]:
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID",
+                f"批准目标所属原理图页面（{target_sheet} / {target_sch}）与当前实际工程页面（{live_info['sheet_uuid']} / {live_info['schematic_path']}）不一致，"
+                "为避免修改错误的器件，本次尚未写入，请重新生成修改计划。",
+                details={"target_sheet_uuid": target_sheet, "live_sheet_uuid": live_info["sheet_uuid"]},
+                exit_code=2,
+            )
+
+    # 3. 确定本阶段需要读取与核对的 01/02 查询记录。
+    probe_file = task_root / "evidence" / "baseline-probe" / "baseline-schematic.json"
+    q1_path = task_root / "01_find_component.json"
     q2_path = task_root / "02_get_attribute.json"
-    q2 = _read_json_dict(
-        q2_path,
-        error_code="EMPTY_VALUE_EVIDENCE_INVALID",
-        role_label=f"{target_label} 的属性查询记录",
-        exit_code=2,
-    )
 
-    expected_pairs = [
-        ("project_path", task["project_path"]),
-        ("designator", ref),
-        ("component_id", approved_target.get("component_id")),
-        ("attribute_id", approved_target.get("attribute_id")),
-        ("field", fld),
-        ("sheet_uuid", expected_sheet),
-    ]
-    if "schematic_path" in approved_target:
-        expected_pairs.append(("schematic_path", approved_target.get("schematic_path")))
-
-    mismatched = [k for k, expected in expected_pairs if q2.get(k) != expected]
-    if "attribute_key" in approved_target:
-        q2_attr_key = q2.get("attribute_key")
-        approved_attr_key = approved_target.get("attribute_key")
+    if is_plan_stage:
+        if q1 is None:
+            if not q1_path.is_file():
+                raise BoardGuardError("MISSING_PREREQUISITE", "生成计划前必须先执行 find-component 查询器件")
+            q1 = _read_json_dict(q1_path, error_code="INVALID_QUERY_EVIDENCE", role_label="器件查找记录", exit_code=2)
+        if q2 is None:
+            if not q2_path.is_file():
+                raise BoardGuardError("MISSING_PREREQUISITE", "生成计划前必须先执行 get-attribute 查询目标属性与当前值")
+            q2 = _read_json_dict(q2_path, error_code="INVALID_QUERY_EVIDENCE", role_label="属性查询记录", exit_code=2)
+    else:
+        if q1 is None and q1_path.is_file():
+            q1 = _read_json_dict(q1_path, error_code="EMPTY_VALUE_EVIDENCE_INVALID", role_label="器件查找记录", exit_code=2)
+        # 在 confirm/execute 阶段，先从真实工程读取批准目标的源属性，以决定是否强制需要 02 与原生证据。
+        live_target_comp = find_component(live_info["project_path"], target_ref)
+        if live_target_comp["component_id"] != target_comp_id:
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID",
+                f"批准目标器件 {target_ref} 的内部编号（{target_comp_id}）与工程实际器件编号（{live_target_comp['component_id']}）不一致，"
+                "本次尚未写入，请重新生成修改计划。",
+                exit_code=2,
+            )
+        live_target_source = get_component_attribute(live_info["project_path"], target_comp_id, target_field, probe=None)
         if (
-            not isinstance(q2_attr_key, (list, tuple))
-            or not isinstance(approved_attr_key, (list, tuple))
-            or list(q2_attr_key) != list(approved_attr_key)
+            live_target_source["attribute_id"] != target_attr_id
+            or list(live_target_source["attribute_key"]) != target_attr_key
+            or live_target_source["designator"] != target_ref
         ):
-            mismatched.append("attribute_key")
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID",
+                f"批准目标器件 {target_ref} 的属性编号与工程实际属性记录不一致，本次尚未写入，请重新生成修改计划。",
+                details={
+                    "approved_attribute_id": target_attr_id,
+                    "live_attribute_id": live_target_source["attribute_id"],
+                },
+                exit_code=2,
+            )
+        if live_target_source["source_has_value_key"] is not True:
+            raise BoardGuardError(
+                "MISSING_ATTRIBUTE_VALUE_KEY",
+                f"器件 {target_ref} 的 {target_field} 源属性记录缺少 value 键，不支持执行写入，本次尚未写入。",
+                exit_code=2,
+            )
+        must_check_q2 = (
+            q2 is not None
+            or q2_path.is_file()
+            or live_target_source["source_value"] in (None, "")
+            or approved_target.get("current_value") == ""
+            or approved_target.get("value_source") == "easyeda_native_and_source"
+            or approved_target.get("native_probe_sha256") is not None
+            or probe_file.is_file()
+        )
+        if not must_check_q2:
+            # 兼容仅含 03/04 且源码明确非空的历史非空计划：仍须确认批准原值与真实工程一致。
+            if approved_target.get("current_value") != live_target_source["source_value"]:
+                raise BoardGuardError(
+                    "QUERY_VALUE_CONFLICT",
+                    f"器件 {target_ref} 的计划原值与工程实际原值不一致，本次尚未写入，请重新生成修改计划。",
+                    exit_code=2,
+                )
+            return live_target_source
+        if q2 is None:
+            q2 = _read_json_dict(
+                q2_path,
+                error_code="EMPTY_VALUE_EVIDENCE_INVALID",
+                role_label=f"器件 {target_ref} 的属性查询记录",
+                exit_code=2,
+            )
 
-    if mismatched:
-        if "sheet_uuid" in mismatched:
+    # 4. 在任何字典下标或分支判断之前，校验 q2 与 q1 的全部必要字段及类型。
+    if "field" not in q2:
+        raise BoardGuardError(
+            evidence_error_code,
+            f"{stage_label}失败：属性查询记录缺少必要字段（field），当前无法确认修改对象，本次尚未写入，请重新读取工程。",
+            details={"missing_field": "field"},
+            exit_code=2,
+        )
+    q2_field = q2.get("field")
+    if not isinstance(q2_field, str) or q2_field != expected_field:
+        raise BoardGuardError(
+            "UNSUPPORTED_WRITE_FIELD",
+            f"操作 {operation} 仅允许修改 {expected_field} 字段，当前查询字段为 {q2_field}",
+            details={"operation": operation, "expected_field": expected_field, "actual_field": q2_field},
+        )
+
+    if q1 is not None:
+        q1_comp_id = q1.get("component_id")
+        q2_comp_id_raw = q2.get("component_id")
+        if (
+            isinstance(q1_comp_id, str)
+            and q1_comp_id.strip()
+            and isinstance(q2_comp_id_raw, str)
+            and q2_comp_id_raw.strip()
+            and q1_comp_id != q2_comp_id_raw
+        ):
+            raise BoardGuardError(
+                "QUERY_CHAIN_MISMATCH" if is_plan_stage else "EMPTY_VALUE_EVIDENCE_INVALID",
+                "第二次属性查询的 component_id 与第一次器件查找结果不一致",
+                details={"find_component_id": q1_comp_id, "get_attribute_component_id": q2_comp_id_raw},
+                exit_code=2 if not is_plan_stage else 1,
+            )
+
+    q2_ref_hint = q2.get("designator") if isinstance(q2.get("designator"), str) and q2.get("designator").strip() else None
+    q2_ref = _require_record_str(q2, "designator", role_label="属性查询记录", stage_label=stage_label, error_code=evidence_error_code)
+    q2_comp_id = _require_record_str(
+        q2, "component_id", role_label="属性查询记录", stage_label=stage_label, error_code=evidence_error_code, designator=q2_ref
+    )
+    q2_sheet = _require_record_str(
+        q2, "sheet_uuid", role_label="属性查询记录", stage_label=stage_label, error_code=evidence_error_code, designator=q2_ref
+    )
+    q2_sch = _require_record_str(
+        q2, "schematic_path", role_label="属性查询记录", stage_label=stage_label, error_code=evidence_error_code, designator=q2_ref
+    )
+    q2_index = _require_record_str(
+        q2, "index_path", role_label="属性查询记录", stage_label=stage_label, error_code=evidence_error_code, designator=q2_ref
+    )
+    q2_proj = _require_record_str(
+        q2, "project_path", role_label="属性查询记录", stage_label=stage_label, error_code=evidence_error_code, designator=q2_ref
+    )
+    q2_attr_id, q2_attr_key = _validate_record_attribute_identity(
+        q2, role_label="属性查询记录", stage_label=stage_label, error_code=evidence_error_code, designator=q2_ref
+    )
+    if "current_value" not in q2:
+        raise BoardGuardError(
+            evidence_error_code,
+            f"{stage_label}失败：器件 {q2_ref} 的属性查询记录缺少当前说明值（current_value），本次尚未写入，请重新读取工程。",
+            details={"missing_field": "current_value", "designator": q2_ref},
+            exit_code=2,
+        )
+
+    # 校验 q1 的必要字段与 q2 / live_info 一致。
+    if q1 is not None:
+        q1_ref = _require_record_str(q1, "designator", role_label="器件查找记录", stage_label=stage_label, error_code=evidence_error_code)
+        q1_comp_id = _require_record_str(
+            q1, "component_id", role_label="器件查找记录", stage_label=stage_label, error_code=evidence_error_code, designator=q1_ref
+        )
+        q1_sheet = _require_record_str(
+            q1, "sheet_uuid", role_label="器件查找记录", stage_label=stage_label, error_code=evidence_error_code, designator=q1_ref
+        )
+        q1_sch = _require_record_str(
+            q1, "schematic_path", role_label="器件查找记录", stage_label=stage_label, error_code=evidence_error_code, designator=q1_ref
+        )
+        q1_index = _require_record_str(
+            q1, "index_path", role_label="器件查找记录", stage_label=stage_label, error_code=evidence_error_code, designator=q1_ref
+        )
+        q1_proj = _require_record_str(
+            q1, "project_path", role_label="器件查找记录", stage_label=stage_label, error_code=evidence_error_code, designator=q1_ref
+        )
+        if q1_comp_id != q2_comp_id:
+            raise BoardGuardError(
+                "QUERY_CHAIN_MISMATCH" if is_plan_stage else "EMPTY_VALUE_EVIDENCE_INVALID",
+                "第二次属性查询的 component_id 与第一次器件查找结果不一致",
+                details={"find_component_id": q1_comp_id, "get_attribute_component_id": q2_comp_id},
+                exit_code=2 if not is_plan_stage else 1,
+            )
+        if (
+            q1_ref != q2_ref
+            or q1_sheet != live_info["sheet_uuid"]
+            or _norm_rel_path(q1_sch) != live_info["schematic_path"]
+            or _norm_rel_path(q1_index) != live_info["index_path"]
+            or not _same_path(q1_proj, live_info["project_path"])
+        ):
+            raise BoardGuardError(
+                "QUERY_IDENTITY_MISMATCH" if is_plan_stage else "EMPTY_VALUE_EVIDENCE_INVALID",
+                f"{stage_label}失败：器件查找记录（{q1_ref}）与属性查询记录或当前工程信息不一致，本次尚未写入，请重新读取工程并生成修改计划。",
+                details={"find_designator": q1_ref, "attr_designator": q2_ref},
+                exit_code=2,
+            )
+
+    # 校验 q2 的工程路径、索引路径、原理图路径、页面 UUID 与当前实际工程一致。
+    proj_mismatches = []
+    if not _same_path(q2_proj, live_info["project_path"]):
+        proj_mismatches.append("project_path")
+    if _norm_rel_path(q2_index) != live_info["index_path"]:
+        proj_mismatches.append("index_path")
+    if _norm_rel_path(q2_sch) != live_info["schematic_path"]:
+        proj_mismatches.append("schematic_path")
+    if q2_sheet != live_info["sheet_uuid"]:
+        proj_mismatches.append("sheet_uuid")
+    if proj_mismatches:
+        if "sheet_uuid" in proj_mismatches:
             msg = (
-                f"属性查询记录来自其他原理图页面（期望页面 {expected_sheet}，记录页面 {q2.get('sheet_uuid')}），"
-                "为避免修改错误的器件，本次尚未写入，请重新生成修改计划。"
+                f"属性查询记录来自其他原理图页面（期望页面 {live_info['sheet_uuid']}，记录页面 {q2_sheet}），"
+                "为避免修改错误的器件，本次尚未写入，请重新读取工程并生成修改计划。"
             )
         else:
             msg = (
-                f"无法确认 {target_prefix}的原始说明。属性查询记录与当前工程或批准目标不一致"
-                f"（差异项: {', '.join(mismatched)}），本次尚未写入，请重新生成修改计划。"
+                f"{stage_label}失败：器件 {q2_ref} 的属性查询记录与当前工程信息不一致（差异项: {', '.join(proj_mismatches)}），"
+                "本次尚未写入，请重新读取工程并生成修改计划。"
             )
         raise BoardGuardError(
-            "EMPTY_VALUE_EVIDENCE_INVALID",
+            "QUERY_IDENTITY_MISMATCH" if is_plan_stage else "EMPTY_VALUE_EVIDENCE_INVALID",
             msg,
-            details={"mismatched_fields": mismatched},
+            details={"mismatched_fields": proj_mismatches, "designator": q2_ref},
             exit_code=2,
         )
 
+    # 校验 q2 与批准目标（confirm / execute 阶段）逐项一致。
+    if approved_target is not None:
+        target_mismatches = []
+        if q2_ref != target_ref:
+            target_mismatches.append("designator")
+        if q2_comp_id != target_comp_id:
+            target_mismatches.append("component_id")
+        if q2_attr_id != target_attr_id:
+            target_mismatches.append("attribute_id")
+        if q2_attr_key != target_attr_key:
+            target_mismatches.append("attribute_key")
+        if q2_field != target_field:
+            target_mismatches.append("field")
+        if q2_sheet != target_sheet:
+            target_mismatches.append("sheet_uuid")
+        if _norm_rel_path(q2_sch) != _norm_rel_path(target_sch):
+            target_mismatches.append("schematic_path")
+        if target_mismatches:
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID",
+                f"无法确认 {target_ref} 的原始说明。属性查询记录与批准目标不一致（差异项: {', '.join(target_mismatches)}），"
+                "本次尚未写入，请重新生成修改计划。",
+                details={"mismatched_fields": target_mismatches, "designator": target_ref},
+                exit_code=2,
+            )
+
+    # 5. 从当前实际工程重新解析器件与属性，核对全部对象身份（防位号/器件ID/属性ID/属性键同时造假或跨件挪用）。
+    live_comp = find_component(live_info["project_path"], q2_ref)
+    if live_comp["component_id"] != q2_comp_id:
+        raise BoardGuardError(
+            "QUERY_IDENTITY_MISMATCH" if is_plan_stage else "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"{stage_label}失败：器件 {q2_ref} 的查询编号（{q2_comp_id}）与工程实际器件编号（{live_comp['component_id']}）不一致，"
+            "本次尚未写入，请重新读取工程并生成修改计划。",
+            details={"designator": q2_ref, "recorded_component_id": q2_comp_id, "live_component_id": live_comp["component_id"]},
+            exit_code=2,
+        )
+    live_source_attr = get_component_attribute(live_info["project_path"], q2_comp_id, q2_field, probe=None)
     if (
-        fld != "Description"
-        or q2.get("value_source") != "easyeda_native_and_source"
-        or q2.get("source_has_value_key") is not True
-        or not isinstance(q2.get("source_value"), str)
-        or q2.get("source_value") != ""
-        or q2.get("native_field_present") is not True
-        or not isinstance(q2.get("native_value"), str)
-        or q2.get("native_value") != ""
-        or not isinstance(q2.get("current_value"), str)
-        or q2.get("current_value") != ""
+        live_source_attr["designator"] != q2_ref
+        or live_source_attr["attribute_id"] != q2_attr_id
+        or list(live_source_attr["attribute_key"]) != q2_attr_key
     ):
         raise BoardGuardError(
-            "EMPTY_VALUE_EVIDENCE_INVALID",
-            f"无法确认 {target_prefix}的原始说明。属性查询记录中的 current_value、source_value 与 native_value "
-            "未同时证实为严格空字符串或存在内部冲突，本次尚未写入，请重新生成修改计划。",
+            "QUERY_IDENTITY_MISMATCH" if is_plan_stage else "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"{stage_label}失败：器件 {q2_ref} 的属性查询记录与工程实际属性记录不一致，本次尚未写入，请重新读取工程并生成修改计划。",
             details={
-                "field": fld,
-                "value_source": q2.get("value_source"),
-                "source_has_value_key": q2.get("source_has_value_key"),
-                "source_value": q2.get("source_value"),
-                "native_field_present": q2.get("native_field_present"),
-                "native_value": q2.get("native_value"),
-                "current_value": q2.get("current_value"),
+                "designator": q2_ref,
+                "recorded_attribute_id": q2_attr_id,
+                "recorded_attribute_key": q2_attr_key,
+                "live_attribute_id": live_source_attr["attribute_id"],
+                "live_attribute_key": live_source_attr["attribute_key"],
             },
             exit_code=2,
         )
+    if live_source_attr["source_has_value_key"] is not True:
+        raise BoardGuardError(
+            "MISSING_ATTRIBUTE_VALUE_KEY",
+            f"器件 {q2_ref} 的 {q2_field} 源属性记录缺少 value 键，不支持生成可执行修改计划，本次尚未写入，请先检查工程属性结构。",
+            details={"designator": q2_ref, "field": q2_field, "source_has_value_key": False},
+        )
 
+    # 校验基线清单指纹（若查询记录中携带 baseline_manifest_sha256 则必须匹配当前工程基线）。
     current_manifest_sha = canonical_sha256(current_manifest)
-    if q2.get("baseline_manifest_sha256") != current_manifest_sha:
+    if "baseline_manifest_sha256" in q2 and q2.get("baseline_manifest_sha256") != current_manifest_sha:
         raise BoardGuardError(
             "EMPTY_VALUE_EVIDENCE_INVALID",
-            f"无法确认 {target_prefix}的原始说明。属性查询记录与当前原工程基线指纹不一致，本次尚未写入，请重新生成修改计划。",
+            f"无法确认 {q2_ref} 的原始说明。属性查询记录与当前原工程基线指纹不一致，本次尚未写入，请重新生成修改计划。",
             details={
                 "expected_manifest_sha256": current_manifest_sha,
                 "actual_manifest_sha256": q2.get("baseline_manifest_sha256"),
@@ -241,49 +576,147 @@ def _verify_initial_fill_native_evidence(task_root, task, approved_target, curre
             exit_code=2,
         )
 
-    # 严格要求原生读回证据文件存在且通过顶层 CLI 信封、文档类型、页面 UUID、网表结构与目标值全量核验。
-    probe_file = task_root / "evidence" / "baseline-probe" / "baseline-schematic.json"
-    if not probe_file.is_file():
-        raise BoardGuardError(
-            "EMPTY_VALUE_EVIDENCE_INVALID",
-            f"无法确认 {ref} 的原始说明。嘉立创读取记录缺失，本次尚未写入，请重新生成修改计划。",
-            details={"probe_file": str(probe_file), "designator": ref, "field": fld},
-            exit_code=2,
-        )
-
-    # 先执行完整语义与结构核验以给出精准诊断，再核对原生证据字节指纹防止隐蔽替换。
-    _, _, parts = validate_schematic_probe_file(
-        probe_file,
-        expected_sheet_uuid=expected_sheet,
-        designator=ref,
-        field=fld,
+    # 6. 依据真实工程源状态与证据存在性决定是否必须校验原生读回，绝不以未经校验的 current_value 绕过核验。
+    requires_native_probe = (
+        live_source_attr["source_value"] in (None, "")
+        or q2.get("value_source") == "easyeda_native_and_source"
+        or q2.get("native_probe_sha256") is not None
+        or q2.get("native_probe_file") is not None
+        or (approved_target is not None and (
+            approved_target.get("current_value") == ""
+            or approved_target.get("value_source") == "easyeda_native_and_source"
+            or approved_target.get("native_probe_sha256") is not None
+        ))
+        or probe_file.is_file()
     )
-    native_val = parts[ref]["fields"][fld]
-    if not isinstance(native_val, str) or native_val != "":
+
+    if requires_native_probe:
+        if not probe_file.is_file():
+            # 区分「确实未走原生查询（仅源码读取）」与「本应存在但缺失的原生证据」。
+            if (
+                is_plan_stage
+                and q2.get("value_source") != "easyeda_native_and_source"
+                and q2.get("native_probe_sha256") is None
+                and q2.get("native_probe_file") is None
+            ):
+                if live_source_attr["source_value"] is None and q2.get("current_value") is None:
+                    raise BoardGuardError(
+                        "NULL_CURRENT_VALUE",
+                        f"器件 {q2_ref} 的 {q2_field} 当前值为空对象（None/null），不能当作已证实的空字符串执行首次填写",
+                        details={"current_value": None, "source_value": None},
+                    )
+                if live_source_attr["source_value"] == "" and q2.get("current_value") == "":
+                    raise BoardGuardError(
+                        "MISSING_NATIVE_EMPTY_EVIDENCE",
+                        f"器件 {q2_ref} 的 {q2_field} 缺少嘉立创原生读回核对证据，禁止仅凭源文件执行首次填写",
+                        details={"value_source": q2.get("value_source"), "current_value": ""},
+                        exit_code=2,
+                    )
+                raise BoardGuardError(
+                    "QUERY_VALUE_CONFLICT",
+                    f"器件 {q2_ref} 的属性查询记录与工程实际源值不一致且缺少嘉立创原生读取记录，本次尚未写入，请重新读取工程并生成修改计划。",
+                    details={"source_value": live_source_attr["source_value"], "current_value": q2.get("current_value")},
+                    exit_code=2,
+                )
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID",
+                f"无法确认 {q2_ref} 的原始说明。嘉立创读取记录缺失，本次尚未写入，请重新生成修改计划。",
+                details={"probe_file": str(probe_file), "designator": q2_ref, "field": q2_field},
+                exit_code=2,
+            )
+
+        # 先校验原生响应文件的完整协议、文档类型、页面 UUID、网表结构与目标字段，再重算真实属性状态。
+        probe_payload, _, _ = validate_schematic_probe_file(
+            probe_file,
+            expected_sheet_uuid=live_info["sheet_uuid"],
+            designator=q2_ref,
+            field=q2_field,
+        )
+        live_attr = get_component_attribute(live_info["project_path"], q2_comp_id, q2_field, probe=probe_payload)
+
+        # 核对新任务绑定的原生证据字节指纹，防止删除或替换证据文件。
+        actual_probe_sha = sha256(probe_file.read_bytes()).hexdigest()
+        recorded_q2_probe_sha = q2.get("native_probe_sha256")
+        recorded_plan_probe_sha = approved_target.get("native_probe_sha256") if approved_target is not None else None
+        if q2.get("native_probe_file") is not None and (not isinstance(recorded_q2_probe_sha, str) or not recorded_q2_probe_sha.strip()):
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID",
+                f"无法确认 {q2_ref} 的原始说明。属性查询记录缺少绑定的嘉立创读取证据指纹（native_probe_sha256），本次尚未写入，请重新读取工程。",
+                details={"designator": q2_ref, "native_probe_file": q2.get("native_probe_file")},
+                exit_code=2,
+            )
+        if recorded_q2_probe_sha is not None and recorded_q2_probe_sha != actual_probe_sha:
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID",
+                f"无法确认 {q2_ref} 的原始说明。嘉立创读取记录指纹与查询时记录不一致，本次尚未写入，请重新生成修改计划。",
+                details={"expected_probe_sha256": recorded_q2_probe_sha, "actual_probe_sha256": actual_probe_sha},
+                exit_code=2,
+            )
+        if recorded_plan_probe_sha is not None and (
+            recorded_plan_probe_sha != actual_probe_sha or recorded_q2_probe_sha != recorded_plan_probe_sha
+        ):
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID",
+                f"无法确认 {q2_ref} 的原始说明。嘉立创读取记录与已批准计划绑定的证据指纹不一致，本次尚未写入，请重新生成修改计划。",
+                details={
+                    "expected_probe_sha256": recorded_plan_probe_sha,
+                    "q2_probe_sha256": recorded_q2_probe_sha,
+                    "actual_probe_sha256": actual_probe_sha,
+                },
+                exit_code=2,
+            )
+    else:
+        live_attr = live_source_attr
+
+    # 7. 将 02_get_attribute.json 中全部重复保存的值字段与实时可信状态逐项比对（禁止静默纠正冲突值）。
+    value_mismatches = []
+    if q2.get("value_source") != live_attr["value_source"]:
+        value_mismatches.append("value_source")
+    if q2.get("source_has_value_key") is not live_attr["source_has_value_key"]:
+        value_mismatches.append("source_has_value_key")
+    if q2.get("source_value") != live_attr["source_value"] or type(q2.get("source_value")) is not type(live_attr["source_value"]):
+        value_mismatches.append("source_value")
+    if requires_native_probe:
+        if q2.get("native_field_present") is not True:
+            value_mismatches.append("native_field_present")
+        if q2.get("native_value") != live_attr["native_value"] or type(q2.get("native_value")) is not type(live_attr["native_value"]):
+            value_mismatches.append("native_value")
+    if q2.get("current_value") != live_attr["current_value"] or type(q2.get("current_value")) is not type(live_attr["current_value"]):
+        value_mismatches.append("current_value")
+
+    if value_mismatches:
+        conflict_code = "EMPTY_VALUE_EVIDENCE_INVALID" if (live_attr["current_value"] == "" or not is_plan_stage) else "QUERY_VALUE_CONFLICT"
         raise BoardGuardError(
-            "EMPTY_VALUE_EVIDENCE_INVALID",
-            f"无法确认 {ref} 的原始说明。嘉立创原生网表中的 {ref}.{fld} 不是严格空字符串，本次尚未写入，请重新生成修改计划。",
-            details={"designator": ref, "field": fld, "native_value": native_val},
+            conflict_code,
+            f"无法确认 {q2_ref} 的原始说明。属性查询记录与工程及嘉立创实际读回存在冲突（差异项: {', '.join(value_mismatches)}），"
+            "本次尚未写入，请重新读取工程并生成修改计划。",
+            details={
+                "designator": q2_ref,
+                "mismatched_fields": value_mismatches,
+                "live_source_value": live_attr["source_value"],
+                "live_native_value": live_attr["native_value"],
+                "live_current_value": live_attr["current_value"],
+                "recorded_current_value": q2.get("current_value"),
+            },
             exit_code=2,
         )
 
-    actual_probe_sha = sha256(probe_file.read_bytes()).hexdigest()
-    recorded_q2_probe_sha = q2.get("native_probe_sha256")
-    recorded_plan_probe_sha = approved_target.get("native_probe_sha256")
-    if recorded_q2_probe_sha is not None and recorded_q2_probe_sha != actual_probe_sha:
+    # 首次填写时，进一步确保基线指纹字段必然存在且已绑定，且批准目标（若有）的原值与可信真实原值一致。
+    if live_attr["current_value"] == "" and q2.get("baseline_manifest_sha256") != current_manifest_sha:
         raise BoardGuardError(
             "EMPTY_VALUE_EVIDENCE_INVALID",
-            f"无法确认 {ref} 的原始说明。嘉立创读取记录指纹与查询时记录不一致，本次尚未写入，请重新生成修改计划。",
-            details={"expected_probe_sha256": recorded_q2_probe_sha, "actual_probe_sha256": actual_probe_sha},
+            f"无法确认 {q2_ref} 的原始说明。属性查询记录缺少或未匹配当前原工程基线指纹，本次尚未写入，请重新生成修改计划。",
             exit_code=2,
         )
-    if recorded_plan_probe_sha is not None and recorded_plan_probe_sha != actual_probe_sha:
-        raise BoardGuardError(
-            "EMPTY_VALUE_EVIDENCE_INVALID",
-            f"无法确认 {ref} 的原始说明。嘉立创读取记录与已批准计划绑定的证据指纹不一致，本次尚未写入，请重新生成修改计划。",
-            details={"expected_probe_sha256": recorded_plan_probe_sha, "actual_probe_sha256": actual_probe_sha},
-            exit_code=2,
-        )
+    if approved_target is not None:
+        if approved_target.get("current_value") != live_attr["current_value"] or type(approved_target.get("current_value")) is not type(live_attr["current_value"]):
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID" if live_attr["current_value"] == "" else "QUERY_VALUE_CONFLICT",
+                f"无法确认 {q2_ref} 的原始说明。已批准计划中的原值与当前工程实际原值不一致，本次尚未写入，请重新生成修改计划。",
+                details={"approved_current_value": approved_target.get("current_value"), "live_current_value": live_attr["current_value"]},
+                exit_code=2,
+            )
+    return live_attr
 
 
 def _assert_original_unchanged(task):
@@ -352,6 +785,7 @@ def find_component_step(task_dir, designator):
     """步骤 1（只读查询）：按位号查找原理图器件并留存工具调用记录。"""
     task_root, task = _load_task(task_dir)
     args_record = {"designator": designator}
+    _invalidate_executable_plan_artifacts(task_root, reason="re_find_component")
     try:
         _assert_original_unchanged(task)
         result = find_component(task["project_path"], designator)
@@ -383,6 +817,7 @@ def get_attribute_step(task_dir, component_id, field, cli=None, use_eda_probe=Tr
     """步骤 2（只读查询）：根据器件 ID 查询目标属性和当前值，并与嘉立创原生网表核对。"""
     task_root, task = _load_task(task_dir)
     args_record = {"component_id": component_id, "field": field, "use_eda_probe": use_eda_probe}
+    _invalidate_executable_plan_artifacts(task_root, reason="re_get_attribute")
     q1_path = task_root / "01_find_component.json"
     try:
         if not q1_path.is_file():
@@ -507,6 +942,9 @@ def create_plan_step(task_dir, new_value=None, operation="update_schematic_descr
     if (task_root / "05_execution.json").is_file():
         raise BoardGuardError("ALREADY_EXECUTED", "该任务已执行写入，请初始化新任务重新规划")
 
+    # 重新规划前立即归档旧的可执行计划/确认/契约，避免本次规划失败后残留旧可执行状态。
+    _invalidate_executable_plan_artifacts(task_root, reason="re_create_plan")
+
     q1_path = task_root / "01_find_component.json"
     q2_path = task_root / "02_get_attribute.json"
     try:
@@ -517,6 +955,16 @@ def create_plan_step(task_dir, new_value=None, operation="update_schematic_descr
         baseline_manifest = _assert_original_unchanged(task)
         q1 = _read_json_dict(q1_path, error_code="INVALID_QUERY_EVIDENCE", role_label="器件查找记录", exit_code=2)
         q2 = _read_json_dict(q2_path, error_code="INVALID_QUERY_EVIDENCE", role_label="属性查询记录", exit_code=2)
+        # 在构建计划和选择分支前，先基于真实工程与有效原生证据复核对象身份、必要字段及真实原值。
+        _verify_task_attribute_evidence(
+            task_root,
+            task,
+            baseline_manifest,
+            stage="plan",
+            operation=operation,
+            q1=q1,
+            q2=q2,
+        )
         plan = build_plan(
             user_task=task["user_task"],
             baseline_manifest=baseline_manifest,
@@ -526,17 +974,9 @@ def create_plan_step(task_dir, new_value=None, operation="update_schematic_descr
             operation=operation,
             append_text=append_text,
         )
-        if plan["target"].get("current_value") == "":
-            _verify_initial_fill_native_evidence(task_root, task, plan["target"], baseline_manifest)
     except BoardGuardError as exc:
         _append_tool_call(task_root, "create-plan", args_record, ok=False, error=exc.to_dict())
         raise
-
-    # 若重新生成计划，清除旧的确认与契约文件，强制用户重新确认最新计划。
-    for stale in ("04_confirmation.json", "04_contract.json"):
-        stale_path = task_root / stale
-        if stale_path.is_file():
-            stale_path.unlink()
 
     write_json(task_root / "03_plan.json", plan)
     call_summary = {
@@ -582,14 +1022,20 @@ def confirm_plan_step(task_dir, confirmed_by, note="", expected_plan_sha256=None
             raise BoardGuardError("MISSING_PLAN", "尚未生成修改计划（缺少 03_plan.json）")
         plan = _read_json_dict(plan_path, error_code="PLAN_TAMPERED", role_label="修改计划文件", exit_code=2)
         current_manifest = compute_manifest(task["project_path"])
-        if isinstance(plan.get("target"), dict) and plan["target"].get("current_value") == "":
-            _verify_initial_fill_native_evidence(task_root, task, plan["target"], current_manifest)
         contract, confirmation = freeze_contract(
             plan=plan,
             current_baseline_manifest=current_manifest,
             confirmed_by=confirmed_by,
             note=note,
             expected_plan_sha256=expected_plan_sha256,
+        )
+        _verify_task_attribute_evidence(
+            task_root,
+            task,
+            current_manifest,
+            stage="confirm",
+            operation=plan["operation"],
+            approved_target=plan["target"],
         )
     except BoardGuardError as exc:
         _append_tool_call(task_root, "confirm-plan", args_record, ok=False, error=exc.to_dict())
@@ -646,8 +1092,14 @@ def execute_and_verify_step(task_dir, cli=None):
         _, verified_contract_sha = verify_frozen_contract(plan, confirmation, contract, current_manifest)
         approved_operation = plan["operation"]
         approved_target = plan["target"]
-        if approved_target.get("current_value") == "":
-            _verify_initial_fill_native_evidence(task_root, task, approved_target, current_manifest)
+        _verify_task_attribute_evidence(
+            task_root,
+            task,
+            current_manifest,
+            stage="execute",
+            operation=approved_operation,
+            approved_target=approved_target,
+        )
         resolved_cli = resolve_cli(cli or task.get("cli"))
     except BoardGuardError as exc:
         _append_tool_call(task_root, "execute-and-verify", args_record, ok=False, error=exc.to_dict())

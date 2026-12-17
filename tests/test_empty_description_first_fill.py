@@ -1383,6 +1383,293 @@ class EmptyDescriptionFirstFillTests(unittest.TestCase):
             self.assertIn("netlist", str(nl_ctx.exception))
             self.assertNotIn("not subscriptable", str(nl_ctx.exception))
 
+    # ------------------------------------------------------------------
+    # P1/P2/P3 专项回归（8.1）：同一异常在生成计划前、确认前、执行前三个阶段逐项拦截
+    # ------------------------------------------------------------------
+    def test_p1_p2_p3_staged_conflicts_blocked_at_plan_confirm_and_execute(self):
+        def _build_task_up_to_stage(tmp_dir: Path, stage: str, *, r2_source_val="", r2_native_val=""):
+            project = _create_project(tmp_dir / "proj", r2_desc_value=r2_source_val)
+            task_dir = tmp_dir / "task"
+            sentinel, _ = _make_verified_cli_sentinel(tmp_dir)
+            init_task(project, "修改 R2 说明", model_id="staged-test", task_dir=task_dir, cli=str(sentinel))
+            q1 = find_component_step(task_dir, "R2")["result"]
+            with mock.patch("boardguard.workflow.session.read_schematic_probe", return_value=_make_probe(r2_desc=r2_native_val)):
+                get_attribute_step(task_dir, q1["component_id"], "Description", use_eda_probe=True)
+            if stage in ("confirm", "execute"):
+                plan = create_plan_step(task_dir, append_text=" [备注]")["plan"]
+            if stage == "execute":
+                confirm_plan_step(task_dir, confirmed_by="staged_unit_test", expected_plan_sha256=plan["plan_sha256"])
+            return project, task_dir, sentinel
+
+        def _mut_q2(td: Path, fn):
+            q2_path = td / "02_get_attribute.json"
+            data = json.loads(q2_path.read_text(encoding="utf-8"))
+            fn(data)
+            q2_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        def _mut_probe(td: Path, fn):
+            probe_path = td / "evidence" / "baseline-probe" / "baseline-schematic.json"
+            data = json.loads(probe_path.read_text(encoding="utf-8"))
+            fn(data)
+            probe_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        staged_anomalies = [
+            ("empty_current_conflict", "", "", lambda td: _mut_q2(td, lambda d: d.__setitem__("current_value", "不应出现的原文"))),
+            ("nonempty_current_conflict_empty", "已有说明", "已有说明", lambda td: _mut_q2(td, lambda d: d.__setitem__("current_value", ""))),
+            ("nonempty_current_conflict_other", "已有说明", "已有说明", lambda td: _mut_q2(td, lambda d: d.__setitem__("current_value", "伪造原文"))),
+            ("missing_q2", "", "", lambda td: (td / "02_get_attribute.json").unlink()),
+            ("missing_probe", "", "", lambda td: (td / "evidence" / "baseline-probe" / "baseline-schematic.json").unlink()),
+            ("probe_ok_false", "", "", lambda td: _mut_probe(td, lambda d: d.__setitem__("ok", False))),
+            (
+                "failed_exit",
+                "",
+                "",
+                lambda td: (td / "evidence" / "baseline-probe" / "baseline-schematic.exit.txt").write_text("1\n", encoding="utf-8"),
+            ),
+            ("wrong_sheet", "", "", lambda td: _mut_probe(td, lambda d: d["value"]["document"].__setitem__("uuid", "other-sheet"))),
+            ("null_netlist", "", "", lambda td: _mut_probe(td, lambda d: d["value"].__setitem__("netlist", None))),
+            ("attribute_id_conflict", "", "", lambda td: _mut_q2(td, lambda d: d.__setitem__("attribute_id", "wrong-attr-id"))),
+            ("attribute_key_conflict", "", "", lambda td: _mut_q2(td, lambda d: d.__setitem__("attribute_key", ["ATTR", "wrong-attr-id"]))),
+            ("changed_probe_fingerprint", "", "", lambda td: _mut_probe(td, lambda d: d.__setitem__("durationMs", 99999))),
+            ("deleted_probe_sha_in_q2", "", "", lambda td: _mut_q2(td, lambda d: d.pop("native_probe_sha256", None))),
+        ]
+
+        expected_log_step = {"plan": "create-plan", "confirm": "confirm-plan", "execute": "execute-and-verify"}
+
+        # 正例对照：三个阶段在无异常时均可正常通过并抵达写入器与原生修改替身
+        for stage in ("plan", "confirm", "execute"):
+            with self.subTest(control_stage=stage), TemporaryDirectory(prefix=f"BoardGuard-ctrl-{stage}-") as tmp:
+                tmp_dir = Path(tmp)
+                project, task_dir, sentinel = _build_task_up_to_stage(tmp_dir, stage)
+                orig_hashes = compute_manifest(project)
+                with (
+                    mock.patch("boardguard.workflow.session.query_doctor", return_value={}),
+                    mock.patch("boardguard.workflow.session.execute_whitelisted_edit", wraps=execute_whitelisted_edit) as writer_spy,
+                    mock.patch(
+                        "boardguard.adapters.easyeda.native_modify_attribute",
+                        side_effect=RuntimeError("control_native_reached"),
+                    ) as native_spy,
+                ):
+                    if stage == "plan":
+                        plan = create_plan_step(task_dir, append_text=" [备注]")["plan"]
+                        self.assertEqual(plan["target"]["current_value"], "")
+                        self.assertEqual(plan["target"]["new_value"], " [备注]")
+                    if stage != "execute":
+                        confirm_plan_step(task_dir, confirmed_by="staged_unit_test")
+                    with self.assertRaises(BoardGuardError) as ctx:
+                        execute_and_verify_step(task_dir, cli=str(sentinel))
+                self.assertEqual(ctx.exception.code, "EDA_WRITE_FAILED")
+                self.assertEqual(writer_spy.call_count, 1)
+                self.assertEqual(native_spy.call_count, 1)
+                self.assertEqual(compute_manifest(project), orig_hashes)
+
+        # 异常案例 × 三阶段：必须在各自注入阶段提前拦截，writer=0, native=0，且写入审计日志
+        for stage in ("plan", "confirm", "execute"):
+            for label, src_v, nat_v, mutate_fn in staged_anomalies:
+                with self.subTest(stage=stage, case=label), TemporaryDirectory(prefix=f"BoardGuard-{stage}-{label}-") as tmp:
+                    tmp_dir = Path(tmp)
+                    project, task_dir, sentinel = _build_task_up_to_stage(
+                        tmp_dir, stage, r2_source_val=src_v, r2_native_val=nat_v
+                    )
+                    orig_hashes = compute_manifest(project)
+                    mutate_fn(task_dir)
+                    with (
+                        mock.patch("boardguard.workflow.session.query_doctor", return_value={}),
+                        mock.patch("boardguard.workflow.session.execute_whitelisted_edit", wraps=execute_whitelisted_edit) as writer_spy,
+                        mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_spy,
+                    ):
+                        with self.assertRaises(BoardGuardError) as ctx:
+                            if stage == "plan":
+                                create_plan_step(task_dir, append_text=" [备注]")
+                            elif stage == "confirm":
+                                confirm_plan_step(task_dir, confirmed_by="staged_unit_test")
+                            else:
+                                execute_and_verify_step(task_dir, cli=str(sentinel))
+                    self.assertTrue(ctx.exception.message.strip())
+                    self.assertEqual(writer_spy.call_count, 0)
+                    self.assertEqual(native_spy.call_count, 0)
+                    if stage == "plan":
+                        self.assertFalse((task_dir / "03_plan.json").exists())
+                    if stage in ("plan", "confirm"):
+                        self.assertFalse((task_dir / "04_confirmation.json").exists())
+                        self.assertFalse((task_dir / "04_contract.json").exists())
+                    self.assertFalse((task_dir / "05_baseline_snapshot").exists())
+                    self.assertFalse((task_dir / "05_candidate_copy").exists())
+                    self.assertFalse((task_dir / "05_execution.json").exists())
+                    self.assertEqual(compute_manifest(project), orig_hashes)
+                    logs = json.loads((task_dir / "tool_calls.json").read_text(encoding="utf-8"))
+                    self.assertFalse(logs[-1]["ok"])
+                    self.assertEqual(logs[-1]["step"], expected_log_step[stage])
+                    self.assertEqual(logs[-1]["error"]["error_code"], ctx.exception.code)
+
+    # ------------------------------------------------------------------
+    # P2/P3 专项回归（8.2 & 6.3）：追加与替换双模式下的缺失字段、对象身份冲突与直接执行器防护
+    # ------------------------------------------------------------------
+    def test_p2_p3_append_and_replace_identity_missing_fields_and_direct_executor(self):
+        def _prepare_pre_plan(tmp_dir: Path, *, r2_src="", r2_nat=""):
+            project = _create_project(tmp_dir / "proj", r2_desc_value=r2_src)
+            task_dir = tmp_dir / "task"
+            init_task(project, "修改 R2 说明", model_id="mode-test", task_dir=task_dir, cli=sys.executable)
+            q1 = find_component_step(task_dir, "R2")["result"]
+            with mock.patch("boardguard.workflow.session.read_schematic_probe", return_value=_make_probe(r2_desc=r2_nat)):
+                get_attribute_step(task_dir, q1["component_id"], "Description", use_eda_probe=True)
+            return project, task_dir
+
+        def _edit_q2(td: Path, fn):
+            p = td / "02_get_attribute.json"
+            d = json.loads(p.read_text(encoding="utf-8"))
+            fn(d)
+            p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+        def _edit_q1(td: Path, fn):
+            p = td / "01_find_component.json"
+            d = json.loads(p.read_text(encoding="utf-8"))
+            fn(d)
+            p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+        identity_and_missing_cases = [
+            ("current_conflict_nonempty", lambda td, _: _edit_q2(td, lambda d: d.__setitem__("current_value", "错误旧说明"))),
+            ("current_conflict_null", lambda td, _: _edit_q2(td, lambda d: d.__setitem__("current_value", None))),
+            ("missing_current_value", lambda td, _: _edit_q2(td, lambda d: d.pop("current_value", None))),
+            ("attribute_id_conflict", lambda td, _: _edit_q2(td, lambda d: d.__setitem__("attribute_id", "other-attr"))),
+            ("attribute_key_id_conflict", lambda td, _: _edit_q2(td, lambda d: d.__setitem__("attribute_key", ["ATTR", "other-attr"]))),
+            ("attribute_key_bad_type", lambda td, _: _edit_q2(td, lambda d: d.__setitem__("attribute_key", ["COMPONENT", "attr-r2-desc"]))),
+            ("attribute_key_bad_len", lambda td, _: _edit_q2(td, lambda d: d.__setitem__("attribute_key", ["ATTR"]))),
+            (
+                "both_attr_id_and_key_fake",
+                lambda td, _: _edit_q2(td, lambda d: d.update({"attribute_id": "fake-attr", "attribute_key": ["ATTR", "fake-attr"]})),
+            ),
+            (
+                "both_attr_id_and_key_from_r1",
+                lambda td, _: _edit_q2(td, lambda d: d.update({"attribute_id": "attr-r1-desc", "attribute_key": ["ATTR", "attr-r1-desc"]})),
+            ),
+            ("q1_r2_but_q2_r1_designator", lambda td, _: _edit_q2(td, lambda d: d.__setitem__("designator", "R1"))),
+            ("same_ref_wrong_comp_id", lambda td, _: (_edit_q1(td, lambda d: d.__setitem__("component_id", "comp-r1")), _edit_q2(td, lambda d: d.__setitem__("component_id", "comp-r1")))),
+            ("q2_other_project_path", lambda td, tmp: _edit_q2(td, lambda d: d.__setitem__("project_path", str(tmp / "other-proj")))),
+            ("missing_designator", lambda td, _: _edit_q2(td, lambda d: d.pop("designator", None))),
+            ("missing_sheet_uuid", lambda td, _: _edit_q2(td, lambda d: d.pop("sheet_uuid", None))),
+            ("missing_schematic_path", lambda td, _: _edit_q2(td, lambda d: d.pop("schematic_path", None))),
+            ("missing_index_path", lambda td, _: _edit_q2(td, lambda d: d.pop("index_path", None))),
+            ("missing_attribute_key", lambda td, _: _edit_q2(td, lambda d: d.pop("attribute_key", None))),
+            ("missing_attribute_id", lambda td, _: _edit_q2(td, lambda d: d.pop("attribute_id", None))),
+            ("missing_project_path", lambda td, _: _edit_q2(td, lambda d: d.pop("project_path", None))),
+            ("null_designator", lambda td, _: _edit_q2(td, lambda d: d.__setitem__("designator", None))),
+            ("blank_sheet_uuid", lambda td, _: _edit_q2(td, lambda d: d.__setitem__("sheet_uuid", "   "))),
+        ]
+
+        for mode in (EDIT_MODE_APPEND, EDIT_MODE_REPLACE):
+            plan_kwargs = {"append_text": "新备注"} if mode == EDIT_MODE_APPEND else {"new_value": "新替换说明"}
+            for label, mutator in identity_and_missing_cases:
+                with self.subTest(mode=mode, case=label), TemporaryDirectory(prefix=f"BoardGuard-p23-{mode}-{label}-") as tmp:
+                    tmp_dir = Path(tmp)
+                    project, task_dir = _prepare_pre_plan(tmp_dir)
+                    orig_hashes = compute_manifest(project)
+                    mutator(task_dir, tmp_dir)
+                    with (
+                        mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_mock,
+                        mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_mock,
+                    ):
+                        with self.assertRaises(BoardGuardError) as ctx:
+                            create_plan_step(task_dir, **plan_kwargs)
+                    self.assertNotIn("KeyError", ctx.exception.message)
+                    self.assertEqual(writer_mock.call_count, 0)
+                    self.assertEqual(native_mock.call_count, 0)
+                    self.assertFalse((task_dir / "03_plan.json").exists())
+                    self.assertFalse((task_dir / "04_confirmation.json").exists())
+                    self.assertFalse((task_dir / "04_contract.json").exists())
+                    self.assertFalse((task_dir / "05_candidate_copy").exists())
+                    self.assertEqual(compute_manifest(project), orig_hashes)
+                    logs = json.loads((task_dir / "tool_calls.json").read_text(encoding="utf-8"))
+                    self.assertFalse(logs[-1]["ok"])
+                    self.assertEqual(logs[-1]["step"], "create-plan")
+                    self.assertEqual(logs[-1]["error"]["error_code"], ctx.exception.code)
+
+            # 合法库继承值在追加和替换模式均正常，且继承值冲突被拦截；Windows 反斜杠相对路径规范化不误报
+            for src_val in ("", None):
+                with self.subTest(mode=mode, inherited_src=src_val), TemporaryDirectory(prefix="BoardGuard-inh-mode-") as tmp:
+                    tmp_dir = Path(tmp)
+                    project, task_dir = _prepare_pre_plan(tmp_dir, r2_src=src_val, r2_nat="库继承说明")
+                    # 模拟 Windows 反斜杠相对路径差异应合法规范化通过
+                    _edit_q2(task_dir, lambda d: d.__setitem__("schematic_path", d["schematic_path"].replace("/", "\\")))
+                    plan = create_plan_step(task_dir, **plan_kwargs)["plan"]
+                    self.assertEqual(plan["target"]["current_value"], "库继承说明")
+                    # 改为冲突原值则必须拒绝，并清理旧可执行计划
+                    _edit_q2(task_dir, lambda d: d.__setitem__("current_value", "冲突非空值"))
+                    with self.assertRaises(BoardGuardError) as ctx:
+                        create_plan_step(task_dir, **plan_kwargs)
+                    self.assertEqual(ctx.exception.code, "QUERY_VALUE_CONFLICT")
+                    self.assertFalse((task_dir / "03_plan.json").exists())
+
+        # 直接调用受限执行器：attribute_id 与 attribute_key 冲突 / 缺字段必须拒绝且 native=0
+        with TemporaryDirectory(prefix="BoardGuard-direct-p2-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_project(tmp_dir / "proj", r2_desc_value="")
+            base_target = {
+                "designator": "R2",
+                "component_id": "comp-r2",
+                "sheet_uuid": "sheet-uuid-0001",
+                "schematic_path": "sch/Schematic1/P1.esch2",
+                "field": "Description",
+                "attribute_key": ["ATTR", "attr-r2-desc"],
+                "attribute_id": "attr-r2-desc",
+                "current_value": "",
+                "new_value": "首填说明",
+                "value_source": "easyeda_native_and_source",
+            }
+            for label, bad_target in (
+                ("attr_id_conflict", {**base_target, "attribute_id": "anotherAttribute"}),
+                ("missing_attr_id", {k: v for k, v in base_target.items() if k != "attribute_id"}),
+                ("missing_attr_key", {k: v for k, v in base_target.items() if k != "attribute_key"}),
+                ("wrong_sch_path", {**base_target, "schematic_path": "sch/Schematic1/Other.esch2"}),
+            ):
+                with self.subTest(direct_case=label):
+                    with mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_mock:
+                        with self.assertRaises(BoardGuardError) as ctx:
+                            execute_whitelisted_edit(
+                                sys.executable,
+                                project,
+                                "update_schematic_description",
+                                bad_target,
+                                tmp_dir / f"ev-{label}",
+                            )
+                    self.assertEqual(ctx.exception.code, "PLAN_TARGET_MISMATCH")
+                    self.assertEqual(native_mock.call_count, 0)
+
+    # ------------------------------------------------------------------
+    # 7.3 专项回归：可复用任务重新规划或重查失败后，不得沿用旧计划/旧确认/旧契约继续执行
+    # ------------------------------------------------------------------
+    def test_failed_replan_invalidates_stale_plan_confirmation_and_contract_preserving_history(self):
+        with TemporaryDirectory(prefix="BoardGuard-stale-replan-") as tmp:
+            tmp_dir = Path(tmp)
+            project, task_dir, sentinel, flag, _, _, plan, _ = _prepare_confirmed_empty_task(tmp_dir)
+            self.assertTrue((task_dir / "03_plan.json").is_file())
+            self.assertTrue((task_dir / "04_confirmation.json").is_file())
+            self.assertTrue((task_dir / "04_contract.json").is_file())
+
+            # 篡改 02_get_attribute.json 后重新规划 -> 失败，且旧计划/确认/契约被归档并移出可执行位置
+            q2_path = task_dir / "02_get_attribute.json"
+            q2_data = json.loads(q2_path.read_text(encoding="utf-8"))
+            q2_data["current_value"] = "冲突旧值"
+            q2_path.write_text(json.dumps(q2_data, ensure_ascii=False), encoding="utf-8")
+
+            with self.assertRaises(BoardGuardError) as ctx:
+                create_plan_step(task_dir, append_text="第二次尝试")
+            self.assertEqual(ctx.exception.code, "EMPTY_VALUE_EVIDENCE_INVALID")
+            self.assertFalse((task_dir / "03_plan.json").exists())
+            self.assertFalse((task_dir / "04_confirmation.json").exists())
+            self.assertFalse((task_dir / "04_contract.json").exists())
+            # 历史归档已保留旧文件供审计追溯
+            archived = list((task_dir / "superseded_history").glob("*"))
+            self.assertEqual(len(archived), 3)
+
+            # 尝试继续执行旧任务 -> 必须拦截（缺少计划），不得调用写入器
+            with mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_mock:
+                with self.assertRaises(BoardGuardError) as exec_ctx:
+                    execute_and_verify_step(task_dir, cli=str(sentinel))
+            self.assertEqual(exec_ctx.exception.code, "MISSING_PLAN")
+            self.assertFalse(flag.exists())
+            self.assertEqual(native_mock.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

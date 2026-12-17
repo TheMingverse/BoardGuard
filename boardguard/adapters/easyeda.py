@@ -179,10 +179,32 @@ def execute_whitelisted_edit(cli, candidate_copy, operation, target, evidence_di
             "UNSUPPORTED_WRITE_FIELD",
             f"受限执行器拒绝字段 {field}；操作 {operation} 仅允许 {expected_field}",
         )
+    for req_key in ("designator", "component_id", "sheet_uuid", "attribute_id"):
+        val = target.get(req_key)
+        if not isinstance(val, str) or not val.strip():
+            raise BoardGuardError(
+                "PLAN_TARGET_MISMATCH",
+                f"冻结计划目标缺少或包含无效字段 {req_key}，本次尚未写入。",
+                details={"invalid_field": req_key},
+            )
+    target_attr_key = target.get("attribute_key")
+    if (
+        not isinstance(target_attr_key, (list, tuple))
+        or len(target_attr_key) != 2
+        or target_attr_key[0] != "ATTR"
+        or target_attr_key[1] != target["attribute_id"]
+    ):
+        raise BoardGuardError(
+            "PLAN_TARGET_MISMATCH",
+            f"目标器件 {target['designator']} 的属性编号（attribute_id={target['attribute_id']}）与属性记录编号（attribute_key={target_attr_key!r}）不一致，本次尚未写入。",
+            details={"attribute_id": target["attribute_id"], "attribute_key": target_attr_key},
+        )
+    if "current_value" not in target or "new_value" not in target:
+        raise BoardGuardError("PLAN_TARGET_MISMATCH", "冻结计划目标缺少原值或目标新值，本次尚未写入。")
 
     copy_root = Path(candidate_copy).resolve()
     try:
-        _, _, live_sheet_uuid = source(copy_root, "schematic")
+        live_sch_path, _, live_sheet_uuid = source(copy_root, "schematic")
         _, _, live_attr_key, live_body = resolve_attribute(copy_root, target["designator"], field, role="候选副本")
     except (ValueError, KeyError, OSError) as exc:
         raise BoardGuardError(
@@ -197,11 +219,23 @@ def execute_whitelisted_edit(cli, candidate_copy, operation, target, evidence_di
             "副本原理图页 UUID 与冻结计划不匹配",
             details={"expected": target["sheet_uuid"], "actual": live_sheet_uuid},
         )
-    if list(live_attr_key) != list(target["attribute_key"]):
+    if isinstance(target.get("schematic_path"), str) and target["schematic_path"].strip():
+        live_rel_sch = live_sch_path.relative_to(copy_root).as_posix()
+        if target["schematic_path"].strip().replace("\\", "/") != live_rel_sch:
+            raise BoardGuardError(
+                "PLAN_TARGET_MISMATCH",
+                "副本原理图路径与冻结计划不匹配",
+                details={"expected": target["schematic_path"], "actual": live_rel_sch},
+            )
+    if list(live_attr_key) != list(target_attr_key) or live_attr_key[1] != target["attribute_id"]:
         raise BoardGuardError(
             "PLAN_TARGET_MISMATCH",
             "副本目标属性 ID 与冻结计划不匹配",
-            details={"expected": target["attribute_key"], "actual": list(live_attr_key)},
+            details={
+                "expected_key": list(target_attr_key),
+                "expected_id": target["attribute_id"],
+                "actual": list(live_attr_key),
+            },
         )
     if live_body.get("parentId") != target["component_id"]:
         raise BoardGuardError(

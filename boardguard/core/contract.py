@@ -43,6 +43,65 @@ def canonical_sha256(data):
     return sha256(canonical_json_bytes(data)).hexdigest()
 
 
+def _require_nonempty_str_field(mapping, key, *, role_label, error_code="INVALID_QUERY_EVIDENCE", designator=None):
+    """校验字典中的必要标识字段存在且为非空白字符串，防止后续下标访问触发裸 KeyError。"""
+    target_hint = f"器件 {designator} 的" if isinstance(designator, str) and designator.strip() else ""
+    if key not in mapping:
+        raise BoardGuardError(
+            error_code,
+            f"{role_label}缺少必要字段（{key}），当前无法确认{target_hint}修改对象，本次尚未写入，请重新读取工程。",
+            details={"missing_field": key, "role": role_label, "designator": designator},
+            exit_code=2,
+        )
+    value = mapping[key]
+    if not isinstance(value, str) or not value.strip():
+        raise BoardGuardError(
+            error_code,
+            f"{role_label}中的字段 {key} 无效，当前无法确认{target_hint}修改对象，本次尚未写入，请重新读取工程。",
+            details={"invalid_field": key, "value": value, "role": role_label, "designator": designator},
+            exit_code=2,
+        )
+    return value
+
+
+def _validate_attribute_key_and_id(mapping, *, role_label, designator=None, error_code="INVALID_QUERY_EVIDENCE"):
+    """校验 attribute_key（['ATTR', id]）与 attribute_id 均合法且指向同一属性编号。"""
+    attr_id = _require_nonempty_str_field(
+        mapping, "attribute_id", role_label=role_label, error_code=error_code, designator=designator
+    )
+    target_hint = f"器件 {designator} 的" if isinstance(designator, str) and designator.strip() else ""
+    if "attribute_key" not in mapping:
+        raise BoardGuardError(
+            error_code,
+            f"{role_label}缺少必要的目标编号（attribute_key），当前无法确认{target_hint}修改对象，本次尚未写入，请重新读取工程。",
+            details={"missing_field": "attribute_key", "role": role_label, "designator": designator},
+            exit_code=2,
+        )
+    attr_key = mapping["attribute_key"]
+    if (
+        not isinstance(attr_key, (list, tuple))
+        or len(attr_key) != 2
+        or attr_key[0] != "ATTR"
+        or not isinstance(attr_key[1], str)
+        or not attr_key[1].strip()
+    ):
+        raise BoardGuardError(
+            error_code,
+            f"{role_label}中的属性记录编号（attribute_key）格式无效，当前无法确认{target_hint}修改对象，本次尚未写入，请重新读取工程。",
+            details={"attribute_key": attr_key, "role": role_label, "designator": designator},
+            exit_code=2,
+        )
+    if attr_key[1] != attr_id:
+        raise BoardGuardError(
+            "QUERY_IDENTITY_MISMATCH",
+            f"{target_hint}属性编号（attribute_id={attr_id}）与属性记录编号（attribute_key={list(attr_key)}）不一致，"
+            "本次尚未写入，请重新读取工程并生成修改计划。",
+            details={"designator": designator, "attribute_id": attr_id, "attribute_key": list(attr_key)},
+            exit_code=2,
+        )
+    return attr_id, [attr_key[0], attr_key[1]]
+
+
 def _validate_confirmed_empty_description(query2_result, actual_field):
     """核验已有空白 Description 首次填写的全部前置证据：源文件与嘉立创原生读回均严格为 ""。"""
     designator = query2_result.get("designator")
@@ -126,6 +185,13 @@ def build_plan(
         )
 
     expected_field = OPERATION_WHITELIST[operation]["field"]
+    if "field" not in query2_result:
+        raise BoardGuardError(
+            "INVALID_QUERY_EVIDENCE",
+            "属性查询记录缺少必要字段（field），当前无法确认修改对象，本次尚未写入，请重新读取工程。",
+            details={"missing_field": "field"},
+            exit_code=2,
+        )
     actual_field = query2_result.get("field")
     if not isinstance(actual_field, str) or actual_field != expected_field or actual_field not in WHITELIST_FIELDS:
         raise BoardGuardError(
@@ -134,22 +200,69 @@ def build_plan(
             details={"operation": operation, "expected_field": expected_field, "actual_field": actual_field},
         )
 
-    if query1_result.get("component_id") != query2_result.get("component_id"):
+    q1_comp_id = query1_result.get("component_id")
+    q2_comp_id = query2_result.get("component_id")
+    if (
+        isinstance(q1_comp_id, str)
+        and q1_comp_id.strip()
+        and isinstance(q2_comp_id, str)
+        and q2_comp_id.strip()
+        and q1_comp_id != q2_comp_id
+    ):
         raise BoardGuardError(
             "QUERY_CHAIN_MISMATCH",
             "第二次属性查询的 component_id 与第一次器件查找结果不一致",
             details={
-                "find_component_id": query1_result.get("component_id"),
-                "get_attribute_component_id": query2_result.get("component_id"),
+                "find_component_id": q1_comp_id,
+                "get_attribute_component_id": q2_comp_id,
             },
         )
 
-    designator_hint = query2_result.get("designator")
+    designator_hint = query2_result.get("designator") if isinstance(query2_result.get("designator"), str) else None
+    component_id = _require_nonempty_str_field(
+        query2_result, "component_id", role_label="属性查询记录", designator=designator_hint
+    )
+    if not isinstance(q1_comp_id, str) or not q1_comp_id.strip():
+        raise BoardGuardError(
+            "INVALID_QUERY_EVIDENCE",
+            "器件查找记录缺少有效的器件编号（component_id），本次尚未写入，请重新读取工程。",
+            details={"missing_or_invalid_field": "component_id"},
+            exit_code=2,
+        )
+    if q1_comp_id != component_id:
+        raise BoardGuardError(
+            "QUERY_CHAIN_MISMATCH",
+            "第二次属性查询的 component_id 与第一次器件查找结果不一致",
+            details={"find_component_id": q1_comp_id, "get_attribute_component_id": component_id},
+        )
+
+    # 先校验全部必要身份字段及 attribute_key / attribute_id 一致性，避免后续访问抛出 KeyError。
+    designator = _require_nonempty_str_field(query2_result, "designator", role_label="属性查询记录")
+    sheet_uuid = _require_nonempty_str_field(query2_result, "sheet_uuid", role_label="属性查询记录", designator=designator)
+    schematic_path = _require_nonempty_str_field(
+        query2_result, "schematic_path", role_label="属性查询记录", designator=designator
+    )
+    index_path = _require_nonempty_str_field(query2_result, "index_path", role_label="属性查询记录", designator=designator)
+    project_path = _require_nonempty_str_field(
+        query2_result, "project_path", role_label="属性查询记录", designator=designator
+    )
+    attribute_id, attribute_key = _validate_attribute_key_and_id(
+        query2_result, role_label="属性查询记录", designator=designator
+    )
+    if "designator" in query1_result and query1_result.get("designator") != designator:
+        raise BoardGuardError(
+            "QUERY_IDENTITY_MISMATCH",
+            f"器件查找记录位号（{query1_result.get('designator')}）与属性查询记录位号（{designator}）不一致，"
+            "本次尚未写入，请重新读取工程并生成修改计划。",
+            details={"find_designator": query1_result.get("designator"), "attr_designator": designator},
+            exit_code=2,
+        )
+
     # 源记录完全缺少 value 键时（无论原生网表返回 ""、null 或非空库继承值），统一禁止生成可执行计划。
     if query2_result.get("source_has_value_key") is False:
         raise BoardGuardError(
             "MISSING_ATTRIBUTE_VALUE_KEY",
-            f"器件 {designator_hint} 的 {actual_field} 源属性记录缺少 value 键，不支持生成可执行修改计划，请先检查工程属性结构。",
+            f"器件 {designator} 的 {actual_field} 源属性记录缺少 value 键，不支持生成可执行修改计划，请先检查工程属性结构。",
             details={
                 "source_has_value_key": False,
                 "source_value": query2_result.get("source_value"),
@@ -157,19 +270,57 @@ def build_plan(
             },
         )
 
-    current_value = query2_result.get("current_value")
+    if "current_value" not in query2_result:
+        raise BoardGuardError(
+            "INVALID_QUERY_EVIDENCE",
+            f"器件 {designator} 的属性查询记录缺少当前说明值（current_value），本次尚未写入，请重新读取工程。",
+            details={"missing_field": "current_value", "designator": designator},
+            exit_code=2,
+        )
+
+    current_value = query2_result["current_value"]
+    # 在依赖 current_value 选择分支前，先检查查询记录内部 source_value / native_value / current_value 是否自洽。
+    if query2_result.get("value_source") == "easyeda_native_and_source":
+        src_val = query2_result.get("source_value")
+        nat_val = query2_result.get("native_value")
+        if src_val == "" and nat_val == "" and (not isinstance(current_value, str) or current_value != ""):
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID",
+                f"器件 {designator} 的属性查询记录存在原值冲突（源值与原生读回均为空字符串，但 current_value 为 {current_value!r}），"
+                "本次尚未写入，请重新读取工程并生成修改计划。",
+                details={"designator": designator, "source_value": src_val, "native_value": nat_val, "current_value": current_value},
+                exit_code=2,
+            )
+        if isinstance(nat_val, str) and nat_val.strip() and current_value != nat_val:
+            raise BoardGuardError(
+                "QUERY_VALUE_CONFLICT",
+                f"器件 {designator} 的属性查询记录存在原值冲突（原生读回值为 {nat_val!r}，但 current_value 为 {current_value!r}），"
+                "本次尚未写入，请重新读取工程并生成修改计划。",
+                details={"designator": designator, "source_value": src_val, "native_value": nat_val, "current_value": current_value},
+                exit_code=2,
+            )
+    elif "source_value" in query2_result and isinstance(query2_result.get("source_value"), str):
+        if current_value != query2_result["source_value"]:
+            raise BoardGuardError(
+                "QUERY_VALUE_CONFLICT",
+                f"器件 {designator} 的属性查询记录存在原值冲突（工程源值为 {query2_result['source_value']!r}，但 current_value 为 {current_value!r}），"
+                "本次尚未写入，请重新读取工程并生成修改计划。",
+                details={"designator": designator, "source_value": query2_result["source_value"], "current_value": current_value},
+                exit_code=2,
+            )
+
     is_initial_fill = False
     if not isinstance(current_value, str):
         if query2_result.get("native_field_present") is False:
             raise BoardGuardError(
                 "NATIVE_FIELD_MISSING",
-                f"嘉立创原生网表中缺少器件 {designator_hint} 的 {actual_field} 字段",
+                f"嘉立创原生网表中缺少器件 {designator} 的 {actual_field} 字段",
                 details={"native_field_present": False},
                 exit_code=2,
             )
         raise BoardGuardError(
             "NULL_CURRENT_VALUE",
-            f"器件 {designator_hint} 的 {actual_field} 当前值为空对象（None/null），不能当作已证实的空字符串执行首次填写",
+            f"器件 {designator} 的 {actual_field} 当前值为空对象（None/null），不能当作已证实的空字符串执行首次填写",
             details={
                 "current_value": current_value,
                 "source_value": query2_result.get("source_value"),
@@ -182,7 +333,7 @@ def build_plan(
     elif not current_value.strip():
         raise BoardGuardError(
             "WHITESPACE_ONLY_CURRENT_VALUE",
-            f"器件 {designator_hint} 的 {actual_field} 当前值仅包含空白字符，禁止当作空字符串执行首次填写",
+            f"器件 {designator} 的 {actual_field} 当前值仅包含空白字符，禁止当作空字符串执行首次填写",
             details={"current_value": current_value},
         )
 
@@ -209,19 +360,14 @@ def build_plan(
         resolved_new_value = new_value
         edit_mode = EDIT_MODE_REPLACE
 
-    designator = query2_result["designator"]
-    sheet_uuid = query2_result["sheet_uuid"]
-    schematic_path = query2_result["schematic_path"]
-    index_path = query2_result["index_path"]
-
     target = {
         "designator": designator,
-        "component_id": query2_result["component_id"],
+        "component_id": component_id,
         "sheet_uuid": sheet_uuid,
         "schematic_path": schematic_path,
         "field": actual_field,
-        "attribute_key": query2_result["attribute_key"],
-        "attribute_id": query2_result["attribute_id"],
+        "attribute_key": attribute_key,
+        "attribute_id": attribute_id,
         "current_value": current_value,
         "new_value": resolved_new_value,
         "value_source": query2_result.get("value_source"),
@@ -234,23 +380,23 @@ def build_plan(
         target["append_text"] = append_text
         if is_initial_fill:
             allowed_change = (
-                f"仅在原理图页 {sheet_uuid} 中首次填写器件 {designator} ({query2_result['component_id']}) "
+                f"仅在原理图页 {sheet_uuid} 中首次填写器件 {designator} ({component_id}) "
                 f"已有的空白 {actual_field} 说明属性（原说明为空字符串）"
             )
         else:
             allowed_change = (
-                f"仅在原理图页 {sheet_uuid} 中器件 {designator} ({query2_result['component_id']}) "
+                f"仅在原理图页 {sheet_uuid} 中器件 {designator} ({component_id}) "
                 f"的 {actual_field} 原说明末尾追加内容（原文保持不变）"
             )
     else:
         if is_initial_fill:
             allowed_change = (
-                f"仅在原理图页 {sheet_uuid} 中首次填写器件 {designator} ({query2_result['component_id']}) "
+                f"仅在原理图页 {sheet_uuid} 中首次填写器件 {designator} ({component_id}) "
                 f"已有的空白 {actual_field} 说明属性（替换模式，原说明为空字符串）"
             )
         else:
             allowed_change = (
-                f"仅修改原理图页 {sheet_uuid} 中器件 {designator} ({query2_result['component_id']}) "
+                f"仅修改原理图页 {sheet_uuid} 中器件 {designator} ({component_id}) "
                 f"的 {actual_field} 实例属性"
             )
 
@@ -258,7 +404,7 @@ def build_plan(
         "plan_version": 1,
         "operation": operation,
         "user_task": user_task,
-        "project_path": query2_result["project_path"],
+        "project_path": project_path,
         "baseline_files": baseline_manifest,
         "target": target,
         "allowed_scope": {
@@ -338,6 +484,18 @@ def derive_contract_from_plan(plan):
         or before == after
     ):
         raise BoardGuardError("PLAN_TAMPERED", "计划中的位号、当前值或目标新值无效")
+    # 校验计划目标中的 attribute_id 与 attribute_key 结构及指向一致，防止冻结属性编号冲突的计划。
+    attr_id = target.get("attribute_id")
+    attr_key = target.get("attribute_key")
+    if (
+        not isinstance(attr_id, str)
+        or not attr_id.strip()
+        or not isinstance(attr_key, (list, tuple))
+        or len(attr_key) != 2
+        or attr_key[0] != "ATTR"
+        or attr_key[1] != attr_id
+    ):
+        raise BoardGuardError("PLAN_TAMPERED", "计划中的属性编号（attribute_id）与属性记录编号（attribute_key）无效或不一致")
     # 兼容旧整段计划（无 edit_mode 字段）；追加模式计划须确保 new_value 严格等于 current_value + append_text。
     edit_mode = target.get("edit_mode")
     if edit_mode is not None:
