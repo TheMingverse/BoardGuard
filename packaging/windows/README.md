@@ -2,9 +2,9 @@
 
 ## 安装和启动
 
-在 Windows x64 上运行 `BoardGuard-Setup.exe`。安装使用当前用户权限，默认在开始菜单添加 BoardGuard。需要桌面快捷方式时，在安装向导中勾选对应选项。
+在 Windows x64 上运行 `BoardGuard-Setup.exe`。安装使用当前用户权限，默认在开始菜单添加 BoardGuard。需要桌面快捷方式时，在安装向导中勾选对应选项。首次安装请使用默认目录或空目录；若所选目录中已有无关的同名程序文件或 `_internal` 目录，安装程序会拒绝安装并提示更换位置。
 
-更新版本时，先关闭 BoardGuard，双击新版安装包并沿用原安装位置，已有报告和模型设置会保留。
+更新版本时，先关闭 BoardGuard，双击新版安装包并沿用原安装位置，已有报告、模型设置及安装目录中的用户自建文件都会保留。
 
 工程读取和验收使用本机的嘉立创 EDA 专业版。若 BoardGuard 提示找不到嘉立创 CLI，请检查 `lceda-pro.exe` 是否可从 Windows 的 `PATH` 找到。安装版的验收报告存放在 `%LOCALAPPDATA%\BoardGuard\运行归档`。可从 Windows「已安装的应用」卸载，用户的报告和设置会保留。
 
