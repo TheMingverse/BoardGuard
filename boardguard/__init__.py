@@ -2,4 +2,6 @@
 
 from boardguard.core.errors import BoardGuardError
 
-__all__ = ["BoardGuardError"]
+__version__ = "0.1.2"
+
+__all__ = ["BoardGuardError", "__version__"]

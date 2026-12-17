@@ -2,7 +2,7 @@
   #error PortableDir is required. Run build_setup.ps1.
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #define AppVersion "0.1.2"
 #endif
 
 [Setup]
@@ -10,6 +10,10 @@ AppId={{B8ADE93A-BEF8-49C1-A2C6-DE167A0044B1}
 AppName=BoardGuard
 AppVersion={#AppVersion}
 AppPublisher=BoardGuard
+VersionInfoVersion={#AppVersion}.0
+VersionInfoProductName=BoardGuard
+VersionInfoProductVersion={#AppVersion}
+VersionInfoDescription=BoardGuard Windows Setup
 DefaultDirName={localappdata}\Programs\BoardGuard
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest

@@ -9,6 +9,8 @@
 param(
     [string]$PythonExe = "python",
     [string]$PyInstallerVersion = "6.22.3",
+    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [string]$AppVersion = "0.1.2",
     [switch]$CleanVenv
 )
 
@@ -82,9 +84,16 @@ if ($currentVer -ne $PyInstallerVersion) {
 }
 Write-Host "      PyInstaller $currentVer 就绪"
 
-Write-Host "[4/5] 执行 PyInstaller 目录版构建..."
+Write-Host "[4/5] 清理专属构建缓存并执行 PyInstaller 目录版构建（版本 $AppVersion）..."
+foreach ($staleDir in @($WorkPath, $DistPath)) {
+    if (Test-Path -LiteralPath $staleDir) {
+        Remove-Item -LiteralPath $staleDir -Recurse -Force
+    }
+}
+$prevAppVersion = $env:BOARDGUARD_APP_VERSION
 Push-Location -LiteralPath $RepoRoot
 try {
+    $env:BOARDGUARD_APP_VERSION = $AppVersion
     & $VenvPython -B -X utf8 -m PyInstaller `
         --clean `
         --noconfirm `
@@ -95,10 +104,15 @@ try {
         throw "PyInstaller 构建失败（退出码 $LASTEXITCODE）"
     }
 } finally {
+    if ($null -eq $prevAppVersion) {
+        Remove-Item Env:BOARDGUARD_APP_VERSION -ErrorAction SilentlyContinue
+    } else {
+        $env:BOARDGUARD_APP_VERSION = $prevAppVersion
+    }
     Pop-Location
 }
 
-Write-Host "[5/5] 校验成品目录关键运行文件..."
+Write-Host "[5/5] 校验成品目录关键运行文件与版本资源..."
 $requiredRelPaths = @(
     "BoardGuard.exe",
     "_internal\核心工具\修改原理图属性.js",
@@ -114,6 +128,12 @@ foreach ($rel in $requiredRelPaths) {
     }
 }
 
+$exePath = Join-Path $OutputDir "BoardGuard.exe"
+$exeVerInfo = (Get-Item -LiteralPath $exePath).VersionInfo
+if ($exeVerInfo.ProductVersion -ne $AppVersion -or $exeVerInfo.FileVersion -ne "$AppVersion.0") {
+    throw "BoardGuard.exe 版本资源不符：期望 ProductVersion=$AppVersion / FileVersion=$AppVersion.0，实际 ProductVersion=$($exeVerInfo.ProductVersion) / FileVersion=$($exeVerInfo.FileVersion)"
+}
+
 $gitCommit = ""
 if (Test-Path -LiteralPath (Join-Path $RepoRoot ".git")) {
     $gitOut = & git -C $RepoRoot rev-parse --short HEAD
@@ -125,6 +145,9 @@ if (Test-Path -LiteralPath (Join-Path $RepoRoot ".git")) {
 $buildInfoPath = Join-Path $CacheRoot "build-info.json"
 $buildInfo = [ordered]@{
     built_at            = (Get-Date).ToString("o")
+    app_version         = $AppVersion
+    exe_file_version    = $exeVerInfo.FileVersion
+    exe_product_version = $exeVerInfo.ProductVersion
     git_commit          = $gitCommit
     python_version      = $pyInfo.version
     python_bits         = $pyInfo.bits
@@ -132,7 +155,7 @@ $buildInfo = [ordered]@{
     spec_path           = $SpecPath
     venv_dir            = $VenvDir
     output_dir          = $OutputDir
-    executable_path     = (Join-Path $OutputDir "BoardGuard.exe")
+    executable_path     = $exePath
     verified_files      = $requiredRelPaths
 }
 $buildInfoJson = $buildInfo | ConvertTo-Json -Depth 4

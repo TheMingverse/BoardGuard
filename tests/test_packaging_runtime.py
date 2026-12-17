@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -124,6 +125,30 @@ class PackagingRuntimeUnitTests(unittest.TestCase):
                 ["--baseline", "c", "--candidate", "d"],
             ],
         )
+
+    def test_version_metadata_consistent_across_package_and_windows_build_scripts(self):
+        import boardguard
+
+        version = boardguard.__version__
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+
+        portable_ps1 = (REPO_ROOT / "packaging" / "windows" / "build_portable.ps1").read_text(encoding="utf-8")
+        setup_ps1 = (REPO_ROOT / "packaging" / "windows" / "build_setup.ps1").read_text(encoding="utf-8")
+        iss_text = (REPO_ROOT / "packaging" / "windows" / "BoardGuard.iss").read_text(encoding="utf-8")
+
+        m_portable = re.search(r'\[string\]\$AppVersion\s*=\s*"([^"]+)"', portable_ps1)
+        m_setup = re.search(r'\[string\]\$AppVersion\s*=\s*"([^"]+)"', setup_ps1)
+        m_iss = re.search(r'#define\s+AppVersion\s+"([^"]+)"', iss_text)
+
+        self.assertIsNotNone(m_portable)
+        self.assertIsNotNone(m_setup)
+        self.assertIsNotNone(m_iss)
+        self.assertEqual(m_portable.group(1), version)
+        self.assertEqual(m_setup.group(1), version)
+        self.assertEqual(m_iss.group(1), version)
+        # 正式安装包必须始终保留生产 AppId，确保用户可平滑覆盖升级。
+        self.assertIn("AppId={{B8ADE93A-BEF8-49C1-A2C6-DE167A0044B1}", iss_text)
+        self.assertIn("VersionInfoVersion={#AppVersion}.0", iss_text)
 
 
 if __name__ == "__main__":

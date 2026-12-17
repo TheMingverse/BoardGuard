@@ -1,10 +1,74 @@
 # -*- mode: python ; coding: utf-8 -*-
 """BoardGuard Windows x64 目录版（onedir）PyInstaller 打包配置。"""
 
+import os
 from pathlib import Path
+import re
+
+from PyInstaller.utils.win32.versioninfo import (
+    FixedFileInfo,
+    StringFileInfo,
+    StringStruct,
+    StringTable,
+    VarFileInfo,
+    VarStruct,
+    VSVersionInfo,
+)
 
 REPO_ROOT = Path(SPECPATH).resolve().parent.parent
 ENTRY_SCRIPT = REPO_ROOT / "packaging" / "windows" / "boardguard_entry.py"
+
+
+def _resolve_app_version():
+    env_ver = os.environ.get("BOARDGUARD_APP_VERSION", "").strip()
+    if re.fullmatch(r"\d+\.\d+\.\d+", env_ver):
+        return env_ver
+    init_text = (REPO_ROOT / "boardguard" / "__init__.py").read_text(encoding="utf-8")
+    match = re.search(r'^__version__\s*=\s*"(\d+\.\d+\.\d+)"', init_text, re.MULTILINE)
+    if not match:
+        raise RuntimeError("无法从 boardguard/__init__.py 解析 __version__")
+    return match.group(1)
+
+
+def _build_version_info(version_str):
+    major, minor, patch = (int(part) for part in version_str.split("."))
+    ver_tuple = (major, minor, patch, 0)
+    file_ver_str = f"{major}.{minor}.{patch}.0"
+    return VSVersionInfo(
+        ffi=FixedFileInfo(
+            filevers=ver_tuple,
+            prodvers=ver_tuple,
+            mask=0x3F,
+            flags=0x0,
+            OS=0x40004,
+            fileType=0x1,
+            subtype=0x0,
+            date=(0, 0),
+        ),
+        kids=[
+            StringFileInfo(
+                [
+                    StringTable(
+                        "080404B0",
+                        [
+                            StringStruct("CompanyName", "BoardGuard"),
+                            StringStruct("FileDescription", "BoardGuard Desktop Workbench"),
+                            StringStruct("FileVersion", file_ver_str),
+                            StringStruct("InternalName", "BoardGuard"),
+                            StringStruct("OriginalFilename", "BoardGuard.exe"),
+                            StringStruct("ProductName", "BoardGuard"),
+                            StringStruct("ProductVersion", version_str),
+                        ],
+                    )
+                ]
+            ),
+            VarFileInfo([VarStruct("Translation", [2052, 1200])]),
+        ],
+    )
+
+
+APP_VERSION = _resolve_app_version()
+VERSION_INFO = _build_version_info(APP_VERSION)
 
 BUNDLED_DATAS = [
     (str(REPO_ROOT / "核心工具" / "修改原理图属性.js"), "核心工具"),
@@ -75,6 +139,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version=VERSION_INFO,
 )
 
 coll = COLLECT(

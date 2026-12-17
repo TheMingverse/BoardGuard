@@ -1,7 +1,7 @@
 ﻿param(
     [string]$ISCCPath,
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$AppVersion = "0.1.1"
+    [string]$AppVersion = "0.1.2"
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,7 +25,7 @@ if (-not $ISCCPath -or -not (Test-Path -LiteralPath $ISCCPath -PathType Leaf)) {
 }
 $ISCCPath = (Resolve-Path -LiteralPath $ISCCPath).Path
 
-& (Join-Path $PSScriptRoot "build_portable.ps1")
+& (Join-Path $PSScriptRoot "build_portable.ps1") -AppVersion $AppVersion
 New-Item -ItemType Directory -Path $outputDir -Force | Out-Null
 
 $iss = Join-Path $PSScriptRoot "BoardGuard.iss"
