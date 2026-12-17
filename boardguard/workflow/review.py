@@ -90,7 +90,7 @@ def _validate_rule_file(rule_input):
     try:
         raw = rule_path.read_bytes()
         contract = read_contract(raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
         raise BoardGuardError(
             "INVALID_RULE_FILE",
             f"验收规则文件内容无效：{exc}",

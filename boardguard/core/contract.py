@@ -108,7 +108,17 @@ def build_plan(
     - 替换模式：传入 `new_value`（完整新值）；
     - 追加模式：仅限关键字传入 `append_text`，本地按 `current_value + append_text` 拼接并原样保留空格与换行。
     """
-    if operation not in OPERATION_WHITELIST:
+    if not isinstance(query1_result, dict) or not isinstance(query2_result, dict):
+        raise BoardGuardError(
+            "INVALID_QUERY_EVIDENCE",
+            "前置查询记录格式异常（应为 JSON 对象），请重新执行器件查找与属性查询。",
+            details={
+                "query1_type": type(query1_result).__name__,
+                "query2_type": type(query2_result).__name__,
+            },
+            exit_code=2,
+        )
+    if not isinstance(operation, str) or operation not in OPERATION_WHITELIST:
         raise BoardGuardError(
             "UNSUPPORTED_OPERATION",
             f"不支持的写入操作 {operation}；当前白名单仅允许: {sorted(OPERATION_WHITELIST)}",
@@ -117,7 +127,7 @@ def build_plan(
 
     expected_field = OPERATION_WHITELIST[operation]["field"]
     actual_field = query2_result.get("field")
-    if actual_field != expected_field or actual_field not in WHITELIST_FIELDS:
+    if not isinstance(actual_field, str) or actual_field != expected_field or actual_field not in WHITELIST_FIELDS:
         raise BoardGuardError(
             "UNSUPPORTED_WRITE_FIELD",
             f"操作 {operation} 仅允许修改 {expected_field} 字段，当前查询字段为 {actual_field}",
@@ -135,19 +145,21 @@ def build_plan(
         )
 
     designator_hint = query2_result.get("designator")
+    # 源记录完全缺少 value 键时（无论原生网表返回 ""、null 或非空库继承值），统一禁止生成可执行计划。
+    if query2_result.get("source_has_value_key") is False:
+        raise BoardGuardError(
+            "MISSING_ATTRIBUTE_VALUE_KEY",
+            f"器件 {designator_hint} 的 {actual_field} 源属性记录缺少 value 键，不支持生成可执行修改计划，请先检查工程属性结构。",
+            details={
+                "source_has_value_key": False,
+                "source_value": query2_result.get("source_value"),
+                "native_value": query2_result.get("native_value"),
+            },
+        )
+
     current_value = query2_result.get("current_value")
     is_initial_fill = False
     if not isinstance(current_value, str):
-        if query2_result.get("source_has_value_key") is False:
-            raise BoardGuardError(
-                "MISSING_ATTRIBUTE_VALUE_KEY",
-                f"器件 {designator_hint} 的 {actual_field} 源记录缺少 value 键，无法确认属性原值",
-                details={
-                    "source_has_value_key": False,
-                    "source_value": query2_result.get("source_value"),
-                    "native_value": query2_result.get("native_value"),
-                },
-            )
         if query2_result.get("native_field_present") is False:
             raise BoardGuardError(
                 "NATIVE_FIELD_MISSING",
@@ -215,6 +227,9 @@ def build_plan(
         "value_source": query2_result.get("value_source"),
         "edit_mode": edit_mode,
     }
+    native_probe_sha = query2_result.get("native_probe_sha256")
+    if isinstance(native_probe_sha, str) and native_probe_sha.strip():
+        target["native_probe_sha256"] = native_probe_sha.strip()
     if edit_mode == EDIT_MODE_APPEND:
         target["append_text"] = append_text
         if is_initial_fill:
@@ -287,7 +302,7 @@ def derive_contract_from_plan(plan):
         raise BoardGuardError("PLAN_TAMPERED", "计划文件内容不是有效的 JSON 对象")
     operation = plan.get("operation")
     target = plan.get("target")
-    if operation not in OPERATION_WHITELIST:
+    if not isinstance(operation, str) or operation not in OPERATION_WHITELIST:
         raise BoardGuardError(
             "UNSUPPORTED_OPERATION",
             f"计划中的操作 {operation} 不在白名单内；当前白名单仅允许: {sorted(OPERATION_WHITELIST)}",
@@ -297,7 +312,7 @@ def derive_contract_from_plan(plan):
         raise BoardGuardError("PLAN_TAMPERED", "计划文件缺少有效的 target 结构")
     expected_field = OPERATION_WHITELIST[operation]["field"]
     actual_field = target.get("field")
-    if actual_field != expected_field or expected_field not in WHITELIST_FIELDS:
+    if not isinstance(actual_field, str) or actual_field != expected_field or expected_field not in WHITELIST_FIELDS:
         raise BoardGuardError(
             "UNSUPPORTED_WRITE_FIELD",
             f"计划中的字段 {actual_field} 不在白名单内，操作 {operation} 仅允许 {expected_field}",
@@ -326,7 +341,7 @@ def derive_contract_from_plan(plan):
     # 兼容旧整段计划（无 edit_mode 字段）；追加模式计划须确保 new_value 严格等于 current_value + append_text。
     edit_mode = target.get("edit_mode")
     if edit_mode is not None:
-        if edit_mode not in VALID_EDIT_MODES:
+        if not isinstance(edit_mode, str) or edit_mode not in VALID_EDIT_MODES:
             raise BoardGuardError("PLAN_TAMPERED", f"计划中的修改模式无效: {edit_mode!r}")
         if edit_mode == EDIT_MODE_APPEND:
             append_val = target.get("append_text")

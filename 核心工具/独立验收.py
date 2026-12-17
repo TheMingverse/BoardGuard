@@ -22,15 +22,42 @@ RESULT_CODES = {"PASS": 0, "FAIL": 1, "UNKNOWN": 2}
 SUPPORTED_FIELDS = {"Value", "Description"}
 
 
-def resolve_attribute(project, designator, field):
+def _single_item(items, empty_message, multi_message):
+    values = list(items)
+    if not values:
+        raise ValueError(empty_message)
+    if len(values) > 1:
+        raise ValueError(multi_message.format(count=len(values)))
+    return values[0]
+
+
+def _field_cn_suffix(field):
+    return " 说明" if field == "Description" else " "
+
+
+def resolve_attribute(project, designator, field, *, role="工程"):
     path, lines, _, _, records = project_state(project, "schematic")
-    ref = only(body for (kind, _), (_, body) in records.items()
-               if kind == "ATTR" and body.get("key") == "Designator" and body.get("value") == designator)
-    parent = ref["parentId"]
-    if ("COMPONENT", parent) not in records:
-        raise ValueError("位号未关联有效器件")
-    key, body = only((key, body) for key, (_, body) in records.items()
-                     if key[0] == "ATTR" and body.get("parentId") == parent and body.get("key") == field)
+    ref = _single_item(
+        (
+            body
+            for (kind, _), (_, body) in records.items()
+            if kind == "ATTR" and body.get("key") == "Designator" and body.get("value") == designator
+        ),
+        empty_message=f"{role}中未找到器件 {designator}，当前无法完成独立验收。",
+        multi_message=f"{role}中存在 {{count}} 个同位号器件 {designator}，无法唯一定位目标。",
+    )
+    parent = ref.get("parentId")
+    if not parent or ("COMPONENT", parent) not in records:
+        raise ValueError(f"{role}中的位号 {designator} 未关联有效器件实体，当前无法完成独立验收。")
+    key, body = _single_item(
+        (
+            (key, body)
+            for key, (_, body) in records.items()
+            if key[0] == "ATTR" and body.get("parentId") == parent and body.get("key") == field
+        ),
+        empty_message=f"{role}中的 {designator} 缺少 {field}{_field_cn_suffix(field)}属性，当前无法完成独立验收。",
+        multi_message=f"{role}中的 {designator} 存在 {{count}} 个重复的 {field} 属性，无法唯一定位目标。",
+    )
     return path, lines, key, body
 
 
@@ -97,29 +124,74 @@ def target_presentation_change(old_body, new_body):
 
 def normalized_index(path):
     index = read_json(path)
+    if not isinstance(index, dict) or not isinstance(index.get("profile"), dict):
+        raise ValueError(f"工程索引文件 {Path(path).name} 缺少有效的 profile 结构。")
     profile = index["profile"]
     for section in ("boards", "sheets", "schematics", "pcbs"):
-        only(profile[section])
+        entries = profile.get(section)
+        if not isinstance(entries, dict):
+            raise ValueError(f"工程索引文件 {Path(path).name} 缺少有效的 {section} 结构。")
+        _single_item(
+            entries,
+            empty_message=f"工程索引文件 {Path(path).name} 的 {section} 为空，不符合单板单页验收范围。",
+            multi_message=f"工程索引文件 {Path(path).name} 的 {section} 包含 {{count}} 项，不符合单板单页验收范围。",
+        )
     for section in ("sheets", "schematics"):
         for document in profile[section].values():
-            document.pop("version", None)
-            document.pop("updateTime", None)
+            if isinstance(document, dict):
+                document.pop("version", None)
+                document.pop("updateTime", None)
     return index
 
 
 def read_contract(raw):
     contract = json.loads(raw.decode("utf-8-sig"))
-    if (not isinstance(contract, dict) or contract.keys() != {"version", "designator", "field", "before", "after"}
-            or type(contract["version"]) is not int or contract["version"] != 1
-            or contract["field"] not in SUPPORTED_FIELDS
-            or any(not isinstance(contract[key], str) or not contract[key].strip()
-                   for key in ("designator", "field", "after"))
-            or not isinstance(contract["before"], str)
-            or (not contract["before"].strip()
-                and not (contract["field"] == "Description" and contract["before"] == ""))
-            or contract["before"] == contract["after"]):
-        raise ValueError("验收规则须指定 version=1、位号、Value 或 Description 字段，以及不同的原值和目标值（仅 Description 允许明确空字符串原值）")
+    expected_keys = {"version", "designator", "field", "before", "after"}
+    if not isinstance(contract, dict):
+        raise ValueError("验收规则顶层必须是 JSON 对象。")
+    if contract.keys() != expected_keys:
+        missing = sorted(expected_keys - set(contract.keys()))
+        extra = sorted(set(contract.keys()) - expected_keys)
+        parts = []
+        if missing:
+            parts.append(f"缺少字段 {', '.join(missing)}")
+        if extra:
+            parts.append(f"包含未定义字段 {', '.join(extra)}")
+        raise ValueError(f"验收规则字段不完整或包含多余字段（{'；'.join(parts)}）。")
+    if type(contract["version"]) is not int or contract["version"] != 1:
+        raise ValueError("验收规则 version 必须是整数 1。")
+    designator = contract["designator"]
+    if not isinstance(designator, str) or not designator.strip():
+        raise ValueError("验收规则 designator 必须是非空字符串。")
+    field = contract["field"]
+    if not isinstance(field, str) or not field.strip():
+        raise ValueError("验收规则 field 必须是非空字符串（仅支持 Value 或 Description）。")
+    if field not in SUPPORTED_FIELDS:
+        raise ValueError(f"验收规则不支持字段 {field}，仅支持 Value 或 Description。")
+    after = contract["after"]
+    if not isinstance(after, str) or not after.strip():
+        raise ValueError("验收规则 after（目标值）必须是非空白字符串。")
+    before = contract["before"]
+    if not isinstance(before, str):
+        raise ValueError("验收规则 before（原值）必须是字符串。")
+    if not before.strip() and not (field == "Description" and before == ""):
+        raise ValueError("验收规则 before（原值）无效：仅 Description 允许明确空字符串原值，其余情况须为非空白字符串。")
+    if before == after:
+        raise ValueError("验收规则的 before 与 after 相同，无法构成有效改版目标。")
     return contract
+
+
+def _validate_probe_structure(probe, *, role):
+    if not isinstance(probe, dict):
+        raise ValueError(f"{role}的嘉立创原生读回结果格式异常（应为 JSON 对象）。")
+    netlist = probe.get("netlist")
+    if not isinstance(netlist, dict) or not isinstance(netlist.get("components"), dict):
+        raise ValueError(f"{role}的嘉立创原生读回缺少有效的原理图网表（netlist.components）。")
+    for uid, comp in netlist["components"].items():
+        if not isinstance(comp, dict) or not isinstance(comp.get("props"), dict) or not isinstance(comp.get("pinInfoMap"), dict):
+            raise ValueError(f"{role}的嘉立创原生网表器件记录（{uid}）结构异常。")
+    if not isinstance(probe.get("drc"), list):
+        raise ValueError(f"{role}的嘉立创原生读回缺少有效的规则检查列表（drc）。")
 
 
 def schematic_issues(probe):
@@ -130,28 +202,42 @@ def schematic_issues(probe):
 
 def judge(baseline, candidate, probes, manifests, contract):
     before_probe, after_probe = probes
+    _validate_probe_structure(before_probe, role="基线工程")
+    _validate_probe_structure(after_probe, role="候选工程")
     before_manifest, after_manifest = manifests
     ref, field, old, requested = (contract[key] for key in ("designator", "field", "before", "after"))
     native_parts = [part_info(probe["netlist"]) for probe in probes]
     before_fields = native_parts[0].get(ref, {}).get("fields", {})
     if ref not in native_parts[0] or field not in before_fields:
-        raise ValueError(f"基线嘉立创原生网表中缺少器件 {ref} 的 {field} 字段")
+        raise ValueError(f"基线工程的嘉立创原生网表中缺少器件 {ref} 的 {field}{_field_cn_suffix(field)}属性，当前无法完成独立验收。")
     values = [parts.get(ref, {}).get("fields", {}).get(field) for parts in native_parts]
-    indices = [only(project.glob("*.eprj3")) for project in (baseline, candidate)]
+    indices = [
+        _single_item(
+            project.glob("*.eprj3"),
+            empty_message=f"{role}目录缺少 .eprj3 工程索引文件。",
+            multi_message=f"{role}目录包含 {{count}} 个 .eprj3 工程索引文件，无法唯一定位。",
+        )
+        for role, project in (("基线工程", baseline), ("候选工程", candidate))
+    ]
     old_index, new_index = map(normalized_index, indices)
-    sheet = only(old_index["profile"]["sheets"])
-    document, lines, attribute, old_body = resolve_attribute(baseline, ref, field)
+    sheet = _single_item(
+        old_index["profile"]["sheets"],
+        empty_message="基线工程索引缺少原理图页配置。",
+        multi_message="基线工程索引包含 {count} 个原理图页，超出单页验收范围。",
+    )
+    document, lines, attribute, old_body = resolve_attribute(baseline, ref, field, role="基线工程")
+    if "value" not in old_body:
+        raise ValueError(f"基线工程中的 {ref} 的 {field}{_field_cn_suffix(field)}属性记录缺少 value 键，无法确认原值。")
     if old == "":
         if (field != "Description"
-                or "value" not in old_body
                 or not isinstance(old_body["value"], str)
                 or old_body["value"] != ""
                 or not isinstance(values[0], str)
                 or values[0] != ""):
-            raise ValueError(f"基线 {ref}.{field} 不满足明确空字符串原值条件")
+            raise ValueError(f"基线工程中的 {ref}.{field} 不满足明确空字符串原值条件。")
     else:
-        if "value" not in old_body or old_body["value"] not in (None, "", old) or values[0] != old:
-            raise ValueError(f"基线读回的 {field} 与契约原值不同")
+        if old_body["value"] not in (None, "", old) or values[0] != old:
+            raise ValueError(f"基线工程读回的 {ref}.{field} 与契约原值不同。")
 
     changes = compare(before_probe, after_probe)
     allowed_change = [ref, field, old, requested]
@@ -171,7 +257,7 @@ def judge(baseline, candidate, probes, manifests, contract):
         findings.append("发现未授权变更")
     presentation_change = {}
     if ref in native_parts[1] and values[1] is not None:
-        new_doc, new_lines, new_key, new_body = resolve_attribute(candidate, ref, field)
+        new_doc, new_lines, new_key, new_body = resolve_attribute(candidate, ref, field, role="候选工程")
         if "value" not in new_body:
             scope_matches = False
         else:

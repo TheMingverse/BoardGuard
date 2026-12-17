@@ -1,6 +1,8 @@
 """有状态、可审计的改版任务工作流，供 A 阶段 Skill 与 B 阶段桌面端共用。"""
 
 from datetime import datetime, timezone
+from hashlib import sha256
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -26,17 +28,65 @@ from boardguard.core.project import (
     find_component,
     get_component_attribute,
     inspect_project,
+    validate_schematic_probe_file,
+    validate_schematic_probe_payload,
 )
 
 ensure_runtime_import_paths()
 
-from 运行变更实验 import part_info, read_json, write_json  # noqa: E402
+from 运行变更实验 import read_json, write_json  # noqa: E402
 
 DEFAULT_ARCHIVE_ROOT = get_default_archive_root()
+BASELINE_PROBE_RELATIVE_PATH = "evidence/baseline-probe/baseline-schematic.json"
 
 
 def _utc_now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _read_json_dict(path, *, error_code, role_label, missing_code=None, exit_code=2):
+    """安全读取要求为 JSON 对象的证据文件，对缺失、空文件、损坏 JSON 和非对象类型返回结构化错误。"""
+    target = Path(path)
+    if not target.is_file():
+        raise BoardGuardError(
+            missing_code or error_code,
+            f"缺少{role_label}（{target.name}），本次尚未写入，请重新生成修改计划。",
+            details={"path": str(target)},
+            exit_code=exit_code,
+        )
+    try:
+        raw_text = target.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BoardGuardError(
+            error_code,
+            f"无法读取{role_label}（{target.name}）：{exc}。本次尚未写入，请重新生成修改计划。",
+            details={"path": str(target), "reason": str(exc)},
+            exit_code=exit_code,
+        ) from exc
+    if not raw_text.strip():
+        raise BoardGuardError(
+            error_code,
+            f"{role_label}（{target.name}）为空文件，本次尚未写入，请重新生成修改计划。",
+            details={"path": str(target)},
+            exit_code=exit_code,
+        )
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise BoardGuardError(
+            error_code,
+            f"{role_label}（{target.name}）JSON 格式损坏，本次尚未写入，请重新生成修改计划。",
+            details={"path": str(target), "reason": str(exc)},
+            exit_code=exit_code,
+        ) from exc
+    if not isinstance(data, dict):
+        raise BoardGuardError(
+            error_code,
+            f"{role_label}（{target.name}）格式异常（应为 JSON 对象，实际为 {type(data).__name__}），本次尚未写入，请重新生成修改计划。",
+            details={"path": str(target), "actual_type": type(data).__name__},
+            exit_code=exit_code,
+        )
+    return data
 
 
 def _load_task(task_dir):
@@ -44,12 +94,22 @@ def _load_task(task_dir):
     task_file = root / "00_task.json"
     if not task_file.is_file():
         raise BoardGuardError("TASK_NOT_FOUND", f"任务目录未初始化（缺少 00_task.json）: {root}", exit_code=2)
-    return root, read_json(task_file)
+    task = _read_json_dict(task_file, error_code="TASK_INVALID", role_label="任务元数据文件", exit_code=2)
+    if not isinstance(task.get("project_path"), str) or not task["project_path"].strip():
+        raise BoardGuardError("TASK_INVALID", "任务元数据缺少有效的原工程路径（project_path）", exit_code=2)
+    return root, task
 
 
 def _append_tool_call(task_root, step, arguments, ok, output_artifact=None, summary=None, error=None):
     log_path = task_root / "tool_calls.json"
-    entries = read_json(log_path) if log_path.is_file() else []
+    entries = []
+    if log_path.is_file():
+        try:
+            loaded = read_json(log_path)
+            if isinstance(loaded, list):
+                entries = loaded
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            entries = []
     record = {
         "seq": len(entries) + 1,
         "timestamp": _utc_now(),
@@ -69,77 +129,161 @@ def _append_tool_call(task_root, step, arguments, ok, output_artifact=None, summ
 
 
 def _verify_initial_fill_native_evidence(task_root, task, approved_target, current_manifest):
-    """首次填写空白说明分支写入前复核：确认原生空值证据完整且绑定当前工程基线。"""
-    q2_path = task_root / "02_get_attribute.json"
-    if not q2_path.is_file():
+    """首次填写空白说明写入前复核：确认属性查询记录与嘉立创原生响应文件完整、有效且彼此一致。"""
+    if not isinstance(approved_target, dict):
         raise BoardGuardError(
             "EMPTY_VALUE_EVIDENCE_INVALID",
-            "首次填写空白说明缺少属性查询证据 02_get_attribute.json，已中止写入",
+            "批准目标结构无效，无法确认首次填写前提，本次尚未写入，请重新生成修改计划。",
             exit_code=2,
         )
-    q2 = read_json(q2_path)
-    expected_pairs = (
-        ("project_path", task["project_path"]),
-        ("designator", approved_target["designator"]),
-        ("component_id", approved_target["component_id"]),
-        ("attribute_id", approved_target["attribute_id"]),
-        ("field", approved_target["field"]),
-        ("sheet_uuid", approved_target["sheet_uuid"]),
+    ref = approved_target.get("designator")
+    fld = approved_target.get("field")
+    expected_sheet = approved_target.get("sheet_uuid")
+    target_label = f"器件 {ref}" if isinstance(ref, str) and ref else "目标器件"
+    target_prefix = f"{ref} " if isinstance(ref, str) and ref else "目标器件"
+
+    task_info = task.get("project_info")
+    if isinstance(task_info, dict) and isinstance(task_info.get("sheet_uuid"), str):
+        if expected_sheet != task_info["sheet_uuid"]:
+            raise BoardGuardError(
+                "EMPTY_VALUE_EVIDENCE_INVALID",
+                f"批准目标所属原理图页面（{expected_sheet}）与任务初始化页面（{task_info['sheet_uuid']}）不一致，"
+                "为避免修改错误的器件，已停止执行。",
+                details={"task_sheet_uuid": task_info["sheet_uuid"], "target_sheet_uuid": expected_sheet},
+                exit_code=2,
+            )
+
+    q2_path = task_root / "02_get_attribute.json"
+    q2 = _read_json_dict(
+        q2_path,
+        error_code="EMPTY_VALUE_EVIDENCE_INVALID",
+        role_label=f"{target_label} 的属性查询记录",
+        exit_code=2,
     )
+
+    expected_pairs = [
+        ("project_path", task["project_path"]),
+        ("designator", ref),
+        ("component_id", approved_target.get("component_id")),
+        ("attribute_id", approved_target.get("attribute_id")),
+        ("field", fld),
+        ("sheet_uuid", expected_sheet),
+    ]
+    if "schematic_path" in approved_target:
+        expected_pairs.append(("schematic_path", approved_target.get("schematic_path")))
+
     mismatched = [k for k, expected in expected_pairs if q2.get(k) != expected]
+    if "attribute_key" in approved_target:
+        q2_attr_key = q2.get("attribute_key")
+        approved_attr_key = approved_target.get("attribute_key")
+        if (
+            not isinstance(q2_attr_key, (list, tuple))
+            or not isinstance(approved_attr_key, (list, tuple))
+            or list(q2_attr_key) != list(approved_attr_key)
+        ):
+            mismatched.append("attribute_key")
+
     if mismatched:
+        if "sheet_uuid" in mismatched:
+            msg = (
+                f"属性查询记录来自其他原理图页面（期望页面 {expected_sheet}，记录页面 {q2.get('sheet_uuid')}），"
+                "为避免修改错误的器件，本次尚未写入，请重新生成修改计划。"
+            )
+        else:
+            msg = (
+                f"无法确认 {target_prefix}的原始说明。属性查询记录与当前工程或批准目标不一致"
+                f"（差异项: {', '.join(mismatched)}），本次尚未写入，请重新生成修改计划。"
+            )
         raise BoardGuardError(
             "EMPTY_VALUE_EVIDENCE_INVALID",
-            f"属性查询证据与当前工程或批准目标不匹配（差异项: {', '.join(mismatched)}）",
+            msg,
             details={"mismatched_fields": mismatched},
             exit_code=2,
         )
+
     if (
-        q2.get("value_source") != "easyeda_native_and_source"
+        fld != "Description"
+        or q2.get("value_source") != "easyeda_native_and_source"
         or q2.get("source_has_value_key") is not True
         or not isinstance(q2.get("source_value"), str)
         or q2.get("source_value") != ""
         or q2.get("native_field_present") is not True
         or not isinstance(q2.get("native_value"), str)
         or q2.get("native_value") != ""
+        or not isinstance(q2.get("current_value"), str)
+        or q2.get("current_value") != ""
     ):
         raise BoardGuardError(
             "EMPTY_VALUE_EVIDENCE_INVALID",
-            "02_get_attribute.json 未能证明源文件与嘉立创原生读回均为严格空字符串，禁止写入",
+            f"无法确认 {target_prefix}的原始说明。属性查询记录中的 current_value、source_value 与 native_value "
+            "未同时证实为严格空字符串或存在内部冲突，本次尚未写入，请重新生成修改计划。",
             details={
+                "field": fld,
                 "value_source": q2.get("value_source"),
                 "source_has_value_key": q2.get("source_has_value_key"),
                 "source_value": q2.get("source_value"),
                 "native_field_present": q2.get("native_field_present"),
                 "native_value": q2.get("native_value"),
+                "current_value": q2.get("current_value"),
             },
             exit_code=2,
         )
+
     current_manifest_sha = canonical_sha256(current_manifest)
     if q2.get("baseline_manifest_sha256") != current_manifest_sha:
         raise BoardGuardError(
             "EMPTY_VALUE_EVIDENCE_INVALID",
-            "原生空值查询证据与当前原工程基线指纹不一致，已中止写入",
+            f"无法确认 {target_prefix}的原始说明。属性查询记录与当前原工程基线指纹不一致，本次尚未写入，请重新生成修改计划。",
             details={
                 "expected_manifest_sha256": current_manifest_sha,
                 "actual_manifest_sha256": q2.get("baseline_manifest_sha256"),
             },
             exit_code=2,
         )
+
+    # 严格要求原生读回证据文件存在且通过顶层 CLI 信封、文档类型、页面 UUID、网表结构与目标值全量核验。
     probe_file = task_root / "evidence" / "baseline-probe" / "baseline-schematic.json"
-    if probe_file.is_file():
-        probe_payload = read_json(probe_file).get("value")
-        parts = part_info(probe_payload["netlist"]) if isinstance(probe_payload, dict) and "netlist" in probe_payload else {}
-        ref = approved_target["designator"]
-        fld = approved_target["field"]
-        native_fields = parts.get(ref, {}).get("fields", {})
-        if ref not in parts or fld not in native_fields or not isinstance(native_fields[fld], str) or native_fields[fld] != "":
-            raise BoardGuardError(
-                "EMPTY_VALUE_EVIDENCE_INVALID",
-                f"嘉立创原生网表证据未确认 {ref}.{fld} 为严格空字符串，禁止写入",
-                details={"designator": ref, "field": fld, "native_value": native_fields.get(fld)},
-                exit_code=2,
-            )
+    if not probe_file.is_file():
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"无法确认 {ref} 的原始说明。嘉立创读取记录缺失，本次尚未写入，请重新生成修改计划。",
+            details={"probe_file": str(probe_file), "designator": ref, "field": fld},
+            exit_code=2,
+        )
+
+    # 先执行完整语义与结构核验以给出精准诊断，再核对原生证据字节指纹防止隐蔽替换。
+    _, _, parts = validate_schematic_probe_file(
+        probe_file,
+        expected_sheet_uuid=expected_sheet,
+        designator=ref,
+        field=fld,
+    )
+    native_val = parts[ref]["fields"][fld]
+    if not isinstance(native_val, str) or native_val != "":
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"无法确认 {ref} 的原始说明。嘉立创原生网表中的 {ref}.{fld} 不是严格空字符串，本次尚未写入，请重新生成修改计划。",
+            details={"designator": ref, "field": fld, "native_value": native_val},
+            exit_code=2,
+        )
+
+    actual_probe_sha = sha256(probe_file.read_bytes()).hexdigest()
+    recorded_q2_probe_sha = q2.get("native_probe_sha256")
+    recorded_plan_probe_sha = approved_target.get("native_probe_sha256")
+    if recorded_q2_probe_sha is not None and recorded_q2_probe_sha != actual_probe_sha:
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"无法确认 {ref} 的原始说明。嘉立创读取记录指纹与查询时记录不一致，本次尚未写入，请重新生成修改计划。",
+            details={"expected_probe_sha256": recorded_q2_probe_sha, "actual_probe_sha256": actual_probe_sha},
+            exit_code=2,
+        )
+    if recorded_plan_probe_sha is not None and recorded_plan_probe_sha != actual_probe_sha:
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"无法确认 {ref} 的原始说明。嘉立创读取记录与已批准计划绑定的证据指纹不一致，本次尚未写入，请重新生成修改计划。",
+            details={"expected_probe_sha256": recorded_plan_probe_sha, "actual_probe_sha256": actual_probe_sha},
+            exit_code=2,
+        )
 
 
 def _assert_original_unchanged(task):
@@ -246,7 +390,12 @@ def get_attribute_step(task_dir, component_id, field, cli=None, use_eda_probe=Tr
                 "MISSING_PREREQUISITE",
                 "查询属性前必须先在当前任务中完成 find-component 器件查找",
             )
-        q1 = read_json(q1_path)
+        q1 = _read_json_dict(
+            q1_path,
+            error_code="MISSING_PREREQUISITE",
+            role_label="器件查找记录",
+            exit_code=2,
+        )
         expected_component_id = q1.get("component_id")
         if not isinstance(expected_component_id, str) or not expected_component_id.strip():
             raise BoardGuardError(
@@ -270,12 +419,49 @@ def get_attribute_step(task_dir, component_id, field, cli=None, use_eda_probe=Tr
         if use_eda_probe:
             probe_dir = task_root / "evidence" / "baseline-probe"
             probe_file = probe_dir / "baseline-schematic.json"
+            probe = None
             if probe_file.is_file():
-                probe = read_json(probe_file)["value"]
-            else:
+                try:
+                    probe, _, _ = validate_schematic_probe_file(
+                        probe_file,
+                        expected_sheet_uuid=source_result["sheet_uuid"],
+                    )
+                except BoardGuardError:
+                    # 已有缓存损坏、失败或来自错误页面：清理失效缓存后重新向嘉立创获取有效原生数据。
+                    probe_file.unlink(missing_ok=True)
+                    probe_file.with_suffix(".exit.txt").unlink(missing_ok=True)
+                    probe = None
+            if probe is None:
                 resolved_cli = resolve_cli(cli or task.get("cli"))
-                probe = read_schematic_probe(resolved_cli, task["project_path"], probe_dir, label="baseline")
+                try:
+                    probe = read_schematic_probe(resolved_cli, task["project_path"], probe_dir, label="baseline")
+                except BoardGuardError:
+                    raise
+                except Exception as exc:
+                    raise BoardGuardError(
+                        "EDA_READ_FAILED",
+                        f"重新调用嘉立创读取原理图失败：{exc}",
+                        details={"project_path": task["project_path"]},
+                        exit_code=2,
+                    ) from exc
+                validate_schematic_probe_payload(
+                    probe,
+                    expected_sheet_uuid=source_result["sheet_uuid"],
+                )
+                if not probe_file.is_file():
+                    probe_dir.mkdir(parents=True, exist_ok=True)
+                    write_json(probe_file, {"ok": True, "value": probe})
+                probe, _, _ = validate_schematic_probe_file(
+                    probe_file,
+                    expected_sheet_uuid=source_result["sheet_uuid"],
+                )
+            native_probe_sha256 = sha256(probe_file.read_bytes()).hexdigest()
             result = get_component_attribute(task["project_path"], requested_component_id, field, probe=probe)
+            result = {
+                **result,
+                "native_probe_file": BASELINE_PROBE_RELATIVE_PATH,
+                "native_probe_sha256": native_probe_sha256,
+            }
         else:
             result = source_result
         result = {**result, "baseline_manifest_sha256": canonical_sha256(current_manifest)}
@@ -329,8 +515,8 @@ def create_plan_step(task_dir, new_value=None, operation="update_schematic_descr
         if not q2_path.is_file():
             raise BoardGuardError("MISSING_PREREQUISITE", "生成计划前必须先执行 get-attribute 查询目标属性与当前值")
         baseline_manifest = _assert_original_unchanged(task)
-        q1 = read_json(q1_path)
-        q2 = read_json(q2_path)
+        q1 = _read_json_dict(q1_path, error_code="INVALID_QUERY_EVIDENCE", role_label="器件查找记录", exit_code=2)
+        q2 = _read_json_dict(q2_path, error_code="INVALID_QUERY_EVIDENCE", role_label="属性查询记录", exit_code=2)
         plan = build_plan(
             user_task=task["user_task"],
             baseline_manifest=baseline_manifest,
@@ -340,6 +526,8 @@ def create_plan_step(task_dir, new_value=None, operation="update_schematic_descr
             operation=operation,
             append_text=append_text,
         )
+        if plan["target"].get("current_value") == "":
+            _verify_initial_fill_native_evidence(task_root, task, plan["target"], baseline_manifest)
     except BoardGuardError as exc:
         _append_tool_call(task_root, "create-plan", args_record, ok=False, error=exc.to_dict())
         raise
@@ -392,8 +580,10 @@ def confirm_plan_step(task_dir, confirmed_by, note="", expected_plan_sha256=None
     try:
         if not plan_path.is_file():
             raise BoardGuardError("MISSING_PLAN", "尚未生成修改计划（缺少 03_plan.json）")
-        plan = read_json(plan_path)
+        plan = _read_json_dict(plan_path, error_code="PLAN_TAMPERED", role_label="修改计划文件", exit_code=2)
         current_manifest = compute_manifest(task["project_path"])
+        if isinstance(plan.get("target"), dict) and plan["target"].get("current_value") == "":
+            _verify_initial_fill_native_evidence(task_root, task, plan["target"], current_manifest)
         contract, confirmation = freeze_contract(
             plan=plan,
             current_baseline_manifest=current_manifest,
@@ -443,9 +633,9 @@ def execute_and_verify_step(task_dir, cli=None):
             raise BoardGuardError("MISSING_PLAN", "缺少修改计划 03_plan.json")
         if not confirm_path.is_file() or not contract_path.is_file():
             raise BoardGuardError("PLAN_NOT_CONFIRMED", "计划尚未确认并冻结，请先执行 confirm-plan")
-        plan = read_json(plan_path)
-        confirmation = read_json(confirm_path)
-        contract = read_json(contract_path)
+        plan = _read_json_dict(plan_path, error_code="PLAN_TAMPERED", role_label="修改计划文件", exit_code=2)
+        confirmation = _read_json_dict(confirm_path, error_code="CONFIRMATION_MISMATCH", role_label="用户确认记录", exit_code=2)
+        contract = _read_json_dict(contract_path, error_code="CONTRACT_TAMPERED", role_label="冻结验收契约", exit_code=2)
         if plan.get("project_path") != task["project_path"]:
             raise BoardGuardError(
                 "PLAN_TAMPERED",

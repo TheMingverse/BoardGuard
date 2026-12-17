@@ -338,9 +338,23 @@ def main():
             neg3_rc in (1, 2)
             and neg3_report["status"] in ("FAIL", "UNKNOWN")
             and neg3_hashes_after == neg3_hashes_before
+            and (
+                neg3_report["status"] == "FAIL"
+                or (
+                    isinstance(neg3_report.get("error"), str)
+                    and options.designator in neg3_report["error"]
+                    and "Description" in neg3_report["error"]
+                    and "not enough values to unpack" not in neg3_report["error"]
+                )
+            )
         ),
         "neg3b_baseline_missing_attr_unknown": (
-            neg3_base_rc == 2 and neg3_base_report["status"] == "UNKNOWN"
+            neg3_base_rc == 2
+            and neg3_base_report["status"] == "UNKNOWN"
+            and isinstance(neg3_base_report.get("error"), str)
+            and options.designator in neg3_base_report["error"]
+            and "Description" in neg3_base_report["error"]
+            and "not enough values to unpack" not in neg3_base_report["error"]
         ),
         "locked_baseline_5_files_preserved": baseline_hashes_after == baseline_hashes_before,
         "source_public_badge_preserved": (

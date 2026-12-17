@@ -1,5 +1,6 @@
 """本地单板单页嘉立创EDA工程的只读检查与查询。"""
 
+import json
 from pathlib import Path
 import sys
 
@@ -14,6 +15,252 @@ from 运行变更实验 import hashes, part_info, project_state, read_json  # no
 # 首个受支持的写入操作只允许原理图实例说明字段 Description。
 WHITELIST_FIELDS = frozenset({"Description"})
 FIELD_TO_OPERATION = {"Description": "update_schematic_description"}
+SCHEMATIC_DOCUMENT_TYPE = 1
+
+
+def _extract_native_schematic_parts(netlist, *, source_label="嘉立创原生读取记录"):
+    """严格校验并解析原理图原生网表，替代直接下标访问以避免原始 TypeError/KeyError。"""
+    if not isinstance(netlist, dict):
+        raise BoardGuardError(
+            "NATIVE_PROBE_INVALID",
+            f"{source_label}缺少有效的原理图网表（netlist 为空或格式异常），本次尚未写入，请重新读取工程。",
+            details={"netlist_type": type(netlist).__name__},
+            exit_code=2,
+        )
+    components = netlist.get("components")
+    if not isinstance(components, dict):
+        raise BoardGuardError(
+            "NATIVE_PROBE_INVALID",
+            f"{source_label}中的器件网表结构异常（components 缺失或格式无效），本次尚未写入，请重新读取工程。",
+            details={"components_type": type(components).__name__},
+            exit_code=2,
+        )
+    parts = {}
+    for uid, component in components.items():
+        if not isinstance(uid, str) or not isinstance(component, dict):
+            raise BoardGuardError(
+                "NATIVE_PROBE_INVALID",
+                f"{source_label}中的器件记录结构异常（uid={uid!r}），本次尚未写入，请重新读取工程。",
+                details={"uid": uid, "component_type": type(component).__name__},
+                exit_code=2,
+            )
+        fields = component.get("props")
+        pins = component.get("pinInfoMap")
+        if not isinstance(fields, dict) or not isinstance(pins, dict):
+            raise BoardGuardError(
+                "NATIVE_PROBE_INVALID",
+                f"{source_label}中的器件 {uid} 缺少有效的 props 或 pinInfoMap 结构，本次尚未写入，请重新读取工程。",
+                details={
+                    "uid": uid,
+                    "props_type": type(fields).__name__,
+                    "pin_info_map_type": type(pins).__name__,
+                },
+                exit_code=2,
+            )
+        ref = fields.get("Designator")
+        if not isinstance(ref, str) or not ref.strip():
+            raise BoardGuardError(
+                "NATIVE_PROBE_INVALID",
+                f"{source_label}中存在缺少有效位号（Designator）的器件记录（uid={uid}），无法可靠核对。",
+                details={"uid": uid, "designator": ref},
+                exit_code=2,
+            )
+        if ref in parts:
+            raise BoardGuardError(
+                "NATIVE_PROBE_INVALID",
+                f"{source_label}中存在重复位号 {ref}，无法唯一定位器件，已停止执行。",
+                details={"designator": ref, "uid": uid},
+                exit_code=2,
+            )
+        parts[ref] = {"uid": uid, "fields": fields, "pins": pins}
+    return parts
+
+
+def validate_schematic_probe_payload(
+    probe,
+    *,
+    expected_sheet_uuid=None,
+    designator=None,
+    field=None,
+    source_label="嘉立创原生读取记录",
+):
+    """统一校验原理图原生读回载荷（value 对象）：文档类型、页面 UUID、网表、器件及 DRC 结构。"""
+    if not isinstance(probe, dict):
+        raise BoardGuardError(
+            "NATIVE_PROBE_INVALID",
+            f"{source_label}内容格式异常（应为 JSON 对象，实际为 {type(probe).__name__}），本次尚未写入，请重新读取工程。",
+            details={"payload_type": type(probe).__name__},
+            exit_code=2,
+        )
+
+    document = probe.get("document")
+    if not isinstance(document, dict):
+        raise BoardGuardError(
+            "NATIVE_PROBE_INVALID",
+            f"{source_label}缺少有效的原理图页面信息（document），本次尚未写入，请重新读取工程。",
+            details={"document_type": type(document).__name__},
+            exit_code=2,
+        )
+
+    doc_type = document.get("documentType")
+    if type(doc_type) is not int or doc_type != SCHEMATIC_DOCUMENT_TYPE:
+        raise BoardGuardError(
+            "NATIVE_PROBE_INVALID",
+            f"{source_label}文档类型不是原理图页（documentType={doc_type!r}），为避免读取错误文档，已停止执行。",
+            details={"expected_document_type": SCHEMATIC_DOCUMENT_TYPE, "actual_document_type": doc_type},
+            exit_code=2,
+        )
+
+    doc_uuid = document.get("uuid")
+    if not isinstance(doc_uuid, str) or not doc_uuid.strip():
+        raise BoardGuardError(
+            "NATIVE_PROBE_INVALID",
+            f"{source_label}缺少有效的原理图页面标识（document.uuid），已停止执行。",
+            details={"document_uuid": doc_uuid},
+            exit_code=2,
+        )
+    if expected_sheet_uuid is not None and doc_uuid != expected_sheet_uuid:
+        raise BoardGuardError(
+            "NATIVE_PROBE_SHEET_MISMATCH",
+            f"当前读取记录来自其他原理图页面（期望页面 {expected_sheet_uuid}，实际页面 {doc_uuid}），"
+            "为避免修改错误的器件，已停止执行。",
+            details={"expected_sheet_uuid": expected_sheet_uuid, "actual_sheet_uuid": doc_uuid},
+            exit_code=2,
+        )
+
+    drc = probe.get("drc")
+    if not isinstance(drc, list):
+        raise BoardGuardError(
+            "NATIVE_PROBE_INVALID",
+            f"{source_label}缺少有效的原理图规则检查列表（drc），本次尚未写入，请重新读取工程。",
+            details={"drc_type": type(drc).__name__},
+            exit_code=2,
+        )
+
+    parts = _extract_native_schematic_parts(probe.get("netlist"), source_label=source_label)
+
+    if designator is not None:
+        if designator not in parts:
+            raise BoardGuardError(
+                "NATIVE_COMPONENT_MISSING",
+                f"嘉立创原生网表中未找到器件 {designator}，本次尚未写入，请检查工程后重新生成计划。",
+                details={"designator": designator, "sheet_uuid": doc_uuid},
+                exit_code=2,
+            )
+        if field is not None:
+            native_fields = parts[designator]["fields"]
+            if field not in native_fields:
+                raise BoardGuardError(
+                    "NATIVE_FIELD_MISSING",
+                    f"嘉立创原生网表中缺少器件 {designator} 的 {field} 字段，本次尚未写入，请检查工程后重新生成计划。",
+                    details={
+                        "designator": designator,
+                        "field": field,
+                        "native_available_fields": sorted(native_fields),
+                    },
+                    exit_code=2,
+                )
+    return document, parts
+
+
+def validate_schematic_probe_file(
+    probe_file,
+    *,
+    expected_sheet_uuid=None,
+    designator=None,
+    field=None,
+):
+    """统一校验磁盘上的嘉立创 CLI 原理图原生响应文件（顶层响应信封 + 载荷结构）。"""
+    path = Path(probe_file)
+    target_hint = f" {designator} 的" if designator else ""
+    if not path.is_file():
+        raise BoardGuardError(
+            "NATIVE_PROBE_MISSING",
+            f"无法确认{target_hint}原始说明。嘉立创读取记录（{path.name}）缺失，本次尚未写入，请重新生成修改计划。",
+            details={"probe_file": str(path), "designator": designator, "field": field},
+            exit_code=2,
+        )
+    try:
+        raw_text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BoardGuardError(
+            "NATIVE_PROBE_INVALID",
+            f"无法读取嘉立创原生读取记录（{path.name}）：{exc}。本次尚未写入，请重新读取工程。",
+            details={"probe_file": str(path), "reason": str(exc)},
+            exit_code=2,
+        ) from exc
+    if not raw_text.strip():
+        raise BoardGuardError(
+            "NATIVE_PROBE_INVALID",
+            f"嘉立创原生读取记录（{path.name}）为空文件，本次尚未写入，请重新读取工程。",
+            details={"probe_file": str(path)},
+            exit_code=2,
+        )
+    try:
+        envelope = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise BoardGuardError(
+            "NATIVE_PROBE_INVALID",
+            f"嘉立创原生读取记录（{path.name}）JSON 格式损坏，本次尚未写入，请重新读取工程。",
+            details={"probe_file": str(path), "reason": str(exc)},
+            exit_code=2,
+        ) from exc
+    if not isinstance(envelope, dict):
+        raise BoardGuardError(
+            "NATIVE_PROBE_INVALID",
+            f"嘉立创原生读取记录（{path.name}）顶层必须是 JSON 对象（实际为 {type(envelope).__name__}），本次尚未写入。",
+            details={"probe_file": str(path), "top_type": type(envelope).__name__},
+            exit_code=2,
+        )
+    if "ok" not in envelope:
+        raise BoardGuardError(
+            "NATIVE_PROBE_INVALID",
+            f"嘉立创原生读取记录（{path.name}）缺少顶层执行状态 ok 字段，本次尚未写入，请重新读取工程。",
+            details={"probe_file": str(path)},
+            exit_code=2,
+        )
+    if envelope["ok"] is not True:
+        raise BoardGuardError(
+            "NATIVE_PROBE_FAILED",
+            f"嘉立创原生读取记录显示读取失败（ok={envelope['ok']!r}），本次尚未写入，请重新读取工程。",
+            details={"probe_file": str(path), "ok": envelope["ok"], "error": envelope.get("error")},
+            exit_code=2,
+        )
+    if envelope.get("error") is not None:
+        raise BoardGuardError(
+            "NATIVE_PROBE_FAILED",
+            f"嘉立创原生读取记录包含错误信息，本次尚未写入，请重新读取工程。",
+            details={"probe_file": str(path), "error": envelope.get("error")},
+            exit_code=2,
+        )
+    exit_file = path.with_suffix(".exit.txt")
+    if exit_file.is_file():
+        try:
+            exit_lines = exit_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            raise BoardGuardError(
+                "NATIVE_PROBE_INVALID",
+                f"无法读取嘉立创原生读取退出状态文件（{exit_file.name}）：{exc}，本次尚未写入。",
+                details={"exit_file": str(exit_file)},
+                exit_code=2,
+            ) from exc
+        first_line = exit_lines[0].strip() if exit_lines else ""
+        if first_line != "0":
+            raise BoardGuardError(
+                "NATIVE_PROBE_FAILED",
+                f"嘉立创原生读取进程退出码异常（{first_line or '空'}），本次尚未写入，请重新读取工程。",
+                details={"exit_file": str(exit_file), "exit_code_line": first_line},
+                exit_code=2,
+            )
+    payload = envelope.get("value")
+    document, parts = validate_schematic_probe_payload(
+        payload,
+        expected_sheet_uuid=expected_sheet_uuid,
+        designator=designator,
+        field=field,
+        source_label=f"嘉立创原生读取记录（{path.name}）",
+    )
+    return payload, document, parts
 
 
 def compute_manifest(project_path):
@@ -250,28 +497,14 @@ def get_component_attribute(project_path, component_id, field, probe=None):
     current_value = source_value
 
     if probe is not None:
-        parts = part_info(probe["netlist"])
-        if designator not in parts:
-            raise BoardGuardError(
-                "NATIVE_COMPONENT_MISSING",
-                f"嘉立创原生网表中未找到位号 {designator}",
-                details={"designator": designator, "component_id": comp_id},
-                exit_code=2,
-            )
+        _, parts = validate_schematic_probe_payload(
+            probe,
+            expected_sheet_uuid=info["sheet_uuid"],
+            designator=designator,
+            field=field_name,
+        )
         native_fields = parts[designator]["fields"]
-        native_field_present = field_name in native_fields
-        if not native_field_present:
-            raise BoardGuardError(
-                "NATIVE_FIELD_MISSING",
-                f"嘉立创原生网表中缺少器件 {designator} 的 {field_name} 字段",
-                details={
-                    "designator": designator,
-                    "component_id": comp_id,
-                    "field": field_name,
-                    "native_available_fields": sorted(native_fields),
-                },
-                exit_code=2,
-            )
+        native_field_present = True
         native_value = native_fields[field_name]
         exact_string_match = (
             source_has_value_key
@@ -279,17 +512,27 @@ def get_component_attribute(project_path, component_id, field, probe=None):
             and isinstance(native_value, str)
             and source_value == native_value
         )
+        # 仅当源记录明确存在 value 键（值为 "" 或 null）且原生网表返回非空合法值时，才按库继承值处理。
+        # 源记录完全缺少 value 键时，即使原生返回非空继承值，也不得视为可写属性状态。
         valid_inherited_value = (
-            source_value in (None, "")
+            source_has_value_key
+            and source_value in (None, "")
             and isinstance(native_value, str)
             and bool(native_value.strip())
         )
-        source_null_or_missing_without_inherited = source_value is None and native_value in (None, "")
+        source_null_without_inherited = (
+            source_has_value_key
+            and source_value is None
+            and native_value in (None, "")
+        )
 
-        if exact_string_match or valid_inherited_value:
+        if not source_has_value_key:
+            # 允许只读查询返回完整诊断（保留 source_has_value_key=False 与原生值），但 current_value 固定为 None 阻止写入。
+            current_value = None
+        elif exact_string_match or valid_inherited_value:
             current_value = native_value
-        elif source_null_or_missing_without_inherited:
-            # 源记录缺失 value 键或为 null 时，即使原生值为 "" 也不得误判为已证实的明确空字符串。
+        elif source_null_without_inherited:
+            # 源记录明确为 null 且无合法非空继承值时，即使原生值为 "" 也不得误判为已证实的明确空字符串。
             current_value = None
         else:
             raise BoardGuardError(

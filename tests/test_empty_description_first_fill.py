@@ -36,7 +36,7 @@ from boardguard.core.project import compute_manifest, get_component_attribute  #
 from boardguard.desktop.app import BoardGuardDesktopApp  # noqa: E402
 from boardguard.workflow.desktop_actions import format_verification_result_text  # noqa: E402
 from boardguard.workflow.planner import run_desktop_planning  # noqa: E402
-from boardguard.workflow.review import format_standalone_review_result  # noqa: E402
+from boardguard.workflow.review import _validate_rule_file, format_standalone_review_result  # noqa: E402
 from boardguard.workflow.session import (  # noqa: E402
     confirm_plan_step,
     create_plan_step,
@@ -279,7 +279,7 @@ class EmptyDescriptionFirstFillTests(unittest.TestCase):
             # 1. 原有非空 Description 继续正常追加
             proj_nonempty = _create_project(tmp_dir / "proj-nonempty", r2_desc_value="已有说明")
             task1 = tmp_dir / "task1"
-            init_task(proj_nonempty, "追加备注", task_dir=task1)
+            init_task(proj_nonempty, "追加备注", task_dir=task1, cli=sys.executable)
             q1 = find_component_step(task1, "R2")["result"]
             with mock.patch("boardguard.workflow.session.read_schematic_probe", return_value=_make_probe(r2_desc="已有说明")):
                 get_attribute_step(task1, q1["component_id"], "Description", use_eda_probe=True)
@@ -292,7 +292,7 @@ class EmptyDescriptionFirstFillTests(unittest.TestCase):
                 with self.subTest(source_value=src_val):
                     proj_inh = _create_project(tmp_dir / f"proj-inh-{src_val}", r2_desc_value=src_val)
                     task2 = tmp_dir / f"task-inh-{src_val}"
-                    init_task(proj_inh, "在继承说明末尾追加备注", task_dir=task2)
+                    init_task(proj_inh, "在继承说明末尾追加备注", task_dir=task2, cli=sys.executable)
                     q1_i = find_component_step(task2, "R2")["result"]
                     inherited = "器件库继承说明:4.7kΩ"
                     with mock.patch(
@@ -343,6 +343,7 @@ class EmptyDescriptionFirstFillTests(unittest.TestCase):
                         user_task=kwargs["user_task"],
                         edit_mode=kwargs["edit_mode"],
                         model_client=client,
+                        cli=sys.executable,
                         task_dir=task_dir,
                         use_eda_probe=True,
                         on_progress=kwargs.get("on_progress"),
@@ -410,7 +411,7 @@ class EmptyDescriptionFirstFillTests(unittest.TestCase):
             for native_val in (None, ""):
                 with self.subTest(case="null_value", native_val=native_val):
                     t_dir = tmp_dir / f"task-null-{native_val}"
-                    init_task(p_null, "首次填写 R2", task_dir=t_dir)
+                    init_task(p_null, "首次填写 R2", task_dir=t_dir, cli=sys.executable)
                     q1 = find_component_step(t_dir, "R2")["result"]
                     with mock.patch(
                         "boardguard.workflow.session.read_schematic_probe",
@@ -426,7 +427,7 @@ class EmptyDescriptionFirstFillTests(unittest.TestCase):
             # 4. 源记录缺少 value 键（即使原生返回 ""，也必须拦截）
             p_nokey = _create_project(tmp_dir / "p-nokey", r2_desc_value=_MISSING)
             t_nokey = tmp_dir / "task-nokey"
-            init_task(p_nokey, "首次填写 R2", task_dir=t_nokey)
+            init_task(p_nokey, "首次填写 R2", task_dir=t_nokey, cli=sys.executable)
             q1 = find_component_step(t_nokey, "R2")["result"]
             with mock.patch("boardguard.workflow.session.read_schematic_probe", return_value=_make_probe(r2_desc="")):
                 q2 = get_attribute_step(t_nokey, q1["component_id"], "Description", use_eda_probe=True)["result"]
@@ -442,7 +443,7 @@ class EmptyDescriptionFirstFillTests(unittest.TestCase):
                 with self.subTest(case="whitespace_only", ws=repr(ws)):
                     p_ws = _create_project(tmp_dir / f"p-ws-{idx}", r2_desc_value=ws)
                     t_ws = tmp_dir / f"task-ws-{idx}"
-                    init_task(p_ws, "首次填写 R2", task_dir=t_ws)
+                    init_task(p_ws, "首次填写 R2", task_dir=t_ws, cli=sys.executable)
                     q1 = find_component_step(t_ws, "R2")["result"]
                     with mock.patch("boardguard.workflow.session.read_schematic_probe", return_value=_make_probe(r2_desc=ws)):
                         get_attribute_step(t_ws, q1["component_id"], "Description", use_eda_probe=True)
@@ -516,7 +517,7 @@ class EmptyDescriptionFirstFillTests(unittest.TestCase):
 
             # 10 & 11. 目标内容为空或仅包含空白字符（追加模式、替换模式与独立验收契约均拦截）
             t_ok = tmp_dir / "task-bad-target"
-            init_task(project, "首次填写 R2", task_dir=t_ok)
+            init_task(project, "首次填写 R2", task_dir=t_ok, cli=sys.executable)
             q1_ok = find_component_step(t_ok, "R2")["result"]
             with mock.patch("boardguard.workflow.session.read_schematic_probe", return_value=_make_probe(r2_desc="")):
                 get_attribute_step(t_ok, q1_ok["component_id"], "Description", use_eda_probe=True)
@@ -588,6 +589,7 @@ class EmptyDescriptionFirstFillTests(unittest.TestCase):
                                 "首次填写 R2 说明",
                                 edit_mode=EDIT_MODE_APPEND,
                                 model_client=client,
+                                cli=sys.executable,
                                 task_dir=t_model,
                                 use_eda_probe=True,
                             )
@@ -869,6 +871,517 @@ class EmptyDescriptionFirstFillTests(unittest.TestCase):
             )
             self.assertEqual(u4_fail["status"], "FAIL")
             self.assertIn("发现未授权的工程源记录变更", u4_fail["findings"])
+
+    # ------------------------------------------------------------------
+    # F1 专项回归（7.1 & 7.4）：原生证据完整性、缓存失效重查、写入前拦截证明
+    # ------------------------------------------------------------------
+    def test_f1_native_probe_integrity_and_early_interception_before_write(self):
+        # 1. 正常正例对照：证实测试替身与写入器计数器确实会触发（writer_calls == 1）
+        with TemporaryDirectory(prefix="BoardGuard-f1-control-") as tmp:
+            tmp_dir = Path(tmp)
+            project, task_dir, sentinel, _, _, _, _, _ = _prepare_confirmed_empty_task(tmp_dir)
+            orig_hashes = compute_manifest(project)
+            with (
+                mock.patch("boardguard.workflow.session.query_doctor", return_value={"connected": True}),
+                mock.patch(
+                    "boardguard.workflow.session.execute_whitelisted_edit",
+                    side_effect=RuntimeError("control_writer_reached"),
+                ) as writer_mock,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "control_writer_reached"):
+                    execute_and_verify_step(task_dir, cli=str(sentinel))
+            self.assertEqual(writer_mock.call_count, 1)
+            self.assertTrue((task_dir / "05_baseline_snapshot").is_dir())
+            self.assertTrue((task_dir / "05_candidate_copy").is_dir())
+            self.assertEqual(compute_manifest(project), orig_hashes)
+
+        # 2~15. 全部异常原生证据与属性查询冲突：必须在复制副本和调用写入器前拦截且记入 tool_calls.json
+        def _mutate_probe(td: Path, mutator):
+            probe_path = td / "evidence" / "baseline-probe" / "baseline-schematic.json"
+            data = json.loads(probe_path.read_text(encoding="utf-8"))
+            mutator(data, probe_path)
+            if probe_path.is_file() and isinstance(data, dict):
+                probe_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        def _strip_probe_sha_binding(td: Path):
+            """同时验证即使移除可选指纹绑定（兼容历史计划），语义校验仍能独立拦下各类异常。"""
+            for fname in ("02_get_attribute.json", "03_plan.json", "04_confirmation.json"):
+                fp = td / fname
+                if not fp.is_file():
+                    continue
+                obj = json.loads(fp.read_text(encoding="utf-8"))
+                if not isinstance(obj, dict):
+                    continue
+                if fname == "02_get_attribute.json":
+                    obj.pop("native_probe_sha256", None)
+                elif fname == "03_plan.json":
+                    obj["target"].pop("native_probe_sha256", None)
+                    body = {
+                        k: obj[k]
+                        for k in (
+                            "plan_version",
+                            "operation",
+                            "user_task",
+                            "project_path",
+                            "baseline_files",
+                            "target",
+                            "allowed_scope",
+                        )
+                    }
+                    obj["plan_sha256"] = canonical_sha256(body)
+                elif fname == "04_confirmation.json":
+                    plan_obj = json.loads((td / "03_plan.json").read_text(encoding="utf-8"))
+                    obj["frozen_target"].pop("native_probe_sha256", None)
+                    obj["plan_sha256"] = plan_obj["plan_sha256"]
+                fp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+
+        def _mutate_q2(td: Path, fn):
+            q2_path = td / "02_get_attribute.json"
+            obj = json.loads(q2_path.read_text(encoding="utf-8"))
+            res = fn(obj)
+            if isinstance(res, str):
+                q2_path.write_text(res, encoding="utf-8")
+            else:
+                q2_path.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+
+        abnormal_cases = [
+            (
+                "missing_probe_file",
+                lambda td: (td / "evidence" / "baseline-probe" / "baseline-schematic.json").unlink(),
+                ("EMPTY_VALUE_EVIDENCE_INVALID",),
+                False,
+            ),
+            (
+                "probe_ok_false_with_value",
+                lambda td: _mutate_probe(td, lambda d, _: d.__setitem__("ok", False)),
+                ("NATIVE_PROBE_FAILED",),
+                True,
+            ),
+            (
+                "probe_missing_ok_key",
+                lambda td: _mutate_probe(td, lambda d, _: d.pop("ok", None)),
+                ("NATIVE_PROBE_INVALID",),
+                True,
+            ),
+            (
+                "probe_wrong_document_uuid",
+                lambda td: _mutate_probe(td, lambda d, _: d["value"]["document"].__setitem__("uuid", "other-sheet-uuid")),
+                ("NATIVE_PROBE_SHEET_MISMATCH",),
+                True,
+            ),
+            (
+                "probe_missing_document",
+                lambda td: _mutate_probe(td, lambda d, _: d["value"].pop("document", None)),
+                ("NATIVE_PROBE_INVALID",),
+                True,
+            ),
+            (
+                "probe_wrong_document_type_pcb",
+                lambda td: _mutate_probe(td, lambda d, _: d["value"]["document"].__setitem__("documentType", 3)),
+                ("NATIVE_PROBE_INVALID",),
+                True,
+            ),
+            (
+                "probe_wrong_document_type_bool",
+                lambda td: _mutate_probe(td, lambda d, _: d["value"]["document"].__setitem__("documentType", True)),
+                ("NATIVE_PROBE_INVALID",),
+                True,
+            ),
+            (
+                "probe_null_netlist",
+                lambda td: _mutate_probe(td, lambda d, _: d["value"].__setitem__("netlist", None)),
+                ("NATIVE_PROBE_INVALID",),
+                True,
+            ),
+            (
+                "probe_invalid_components_list",
+                lambda td: _mutate_probe(td, lambda d, _: d["value"]["netlist"].__setitem__("components", [])),
+                ("NATIVE_PROBE_INVALID",),
+                True,
+            ),
+            (
+                "probe_component_missing_props",
+                lambda td: _mutate_probe(
+                    td, lambda d, _: d["value"]["netlist"]["components"]["uid-r2"].__setitem__("props", None)
+                ),
+                ("NATIVE_PROBE_INVALID",),
+                True,
+            ),
+            (
+                "probe_missing_target_component",
+                lambda td: _mutate_probe(td, lambda d, _: d["value"]["netlist"]["components"].pop("uid-r2", None)),
+                ("NATIVE_COMPONENT_MISSING",),
+                True,
+            ),
+            (
+                "probe_missing_target_field",
+                lambda td: _mutate_probe(
+                    td, lambda d, _: d["value"]["netlist"]["components"]["uid-r2"]["props"].pop("Description", None)
+                ),
+                ("NATIVE_FIELD_MISSING",),
+                True,
+            ),
+            (
+                "probe_nonzero_exit_file",
+                lambda td: (td / "evidence" / "baseline-probe" / "baseline-schematic.exit.txt").write_text("1\nerr\n", encoding="utf-8"),
+                ("NATIVE_PROBE_FAILED",),
+                True,
+            ),
+            (
+                "probe_sha256_tampered_with_binding_active",
+                lambda td: _mutate_probe(td, lambda d, _: d.__setitem__("extra_tamper", 1)),
+                ("EMPTY_VALUE_EVIDENCE_INVALID",),
+                False,
+            ),
+            (
+                "q2_current_value_conflicts_with_dual_empty",
+                lambda td: _mutate_q2(td, lambda o: o.__setitem__("current_value", "非空冲突值")),
+                ("EMPTY_VALUE_EVIDENCE_INVALID",),
+                False,
+            ),
+            (
+                "q2_replaced_with_other_target",
+                lambda td: _mutate_q2(td, lambda o: o.update({"designator": "R1", "component_id": "comp-r1"})),
+                ("EMPTY_VALUE_EVIDENCE_INVALID",),
+                False,
+            ),
+            (
+                "q2_replaced_with_other_sheet",
+                lambda td: _mutate_q2(td, lambda o: o.__setitem__("sheet_uuid", "other-sheet-9999")),
+                ("EMPTY_VALUE_EVIDENCE_INVALID",),
+                False,
+            ),
+            (
+                "q2_is_json_array",
+                lambda td: (td / "02_get_attribute.json").write_text("[]", encoding="utf-8"),
+                ("EMPTY_VALUE_EVIDENCE_INVALID",),
+                False,
+            ),
+            (
+                "q2_is_empty_file",
+                lambda td: (td / "02_get_attribute.json").write_text("   ", encoding="utf-8"),
+                ("EMPTY_VALUE_EVIDENCE_INVALID",),
+                False,
+            ),
+            (
+                "q2_is_broken_json",
+                lambda td: (td / "02_get_attribute.json").write_text("{broken json", encoding="utf-8"),
+                ("EMPTY_VALUE_EVIDENCE_INVALID",),
+                False,
+            ),
+        ]
+
+        for label, mutate_fn, expected_codes, strip_sha in abnormal_cases:
+            with self.subTest(case=label), TemporaryDirectory(prefix=f"BoardGuard-f1-{label}-") as tmp:
+                tmp_dir = Path(tmp)
+                project, task_dir, sentinel, flag, _, _, _, _ = _prepare_confirmed_empty_task(tmp_dir)
+                orig_hashes = compute_manifest(project)
+                if strip_sha:
+                    _strip_probe_sha_binding(task_dir)
+                mutate_fn(task_dir)
+                with (
+                    mock.patch("boardguard.workflow.session.query_doctor", return_value={}),
+                    mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_mock,
+                    mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_mock,
+                ):
+                    with self.assertRaises(BoardGuardError) as ctx:
+                        execute_and_verify_step(task_dir, cli=str(sentinel))
+                self.assertIn(ctx.exception.code, expected_codes)
+                self.assertEqual(writer_mock.call_count, 0)
+                self.assertEqual(native_mock.call_count, 0)
+                self.assertFalse(flag.exists())
+                self.assertFalse((task_dir / "05_baseline_snapshot").exists())
+                self.assertFalse((task_dir / "05_candidate_copy").exists())
+                self.assertFalse((task_dir / "05_execution.json").exists())
+                self.assertEqual(compute_manifest(project), orig_hashes)
+                log_entries = json.loads((task_dir / "tool_calls.json").read_text(encoding="utf-8"))
+                self.assertFalse(log_entries[-1]["ok"])
+                self.assertEqual(log_entries[-1]["step"], "execute-and-verify")
+                self.assertEqual(log_entries[-1]["error"]["error_code"], ctx.exception.code)
+                self.assertTrue(log_entries[-1]["error"]["error"].strip())
+
+        # 16. 原生缓存损坏/失败/错页时再次查询：必须放弃失效缓存并重新调用 read_schematic_probe
+        cache_corruptions = [
+            ("cache_ok_false", lambda p: p.write_text(json.dumps({"ok": False, "value": _make_probe(r2_desc="")}), encoding="utf-8")),
+            (
+                "cache_wrong_sheet",
+                lambda p: p.write_text(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "value": {
+                                **_make_probe(r2_desc=""),
+                                "document": {"uuid": "other-sheet", "documentType": 1},
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                ),
+            ),
+            ("cache_broken_json", lambda p: p.write_text("{corrupt", encoding="utf-8")),
+            (
+                "cache_null_netlist",
+                lambda p: p.write_text(
+                    json.dumps({"ok": True, "value": {**_make_probe(r2_desc=""), "netlist": None}}),
+                    encoding="utf-8",
+                ),
+            ),
+        ]
+        for label, corrupt_fn in cache_corruptions:
+            # 16a: 重查失败 -> 不沿用坏缓存，不生成 02_get_attribute.json，无法生成计划，且失败写入 tool_calls.json
+            with self.subTest(case=f"{label}_reprobe_fail"), TemporaryDirectory(prefix=f"BoardGuard-cache-fail-") as tmp:
+                tmp_dir = Path(tmp)
+                project = _create_project(tmp_dir / "proj", r2_desc_value="")
+                task_dir = tmp_dir / "task"
+                init_task(project, "首次填写 R2", task_dir=task_dir, cli=sys.executable)
+                q1 = find_component_step(task_dir, "R2")["result"]
+                probe_file = task_dir / "evidence" / "baseline-probe" / "baseline-schematic.json"
+                probe_file.parent.mkdir(parents=True, exist_ok=True)
+                corrupt_fn(probe_file)
+                with mock.patch(
+                    "boardguard.workflow.session.read_schematic_probe",
+                    side_effect=RuntimeError("simulated_reprobe_failure"),
+                ) as reprobe_mock:
+                    with self.assertRaises(BoardGuardError) as ctx:
+                        get_attribute_step(task_dir, q1["component_id"], "Description", use_eda_probe=True)
+                self.assertEqual(reprobe_mock.call_count, 1)
+                self.assertEqual(ctx.exception.code, "EDA_READ_FAILED")
+                self.assertFalse((task_dir / "02_get_attribute.json").exists())
+                self.assertFalse(probe_file.exists())
+                with self.assertRaises(BoardGuardError) as plan_ctx:
+                    create_plan_step(task_dir, append_text="合法首填")
+                self.assertEqual(plan_ctx.exception.code, "MISSING_PREREQUISITE")
+                self.assertFalse((task_dir / "03_plan.json").exists())
+
+            # 16b: 重查返回有效新数据 -> 刷新缓存并正常生成计划
+            with self.subTest(case=f"{label}_reprobe_ok"), TemporaryDirectory(prefix=f"BoardGuard-cache-ok-") as tmp:
+                tmp_dir = Path(tmp)
+                project = _create_project(tmp_dir / "proj", r2_desc_value="")
+                task_dir = tmp_dir / "task"
+                init_task(project, "首次填写 R2", task_dir=task_dir, cli=sys.executable)
+                q1 = find_component_step(task_dir, "R2")["result"]
+                probe_file = task_dir / "evidence" / "baseline-probe" / "baseline-schematic.json"
+                probe_file.parent.mkdir(parents=True, exist_ok=True)
+                corrupt_fn(probe_file)
+                with mock.patch(
+                    "boardguard.workflow.session.read_schematic_probe",
+                    return_value=_make_probe(r2_desc=""),
+                ) as reprobe_mock:
+                    q2 = get_attribute_step(task_dir, q1["component_id"], "Description", use_eda_probe=True)["result"]
+                self.assertEqual(reprobe_mock.call_count, 1)
+                self.assertEqual(q2["current_value"], "")
+                self.assertTrue(q2.get("native_probe_sha256"))
+                plan = create_plan_step(task_dir, append_text="重查后合法首填")["plan"]
+                self.assertEqual(plan["status"], "PENDING_CONFIRMATION")
+                self.assertEqual(plan["target"]["native_probe_sha256"], q2["native_probe_sha256"])
+
+    # ------------------------------------------------------------------
+    # F2 专项回归（7.2）：缺 value 键与合法继承值在查询、规划、直接执行器与独立验收器全链路一致
+    # ------------------------------------------------------------------
+    def test_f2_missing_value_key_vs_inherited_value_consistency_across_all_layers(self):
+        # 1. 源记录完全缺少 value 键 + 原生返回非空继承值 / "" / None -> 全链路统一拒绝进入可执行计划与写入
+        for native_label, native_val in (("inherited", "库继承说明"), ("empty", ""), ("null", None)):
+            with self.subTest(missing_key_native=native_label), TemporaryDirectory(prefix="BoardGuard-f2-nokey-") as tmp:
+                tmp_dir = Path(tmp)
+                project = _create_project(tmp_dir / "proj", r2_desc_value=_MISSING)
+                task_dir = tmp_dir / "task"
+                init_task(project, "追加说明", task_dir=task_dir, cli=sys.executable)
+                q1 = find_component_step(task_dir, "R2")["result"]
+                with mock.patch(
+                    "boardguard.workflow.session.read_schematic_probe",
+                    return_value=_make_probe(r2_desc=native_val),
+                ):
+                    q2 = get_attribute_step(task_dir, q1["component_id"], "Description", use_eda_probe=True)["result"]
+                self.assertFalse(q2["source_has_value_key"])
+                self.assertIsNone(q2["current_value"])
+                self.assertEqual(q2["native_value"], native_val)
+                with self.assertRaises(BoardGuardError) as ctx:
+                    create_plan_step(task_dir, append_text=" [备注]")
+                self.assertEqual(ctx.exception.code, "MISSING_ATTRIBUTE_VALUE_KEY")
+                self.assertFalse((task_dir / "03_plan.json").exists())
+
+                # 即使手动把 current_value 伪造成非空值传入 build_plan，只要 source_has_value_key=False 仍拦截
+                with self.assertRaises(BoardGuardError) as plan_ctx:
+                    build_plan(
+                        user_task="追加说明",
+                        baseline_manifest=compute_manifest(project),
+                        query1_result=q1,
+                        query2_result={**q2, "current_value": "伪造继承值"},
+                        append_text=" [备注]",
+                    )
+                self.assertEqual(plan_ctx.exception.code, "MISSING_ATTRIBUTE_VALUE_KEY")
+
+                # 绕过规划器直接调用受限执行器 execute_whitelisted_edit -> 同样在写入前拒绝，native_modify_attribute=0
+                for target_current in ("", "库继承说明"):
+                    direct_target = {
+                        "designator": "R2",
+                        "component_id": "comp-r2",
+                        "sheet_uuid": "sheet-uuid-0001",
+                        "schematic_path": "sch/Schematic1/P1.esch2",
+                        "field": "Description",
+                        "attribute_key": ["ATTR", "attr-r2-desc"],
+                        "attribute_id": "attr-r2-desc",
+                        "current_value": target_current,
+                        "new_value": (target_current + " [备注]").strip(),
+                        "value_source": "easyeda_native_and_source",
+                    }
+                    with mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_mock:
+                        with self.assertRaises(BoardGuardError) as exec_ctx:
+                            execute_whitelisted_edit(
+                                sys.executable,
+                                project,
+                                "update_schematic_description",
+                                direct_target,
+                                tmp_dir / f"ev-{target_current or 'empty'}",
+                            )
+                    self.assertEqual(exec_ctx.exception.code, "PLAN_TARGET_MISMATCH")
+                    self.assertIn("缺少 value 键", exec_ctx.exception.message)
+                    self.assertEqual(native_mock.call_count, 0)
+
+                # 独立验收器对缺少 value 键的基线同样明确拒绝
+                cand = tmp_dir / "cand"
+                shutil.copytree(project, cand)
+                _update_attr_in_project(cand, "attr-r2-desc", "库继承说明 [备注]", ticket=25, z_index=29)
+                with self.assertRaises(ValueError) as judge_ctx:
+                    judge(
+                        project,
+                        cand,
+                        (_make_probe(r2_desc="库继承说明"), _make_probe(r2_desc="库继承说明 [备注]")),
+                        (compute_manifest(project), compute_manifest(cand)),
+                        {"version": 1, "designator": "R2", "field": "Description", "before": "库继承说明", "after": "库继承说明 [备注]"},
+                    )
+                self.assertIn("缺少 value 键", str(judge_ctx.exception))
+
+        # 2. 明确 value:null 与明确 value:"" 搭配非空继承值，以及正常非空追加/替换 -> 均保持原有已验证能力
+        for label, src_val, nat_val, mode, text in (
+            ("explicit_null_inherited", None, "库继承说明", EDIT_MODE_APPEND, " [续写]"),
+            ("explicit_empty_inherited", "", "库继承说明", EDIT_MODE_APPEND, " [续写]"),
+            ("normal_nonempty_append", "原始说明", "原始说明", EDIT_MODE_APPEND, " [追加]"),
+            ("normal_nonempty_replace", "原始说明", "原始说明", EDIT_MODE_REPLACE, "整段替换新说明"),
+        ):
+            with self.subTest(consistent_case=label), TemporaryDirectory(prefix=f"BoardGuard-f2-{label}-") as tmp:
+                tmp_dir = Path(tmp)
+                project = _create_project(tmp_dir / "proj", r2_desc_value=src_val)
+                task_dir = tmp_dir / "task"
+                init_task(project, "修改说明", task_dir=task_dir, cli=sys.executable)
+                q1 = find_component_step(task_dir, "R2")["result"]
+                with mock.patch("boardguard.workflow.session.read_schematic_probe", return_value=_make_probe(r2_desc=nat_val)):
+                    q2 = get_attribute_step(task_dir, q1["component_id"], "Description", use_eda_probe=True)["result"]
+                self.assertTrue(q2["source_has_value_key"])
+                self.assertEqual(q2["current_value"], nat_val)
+                if mode == EDIT_MODE_APPEND:
+                    plan = create_plan_step(task_dir, append_text=text)["plan"]
+                    expected_after = nat_val + text
+                else:
+                    plan = create_plan_step(task_dir, new_value=text)["plan"]
+                    expected_after = text
+                self.assertEqual(plan["target"]["new_value"], expected_after)
+                with mock.patch("boardguard.adapters.easyeda.native_modify_attribute", return_value={"ok": True}) as native_mock:
+                    execute_whitelisted_edit(
+                        sys.executable,
+                        project,
+                        plan["operation"],
+                        plan["target"],
+                        tmp_dir / "ev",
+                    )
+                self.assertEqual(native_mock.call_count, 1)
+
+    # ------------------------------------------------------------------
+    # F3 专项回归（7.3）：非法验收规则 field 类型、损坏原生网表与缺失属性的可读中文报错
+    # ------------------------------------------------------------------
+    def test_f3_malformed_rules_null_netlist_and_readable_missing_attribute_errors(self):
+        with TemporaryDirectory(prefix="BoardGuard-f3-") as tmp:
+            tmp_dir = Path(tmp)
+            # 1. 合法 Description 与 Value 规则继续通过
+            for idx, valid_rule in enumerate(
+                (
+                    {"version": 1, "designator": "R2", "field": "Description", "before": "", "after": "首填说明"},
+                    {"version": 1, "designator": "R2", "field": "Value", "before": "4.7kΩ", "after": "10kΩ"},
+                )
+            ):
+                p = tmp_dir / f"valid-{idx}.json"
+                p.write_text(json.dumps(valid_rule, ensure_ascii=False), encoding="utf-8")
+                _, _, parsed, _ = _validate_rule_file(p)
+                self.assertEqual(parsed, valid_rule)
+
+            # 2. 非法 field 输入（空串、null、数组、对象、数字、布尔值、未授权字段）均产生结构化中文错误，不暴露 TypeError
+            bad_fields = [
+                ("empty_str", ""),
+                ("none", None),
+                ("list", []),
+                ("dict", {}),
+                ("number", 123),
+                ("bool_true", True),
+                ("bool_false", False),
+                ("unauthorized", "Footprint"),
+            ]
+            for label, bad_field in bad_fields:
+                with self.subTest(bad_field=label):
+                    raw = json.dumps(
+                        {"version": 1, "designator": "C2", "field": bad_field, "before": "旧值", "after": "新值"},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    with self.assertRaises(ValueError) as v_ctx:
+                        read_contract(raw)
+                    self.assertNotIn("unhashable", str(v_ctx.exception))
+
+                    rule_path = tmp_dir / f"bad-{label}.json"
+                    rule_path.write_bytes(raw)
+                    with self.assertRaises(BoardGuardError) as b_ctx:
+                        _validate_rule_file(rule_path)
+                    self.assertEqual(b_ctx.exception.code, "INVALID_RULE_FILE")
+                    self.assertNotIn("unhashable", b_ctx.exception.message)
+
+            # 3. 规则文件非 JSON 对象 / 损坏 JSON / 空文件
+            for label, content in (("array", "[]"), ("broken", "{bad"), ("empty", "")):
+                with self.subTest(bad_rule_file=label):
+                    rp = tmp_dir / f"bad-file-{label}.json"
+                    rp.write_text(content, encoding="utf-8")
+                    with self.assertRaises(BoardGuardError) as b_ctx:
+                        _validate_rule_file(rp)
+                    self.assertEqual(b_ctx.exception.code, "INVALID_RULE_FILE")
+
+            # 4. 独立验收器 judge：缺失目标属性（基线 / 候选）与 netlist=None 均输出可读中文原因（无 unpack / subscriptable）
+            base_ok = _create_project(tmp_dir / "base-ok", r2_desc_value="")
+            cand_missing = _create_project(tmp_dir / "cand-missing", omit_r2_desc=True)
+            contract = {"version": 1, "designator": "R2", "field": "Description", "before": "", "after": "新说明"}
+
+            with self.assertRaises(ValueError) as cand_ctx:
+                judge(
+                    base_ok,
+                    cand_missing,
+                    (_make_probe(r2_desc=""), _make_probe(r2_desc="")),
+                    (compute_manifest(base_ok), compute_manifest(cand_missing)),
+                    contract,
+                )
+            self.assertIn("候选工程", str(cand_ctx.exception))
+            self.assertIn("R2", str(cand_ctx.exception))
+            self.assertIn("Description", str(cand_ctx.exception))
+            self.assertNotIn("not enough values to unpack", str(cand_ctx.exception))
+
+            with self.assertRaises(ValueError) as base_ctx:
+                judge(
+                    cand_missing,
+                    base_ok,
+                    (_make_probe(r2_desc=""), _make_probe(r2_desc="新说明")),
+                    (compute_manifest(cand_missing), compute_manifest(base_ok)),
+                    contract,
+                )
+            self.assertIn("基线工程", str(base_ctx.exception))
+            self.assertIn("R2", str(base_ctx.exception))
+            self.assertIn("Description", str(base_ctx.exception))
+            self.assertNotIn("not enough values to unpack", str(base_ctx.exception))
+
+            with self.assertRaises(ValueError) as nl_ctx:
+                judge(
+                    base_ok,
+                    base_ok,
+                    ({**_make_probe(r2_desc=""), "netlist": None}, _make_probe(r2_desc="")),
+                    (compute_manifest(base_ok), compute_manifest(base_ok)),
+                    contract,
+                )
+            self.assertIn("netlist", str(nl_ctx.exception))
+            self.assertNotIn("not subscriptable", str(nl_ctx.exception))
 
 
 if __name__ == "__main__":

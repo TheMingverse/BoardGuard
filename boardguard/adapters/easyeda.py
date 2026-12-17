@@ -11,6 +11,7 @@ from time import sleep
 
 from boardguard.core.contract import OPERATION_WHITELIST
 from boardguard.core.errors import BoardGuardError
+from boardguard.core.project import validate_schematic_probe_payload
 from boardguard.core.paths import (
     INTERNAL_VERIFY_FLAG,
     ensure_runtime_import_paths,
@@ -81,6 +82,12 @@ def read_schematic_probe(cli, project_path, evidence_dir, label="baseline"):
             if hashes(copy_dir) != before_hashes:
                 raise BoardGuardError("INPUT_CHANGED", "工程在复制期间发生变化", exit_code=2)
             probe = client.read_project(label, copy_dir, ["schematic"])["schematic"]
+            _, _, expected_sheet_uuid = source(copy_dir, "schematic")
+            validate_schematic_probe_payload(
+                probe,
+                expected_sheet_uuid=expected_sheet_uuid,
+                source_label="嘉立创原生原理图读回",
+            )
             if hashes(copy_dir) != before_hashes:
                 raise BoardGuardError("PROBE_MUTATED_COPY", "只读探针执行期间工程副本发生变化", exit_code=2)
     except BoardGuardError:
@@ -157,15 +164,17 @@ def native_modify_attribute(cli, project_path, designator, field, new_value, evi
 
 def execute_whitelisted_edit(cli, candidate_copy, operation, target, evidence_dir):
     """白名单受限执行器：核对操作类型与副本目标对象后，仅调用内置固定脚本。"""
-    if operation not in OPERATION_WHITELIST or operation not in _WHITELIST_SCRIPTS:
+    if not isinstance(operation, str) or operation not in OPERATION_WHITELIST or operation not in _WHITELIST_SCRIPTS:
         raise BoardGuardError(
             "UNSUPPORTED_OPERATION",
             f"受限执行器拒绝未在白名单内的操作: {operation}",
             details={"operation": operation, "allowed_operations": sorted(_WHITELIST_SCRIPTS)},
         )
+    if not isinstance(target, dict):
+        raise BoardGuardError("PLAN_TARGET_MISMATCH", "冻结计划中的目标结构无效，本次尚未写入。")
     expected_field = OPERATION_WHITELIST[operation]["field"]
     field = target.get("field")
-    if field != expected_field:
+    if not isinstance(field, str) or field != expected_field:
         raise BoardGuardError(
             "UNSUPPORTED_WRITE_FIELD",
             f"受限执行器拒绝字段 {field}；操作 {operation} 仅允许 {expected_field}",
@@ -174,7 +183,7 @@ def execute_whitelisted_edit(cli, candidate_copy, operation, target, evidence_di
     copy_root = Path(candidate_copy).resolve()
     try:
         _, _, live_sheet_uuid = source(copy_root, "schematic")
-        _, _, live_attr_key, live_body = resolve_attribute(copy_root, target["designator"], field)
+        _, _, live_attr_key, live_body = resolve_attribute(copy_root, target["designator"], field, role="候选副本")
     except (ValueError, KeyError, OSError) as exc:
         raise BoardGuardError(
             "PLAN_TARGET_MISMATCH",
@@ -200,8 +209,19 @@ def execute_whitelisted_edit(cli, candidate_copy, operation, target, evidence_di
             "副本目标器件 ID 与冻结计划不匹配",
             details={"expected": target["component_id"], "actual": live_body.get("parentId")},
         )
+    # 无论首次填写还是非空更新，源属性记录完全缺少 value 键时均禁止进入嘉立创原生写入。
+    if "value" not in live_body:
+        raise BoardGuardError(
+            "PLAN_TARGET_MISMATCH",
+            f"副本中器件 {target['designator']} 的 {field} 源属性记录缺少 value 键，本次尚未写入，请检查工程属性结构。",
+            details={
+                "expected": target["current_value"],
+                "has_value_key": False,
+                "actual": None,
+            },
+        )
     if target["current_value"] == "":
-        # 首次填写分支：不得将缺少 value 键、None 或空白字符与严格空字符串 "" 视为等价。
+        # 首次填写分支：不得将 None 或空白字符与严格空字符串 "" 视为等价。
         if target.get("value_source") != "easyeda_native_and_source":
             raise BoardGuardError(
                 "EMPTY_VALUE_EVIDENCE_INVALID",
@@ -209,17 +229,17 @@ def execute_whitelisted_edit(cli, candidate_copy, operation, target, evidence_di
                 details={"value_source": target.get("value_source")},
                 exit_code=2,
             )
-        if "value" not in live_body or not isinstance(live_body["value"], str) or live_body["value"] != "":
+        if not isinstance(live_body["value"], str) or live_body["value"] != "":
             raise BoardGuardError(
                 "PLAN_TARGET_MISMATCH",
-                "副本当前属性值不满足已批准的明确空字符串条件（缺少 value 键、为 null 或已发生变化）",
+                "副本当前属性值不满足已批准的明确空字符串条件（为 null 或已发生变化）",
                 details={
                     "expected": "",
-                    "has_value_key": "value" in live_body,
+                    "has_value_key": True,
                     "actual": live_body.get("value"),
                 },
             )
-    elif live_body.get("value") not in (None, "", target["current_value"]):
+    elif live_body["value"] not in (None, "", target["current_value"]):
         raise BoardGuardError(
             "PLAN_TARGET_MISMATCH",
             "副本当前属性值与冻结计划原值不匹配",
