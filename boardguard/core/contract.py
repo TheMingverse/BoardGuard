@@ -258,17 +258,50 @@ def build_plan(
             exit_code=2,
         )
 
-    # 源记录完全缺少 value 键时（无论原生网表返回 ""、null 或非空库继承值），统一禁止生成可执行计划。
-    if query2_result.get("source_has_value_key") is False:
-        raise BoardGuardError(
-            "MISSING_ATTRIBUTE_VALUE_KEY",
-            f"器件 {designator} 的 {actual_field} 源属性记录缺少 value 键，不支持生成可执行修改计划，请先检查工程属性结构。",
-            details={
-                "source_has_value_key": False,
-                "source_value": query2_result.get("source_value"),
-                "native_value": query2_result.get("native_value"),
-            },
-        )
+    # 源记录完全缺少 value 键或辅助标志存在非法类型/显式冲突时，统一禁止生成可执行计划。
+    if "source_has_value_key" in query2_result:
+        src_has_key = query2_result["source_has_value_key"]
+        if src_has_key is False:
+            raise BoardGuardError(
+                "MISSING_ATTRIBUTE_VALUE_KEY",
+                f"器件 {designator} 的 {actual_field} 源属性记录缺少 value 键，不支持生成可执行修改计划，请先检查工程属性结构。",
+                details={
+                    "source_has_value_key": False,
+                    "source_value": query2_result.get("source_value"),
+                    "native_value": query2_result.get("native_value"),
+                },
+            )
+        if type(src_has_key) is not bool:
+            raise BoardGuardError(
+                "INVALID_QUERY_EVIDENCE",
+                f"器件 {designator} 的属性查询记录中 source_has_value_key 类型无效，本次尚未写入，请重新读取工程。",
+                details={"designator": designator, "source_has_value_key": src_has_key},
+                exit_code=2,
+            )
+    if "native_field_present" in query2_result:
+        nat_present = query2_result["native_field_present"]
+        if query2_result.get("value_source") == "easyeda_native_and_source":
+            if nat_present is False:
+                raise BoardGuardError(
+                    "NATIVE_FIELD_MISSING",
+                    f"嘉立创原生网表中缺少器件 {designator} 的 {actual_field} 字段",
+                    details={"native_field_present": False},
+                    exit_code=2,
+                )
+            if type(nat_present) is not bool:
+                raise BoardGuardError(
+                    "INVALID_QUERY_EVIDENCE",
+                    f"器件 {designator} 的属性查询记录中 native_field_present 类型无效，本次尚未写入，请重新读取工程。",
+                    details={"designator": designator, "native_field_present": nat_present},
+                    exit_code=2,
+                )
+        elif nat_present is not None:
+            raise BoardGuardError(
+                "INVALID_QUERY_EVIDENCE",
+                f"器件 {designator} 的仅源码查询记录中 native_field_present 值无效，本次尚未写入，请重新读取工程。",
+                details={"designator": designator, "native_field_present": nat_present},
+                exit_code=2,
+            )
 
     if "current_value" not in query2_result:
         raise BoardGuardError(

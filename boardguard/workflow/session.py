@@ -40,6 +40,133 @@ from 运行变更实验 import read_json, write_json  # noqa: E402
 
 DEFAULT_ARCHIVE_ROOT = get_default_archive_root()
 BASELINE_PROBE_RELATIVE_PATH = "evidence/baseline-probe/baseline-schematic.json"
+_MODERN_QUERY_EVIDENCE_KEYS = (
+    "baseline_manifest_sha256",
+    "native_probe_file",
+    "native_probe_sha256",
+)
+
+
+def _has_modern_query_markers(q2, approved_target=None):
+    """判断属性查询或计划记录是否带有新版证据格式特征（仅依据结构字段，不依赖日期、路径或工程名）。"""
+    return any(key in q2 for key in _MODERN_QUERY_EVIDENCE_KEYS) or (
+        isinstance(approved_target, dict) and "native_probe_sha256" in approved_target
+    )
+
+
+def _verify_native_probe_bindings(q2, probe_file, *, q2_ref, approved_target=None):
+    """核对新版任务记录与已批准计划绑定的嘉立创原生读取路径及文件指纹，防止删改证据或指纹字段。"""
+    actual_probe_sha = sha256(probe_file.read_bytes()).hexdigest()
+    has_q2_probe_file = "native_probe_file" in q2
+    has_q2_probe_sha = "native_probe_sha256" in q2
+    has_plan_probe_sha = isinstance(approved_target, dict) and "native_probe_sha256" in approved_target
+    recorded_q2_probe_file = q2.get("native_probe_file")
+    recorded_q2_probe_sha = q2.get("native_probe_sha256")
+    recorded_plan_probe_sha = approved_target.get("native_probe_sha256") if isinstance(approved_target, dict) else None
+
+    if has_q2_probe_file and _norm_rel_path(recorded_q2_probe_file) != BASELINE_PROBE_RELATIVE_PATH:
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"无法确认 {q2_ref} 的原始说明。属性查询记录中的嘉立创读取证据路径（native_probe_file）无效，本次尚未写入，请重新读取工程。",
+            details={"designator": q2_ref, "native_probe_file": recorded_q2_probe_file},
+            exit_code=2,
+        )
+    if has_q2_probe_file and (not isinstance(recorded_q2_probe_sha, str) or not recorded_q2_probe_sha.strip()):
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"无法确认 {q2_ref} 的原始说明。属性查询记录缺少绑定的嘉立创读取证据指纹（native_probe_sha256），本次尚未写入，请重新读取工程。",
+            details={"designator": q2_ref, "native_probe_file": recorded_q2_probe_file},
+            exit_code=2,
+        )
+    if has_q2_probe_sha and not has_q2_probe_file:
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"无法确认 {q2_ref} 的原始说明。属性查询记录缺少嘉立创读取证据路径声明（native_probe_file），本次尚未写入，请重新读取工程。",
+            details={"designator": q2_ref},
+            exit_code=2,
+        )
+    if (
+        "baseline_manifest_sha256" in q2
+        and q2.get("value_source") == "easyeda_native_and_source"
+        and (not has_q2_probe_file or not has_q2_probe_sha)
+    ):
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"无法确认 {q2_ref} 的原始说明。新版属性查询记录缺少绑定的嘉立创读取证据路径或指纹，本次尚未写入，请重新读取工程。",
+            details={
+                "designator": q2_ref,
+                "has_native_probe_file": has_q2_probe_file,
+                "has_native_probe_sha256": has_q2_probe_sha,
+            },
+            exit_code=2,
+        )
+    if has_q2_probe_sha and (not isinstance(recorded_q2_probe_sha, str) or recorded_q2_probe_sha != actual_probe_sha):
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"无法确认 {q2_ref} 的原始说明。嘉立创读取记录指纹与查询时记录不一致，本次尚未写入，请重新生成修改计划。",
+            details={"expected_probe_sha256": recorded_q2_probe_sha, "actual_probe_sha256": actual_probe_sha},
+            exit_code=2,
+        )
+    if has_plan_probe_sha and (
+        not isinstance(recorded_plan_probe_sha, str)
+        or recorded_plan_probe_sha != actual_probe_sha
+        or recorded_q2_probe_sha != recorded_plan_probe_sha
+    ):
+        raise BoardGuardError(
+            "EMPTY_VALUE_EVIDENCE_INVALID",
+            f"无法确认 {q2_ref} 的原始说明。嘉立创读取记录与已批准计划绑定的证据指纹不一致，本次尚未写入，请重新生成修改计划。",
+            details={
+                "expected_probe_sha256": recorded_plan_probe_sha,
+                "q2_probe_sha256": recorded_q2_probe_sha,
+                "actual_probe_sha256": actual_probe_sha,
+            },
+            exit_code=2,
+        )
+    return actual_probe_sha
+
+
+def _verify_auxiliary_flags(q2, live_attr, *, requires_native_probe, approved_target=None):
+    """核对 source_has_value_key 与 native_field_present，并按真实工程事实处理旧版非空记录兼容。
+
+    返回 (mismatched_fields, used_legacy_compat)：
+    - 仅当两个历史新增辅助标志同时缺失、无新版证据特征（baseline_manifest_sha256 / native_probe_*）、
+      且经真实工程源记录与（必要时）有效原生读取证实为非空说明时，才允许在内存中依据 live_attr 推导核对；
+    - 禁止修改磁盘历史文件，禁止对空字符串首次填写启用旧版兼容，禁止用 Python 宽松真值放行非法类型。
+    """
+    has_src_flag = "source_has_value_key" in q2
+    has_nat_flag = "native_field_present" in q2
+    expected_src_flag = live_attr["source_has_value_key"]
+    expected_nat_flag = live_attr["native_field_present"]
+
+    live_is_verified_nonempty = (
+        expected_src_flag is True
+        and isinstance(live_attr.get("current_value"), str)
+        and bool(live_attr["current_value"].strip())
+        and (not requires_native_probe or expected_nat_flag is True)
+    )
+    has_modern_markers = _has_modern_query_markers(q2, approved_target)
+
+    if not has_src_flag and not has_nat_flag:
+        if live_is_verified_nonempty and not has_modern_markers:
+            # 基于真实工程源记录和有效原生证据在内存中推导历史记录缺失的辅助标志，绝不写回磁盘。
+            return [], True
+        missing = ["source_has_value_key"]
+        if requires_native_probe or has_modern_markers:
+            missing.append("native_field_present")
+        return missing, False
+
+    mismatched = []
+    if not has_src_flag or type(q2["source_has_value_key"]) is not bool or q2["source_has_value_key"] is not expected_src_flag:
+        mismatched.append("source_has_value_key")
+
+    if requires_native_probe:
+        if not has_nat_flag or type(q2["native_field_present"]) is not bool or q2["native_field_present"] is not True:
+            mismatched.append("native_field_present")
+    else:
+        if not has_nat_flag or q2["native_field_present"] is not None:
+            mismatched.append("native_field_present")
+
+    return mismatched, False
 
 
 def _utc_now():
@@ -354,7 +481,7 @@ def _verify_task_attribute_evidence(
             or live_target_source["source_value"] in (None, "")
             or approved_target.get("current_value") == ""
             or approved_target.get("value_source") == "easyeda_native_and_source"
-            or approved_target.get("native_probe_sha256") is not None
+            or "native_probe_sha256" in approved_target
             or probe_file.is_file()
         )
         if not must_check_q2:
@@ -563,9 +690,12 @@ def _verify_task_attribute_evidence(
             details={"designator": q2_ref, "field": q2_field, "source_has_value_key": False},
         )
 
-    # 校验基线清单指纹（若查询记录中携带 baseline_manifest_sha256 则必须匹配当前工程基线）。
+    # 校验基线清单指纹（若查询记录中携带 baseline_manifest_sha256 则必须为有效字符串且匹配当前工程基线）。
     current_manifest_sha = canonical_sha256(current_manifest)
-    if "baseline_manifest_sha256" in q2 and q2.get("baseline_manifest_sha256") != current_manifest_sha:
+    if "baseline_manifest_sha256" in q2 and (
+        not isinstance(q2.get("baseline_manifest_sha256"), str)
+        or q2.get("baseline_manifest_sha256") != current_manifest_sha
+    ):
         raise BoardGuardError(
             "EMPTY_VALUE_EVIDENCE_INVALID",
             f"无法确认 {q2_ref} 的原始说明。属性查询记录与当前原工程基线指纹不一致，本次尚未写入，请重新生成修改计划。",
@@ -580,12 +710,12 @@ def _verify_task_attribute_evidence(
     requires_native_probe = (
         live_source_attr["source_value"] in (None, "")
         or q2.get("value_source") == "easyeda_native_and_source"
-        or q2.get("native_probe_sha256") is not None
-        or q2.get("native_probe_file") is not None
+        or "native_probe_sha256" in q2
+        or "native_probe_file" in q2
         or (approved_target is not None and (
             approved_target.get("current_value") == ""
             or approved_target.get("value_source") == "easyeda_native_and_source"
-            or approved_target.get("native_probe_sha256") is not None
+            or "native_probe_sha256" in approved_target
         ))
         or probe_file.is_file()
     )
@@ -596,8 +726,8 @@ def _verify_task_attribute_evidence(
             if (
                 is_plan_stage
                 and q2.get("value_source") != "easyeda_native_and_source"
-                and q2.get("native_probe_sha256") is None
-                and q2.get("native_probe_file") is None
+                and "native_probe_sha256" not in q2
+                and "native_probe_file" not in q2
             ):
                 if live_source_attr["source_value"] is None and q2.get("current_value") is None:
                     raise BoardGuardError(
@@ -634,53 +764,37 @@ def _verify_task_attribute_evidence(
         )
         live_attr = get_component_attribute(live_info["project_path"], q2_comp_id, q2_field, probe=probe_payload)
 
-        # 核对新任务绑定的原生证据字节指纹，防止删除或替换证据文件。
-        actual_probe_sha = sha256(probe_file.read_bytes()).hexdigest()
-        recorded_q2_probe_sha = q2.get("native_probe_sha256")
-        recorded_plan_probe_sha = approved_target.get("native_probe_sha256") if approved_target is not None else None
-        if q2.get("native_probe_file") is not None and (not isinstance(recorded_q2_probe_sha, str) or not recorded_q2_probe_sha.strip()):
-            raise BoardGuardError(
-                "EMPTY_VALUE_EVIDENCE_INVALID",
-                f"无法确认 {q2_ref} 的原始说明。属性查询记录缺少绑定的嘉立创读取证据指纹（native_probe_sha256），本次尚未写入，请重新读取工程。",
-                details={"designator": q2_ref, "native_probe_file": q2.get("native_probe_file")},
-                exit_code=2,
-            )
-        if recorded_q2_probe_sha is not None and recorded_q2_probe_sha != actual_probe_sha:
-            raise BoardGuardError(
-                "EMPTY_VALUE_EVIDENCE_INVALID",
-                f"无法确认 {q2_ref} 的原始说明。嘉立创读取记录指纹与查询时记录不一致，本次尚未写入，请重新生成修改计划。",
-                details={"expected_probe_sha256": recorded_q2_probe_sha, "actual_probe_sha256": actual_probe_sha},
-                exit_code=2,
-            )
-        if recorded_plan_probe_sha is not None and (
-            recorded_plan_probe_sha != actual_probe_sha or recorded_q2_probe_sha != recorded_plan_probe_sha
-        ):
-            raise BoardGuardError(
-                "EMPTY_VALUE_EVIDENCE_INVALID",
-                f"无法确认 {q2_ref} 的原始说明。嘉立创读取记录与已批准计划绑定的证据指纹不一致，本次尚未写入，请重新生成修改计划。",
-                details={
-                    "expected_probe_sha256": recorded_plan_probe_sha,
-                    "q2_probe_sha256": recorded_q2_probe_sha,
-                    "actual_probe_sha256": actual_probe_sha,
-                },
-                exit_code=2,
-            )
+        # 核对新版任务绑定的原生证据路径与字节指纹，防止删除或替换证据文件。
+        _verify_native_probe_bindings(q2, probe_file, q2_ref=q2_ref, approved_target=approved_target)
     else:
         live_attr = live_source_attr
 
-    # 7. 将 02_get_attribute.json 中全部重复保存的值字段与实时可信状态逐项比对（禁止静默纠正冲突值）。
+    # 7. 将 02_get_attribute.json 中辅助标志与值字段与实时可信状态逐项比对（禁止静默纠正冲突值）。
     value_mismatches = []
-    if q2.get("value_source") != live_attr["value_source"]:
+    if "value_source" not in q2 or q2.get("value_source") != live_attr["value_source"]:
         value_mismatches.append("value_source")
-    if q2.get("source_has_value_key") is not live_attr["source_has_value_key"]:
-        value_mismatches.append("source_has_value_key")
-    if q2.get("source_value") != live_attr["source_value"] or type(q2.get("source_value")) is not type(live_attr["source_value"]):
+    aux_mismatches, _ = _verify_auxiliary_flags(
+        q2,
+        live_attr,
+        requires_native_probe=requires_native_probe,
+        approved_target=approved_target,
+    )
+    value_mismatches.extend(aux_mismatches)
+    if (
+        "source_value" not in q2
+        or q2.get("source_value") != live_attr["source_value"]
+        or type(q2.get("source_value")) is not type(live_attr["source_value"])
+    ):
         value_mismatches.append("source_value")
     if requires_native_probe:
-        if q2.get("native_field_present") is not True:
-            value_mismatches.append("native_field_present")
-        if q2.get("native_value") != live_attr["native_value"] or type(q2.get("native_value")) is not type(live_attr["native_value"]):
+        if (
+            "native_value" not in q2
+            or q2.get("native_value") != live_attr["native_value"]
+            or type(q2.get("native_value")) is not type(live_attr["native_value"])
+        ):
             value_mismatches.append("native_value")
+    elif "native_value" in q2 and q2.get("native_value") is not None:
+        value_mismatches.append("native_value")
     if q2.get("current_value") != live_attr["current_value"] or type(q2.get("current_value")) is not type(live_attr["current_value"]):
         value_mismatches.append("current_value")
 

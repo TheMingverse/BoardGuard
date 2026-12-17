@@ -1671,5 +1671,686 @@ class EmptyDescriptionFirstFillTests(unittest.TestCase):
             self.assertEqual(native_mock.call_count, 0)
 
 
+class LegacyNonEmptyPlanCompatibilityTests(unittest.TestCase):
+    """旧版合法非空说明计划向后兼容与安全边界回归测试（不依赖本机历史归档路径、固定工程名或固定 ID）。"""
+
+    @staticmethod
+    def _create_custom_board_project(
+        root: Path,
+        *,
+        index_name="portable-board.eprj3",
+        sheet_uuid="sheet-custom-9a8b7c",
+        designator="U7",
+        comp_id="comp-custom-u7",
+        attr_id="attr-custom-u7-desc",
+        desc_value="阻容网络说明:10kΩ;精度:±1%;",
+        other_designator="R9",
+        other_comp_id="comp-custom-r9",
+        other_attr_id="attr-custom-r9-desc",
+        other_desc_value="另一器件说明",
+    ):
+        root.mkdir(parents=True, exist_ok=True)
+        index = {
+            "profile": {
+                "boards": {"board-custom": {}},
+                "sheets": {sheet_uuid: {"version": "1", "updateTime": 1}},
+                "schematics": {"sch-custom": {"version": "1", "updateTime": 1}},
+                "pcbs": {"pcb-custom": {}},
+            }
+        }
+        (root / index_name).write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+        sch_dir = root / "sch" / "MainSheet"
+        sch_dir.mkdir(parents=True, exist_ok=True)
+        lines = [
+            _rec({"type": "DOCHEAD", "ticket": 1}, {"docType": "SCH_PAGE", "uuid": sheet_uuid, "updateTime": 1, "version": "1"}),
+            _rec({"type": "COMPONENT", "ticket": 2, "id": other_comp_id}, {"x": 80, "y": 80}),
+            _rec({"type": "ATTR", "ticket": 3, "id": "attr-other-ref"}, {"parentId": other_comp_id, "key": "Designator", "value": other_designator}),
+            _rec(
+                {"type": "ATTR", "ticket": 4, "id": other_attr_id},
+                {
+                    "parentId": other_comp_id,
+                    "key": "Description",
+                    "value": other_desc_value,
+                    "x": None,
+                    "y": None,
+                    "rotation": None,
+                    "keyVisible": None,
+                    "valueVisible": None,
+                    "zIndex": 11,
+                },
+            ),
+            _rec({"type": "COMPONENT", "ticket": 5, "id": comp_id}, {"x": 260, "y": 120}),
+            _rec({"type": "ATTR", "ticket": 6, "id": "attr-u7-ref"}, {"parentId": comp_id, "key": "Designator", "value": designator}),
+        ]
+        desc_body = {
+            "parentId": comp_id,
+            "key": "Description",
+            "x": None,
+            "y": None,
+            "rotation": None,
+            "keyVisible": None,
+            "valueVisible": None,
+            "zIndex": 31,
+        }
+        if desc_value is not _MISSING:
+            desc_body["value"] = desc_value
+        lines.append(_rec({"type": "ATTR", "ticket": 7, "id": attr_id}, desc_body))
+        (sch_dir / "SheetA.esch2").write_text("".join(lines), encoding="utf-8")
+        pcb_dir = root / "pcb"
+        pcb_dir.mkdir(parents=True, exist_ok=True)
+        (pcb_dir / "BoardA.epcb2").write_text("pcb-custom\n", encoding="utf-8")
+        return {
+            "root": root,
+            "index_path": index_name,
+            "schematic_path": "sch/MainSheet/SheetA.esch2",
+            "sheet_uuid": sheet_uuid,
+            "designator": designator,
+            "component_id": comp_id,
+            "attribute_id": attr_id,
+            "other_designator": other_designator,
+            "other_component_id": other_comp_id,
+            "other_attribute_id": other_attr_id,
+        }
+
+    @staticmethod
+    def _make_custom_probe(meta, *, desc_value="阻容网络说明:10kΩ;精度:±1%;", other_desc="另一器件说明"):
+        return {
+            "document": {"uuid": meta["sheet_uuid"], "documentType": 1},
+            "netlist": {
+                "components": {
+                    "uid-other": {
+                        "props": {"Designator": meta["other_designator"], "Description": other_desc},
+                        "pinInfoMap": {"1": {"net": "VCC"}},
+                    },
+                    "uid-target": {
+                        "props": {"Designator": meta["designator"], "Description": desc_value},
+                        "pinInfoMap": {"1": {"net": "SIG"}, "2": {"net": "GND"}},
+                    },
+                }
+            },
+            "drc": [],
+        }
+
+    @classmethod
+    def _build_legacy_task(
+        cls,
+        tmp_dir: Path,
+        *,
+        source_val="阻容网络说明:10kΩ;精度:±1%;",
+        native_val="阻容网络说明:10kΩ;精度:±1%;",
+        use_eda_probe=True,
+        plan_style="append",
+        with_plan=True,
+        with_confirmation=False,
+        strip_to_legacy=True,
+    ):
+        meta = cls._create_custom_board_project(tmp_dir / "custom-proj", desc_value=source_val)
+        project = meta["root"]
+        task_dir = tmp_dir / "legacy-task"
+        sentinel, flag = _make_verified_cli_sentinel(tmp_dir)
+        init_task(project, f"更新 {meta['designator']} 说明", model_id="legacy-compat-test", task_dir=task_dir, cli=str(sentinel))
+        q1 = find_component_step(task_dir, meta["designator"])["result"]
+        if use_eda_probe:
+            probe = cls._make_custom_probe(meta, desc_value=native_val)
+            with mock.patch("boardguard.workflow.session.read_schematic_probe", return_value=probe):
+                get_attribute_step(task_dir, q1["component_id"], "Description", use_eda_probe=True)
+        else:
+            get_attribute_step(task_dir, q1["component_id"], "Description", use_eda_probe=False)
+
+        if strip_to_legacy:
+            # 还原为 bf4dfa2 之前的真实旧版 02_get_attribute.json 格式（不含 5 个后续新增字段）。
+            q2_path = task_dir / "02_get_attribute.json"
+            q2 = json.loads(q2_path.read_text(encoding="utf-8"))
+            for modern_key in (
+                "source_has_value_key",
+                "native_field_present",
+                "baseline_manifest_sha256",
+                "native_probe_file",
+                "native_probe_sha256",
+            ):
+                q2.pop(modern_key, None)
+            q2_path.write_text(json.dumps(q2, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        plan = None
+        if with_plan:
+            if plan_style == "append":
+                plan = create_plan_step(task_dir, append_text=" [历史兼容测试]")["plan"]
+            elif plan_style == "replace":
+                plan = create_plan_step(task_dir, new_value="全新替换后的器件说明")["plan"]
+            elif plan_style == "legacy_replace_no_edit_mode":
+                # 复现 2026-12-06 / 12-08 最早期整段替换计划（target 无 edit_mode、无 append_text、无 native_probe_sha256）。
+                plan = create_plan_step(task_dir, new_value="最早期整段替换说明")["plan"]
+                plan["target"].pop("edit_mode", None)
+                plan["target"].pop("append_text", None)
+                plan["target"].pop("native_probe_sha256", None)
+                body = {
+                    k: plan[k]
+                    for k in ("plan_version", "operation", "user_task", "project_path", "baseline_files", "target", "allowed_scope")
+                }
+                plan["plan_sha256"] = canonical_sha256(body)
+                (task_dir / "03_plan.json").write_text(
+                    json.dumps(plan, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+            else:
+                raise ValueError(plan_style)
+
+            if with_confirmation:
+                confirm_plan_step(task_dir, confirmed_by="legacy_unit_test", expected_plan_sha256=plan["plan_sha256"])
+
+        return meta, project, task_dir, sentinel, flag, plan
+
+    # ------------------------------------------------------------------
+    # 正例 8.1：旧版合法非空计划（原生追加/替换/最早期无 edit_mode/继续规划/仅源码/库继承）与新版对照
+    # ------------------------------------------------------------------
+    def test_legacy_nonempty_positive_plan_confirm_and_execute_without_mutating_artifacts(self):
+        cases = [
+            ("legacy_native_append_plan", "原有说明A", "原有说明A", True, "append", True, True),
+            ("legacy_native_replace_plan", "原有说明A", "原有说明A", True, "replace", True, True),
+            ("legacy_native_earliest_replace_no_edit_mode", "原有说明A", "原有说明A", True, "legacy_replace_no_edit_mode", True, True),
+            ("legacy_native_continue_create_append", "原有说明A", "原有说明A", True, "append", False, True),
+            ("legacy_native_continue_create_replace", "原有说明A", "原有说明A", True, "replace", False, True),
+            ("legacy_source_only_nonempty", "仅源码原有说明", None, False, "append", True, True),
+            ("legacy_inherited_empty_src", "", "器件库继承说明:10kΩ", True, "append", True, True),
+            ("legacy_inherited_null_src", None, "器件库继承说明:10kΩ", True, "replace", True, True),
+            ("modern_nonempty_control", "新版原有说明", "新版原有说明", True, "append", True, False),
+        ]
+        for label, src_v, nat_v, use_probe, plan_style, prebuild_plan, strip_legacy in cases:
+            with self.subTest(case=label), TemporaryDirectory(prefix=f"BoardGuard-legacy-pos-{label}-") as tmp:
+                tmp_dir = Path(tmp)
+                meta, project, task_dir, sentinel, _, existing_plan = self._build_legacy_task(
+                    tmp_dir,
+                    source_val=src_v,
+                    native_val=nat_v,
+                    use_eda_probe=use_probe,
+                    plan_style=plan_style,
+                    with_plan=prebuild_plan,
+                    with_confirmation=False,
+                    strip_to_legacy=strip_legacy,
+                )
+                orig_project_hashes = compute_manifest(project)
+                q1_bytes_before = (task_dir / "01_find_component.json").read_bytes()
+                q2_bytes_before = (task_dir / "02_get_attribute.json").read_bytes()
+                plan_bytes_before = (task_dir / "03_plan.json").read_bytes() if prebuild_plan else None
+                plan_sha_before = existing_plan["plan_sha256"] if existing_plan is not None else None
+
+                if strip_legacy:
+                    q2_loaded = json.loads(q2_bytes_before.decode("utf-8"))
+                    self.assertNotIn("source_has_value_key", q2_loaded)
+                    self.assertNotIn("native_field_present", q2_loaded)
+
+                if not prebuild_plan:
+                    if plan_style == "append":
+                        active_plan = create_plan_step(task_dir, append_text=" [续写]")["plan"]
+                        self.assertEqual(active_plan["target"]["new_value"], "原有说明A [续写]")
+                    else:
+                        active_plan = create_plan_step(task_dir, new_value="续写整段替换")["plan"]
+                        self.assertEqual(active_plan["target"]["new_value"], "续写整段替换")
+                else:
+                    active_plan = existing_plan
+
+                confirmed = confirm_plan_step(
+                    task_dir,
+                    confirmed_by="compat_unit_test",
+                    expected_plan_sha256=active_plan["plan_sha256"],
+                )
+                self.assertEqual(confirmed["confirmation"]["plan_sha256"], active_plan["plan_sha256"])
+                self.assertTrue((task_dir / "04_contract.json").is_file())
+                self.assertTrue((task_dir / "04_confirmation.json").is_file())
+
+                # 已确认的历史计划必须能通过执行前验证并抵达受限执行器与原生写入替身。
+                with (
+                    mock.patch("boardguard.workflow.session.query_doctor", return_value={}),
+                    mock.patch("boardguard.workflow.session.execute_whitelisted_edit", wraps=execute_whitelisted_edit) as writer_spy,
+                    mock.patch(
+                        "boardguard.adapters.easyeda.native_modify_attribute",
+                        side_effect=RuntimeError("legacy_control_native_reached"),
+                    ) as native_spy,
+                ):
+                    with self.assertRaises(BoardGuardError) as exec_ctx:
+                        execute_and_verify_step(task_dir, cli=str(sentinel))
+                self.assertEqual(exec_ctx.exception.code, "EDA_WRITE_FAILED")
+                self.assertEqual(writer_spy.call_count, 1)
+                self.assertEqual(native_spy.call_count, 1)
+
+                # 兼容核验绝不静默改写磁盘上的查询记录、已有旧计划正文及其 plan_sha256，原工程指纹保持一致。
+                self.assertEqual((task_dir / "01_find_component.json").read_bytes(), q1_bytes_before)
+                self.assertEqual((task_dir / "02_get_attribute.json").read_bytes(), q2_bytes_before)
+                if plan_bytes_before is not None:
+                    self.assertEqual((task_dir / "03_plan.json").read_bytes(), plan_bytes_before)
+                    self.assertEqual(json.loads((task_dir / "03_plan.json").read_text(encoding="utf-8"))["plan_sha256"], plan_sha_before)
+                self.assertEqual(compute_manifest(project), orig_project_hashes)
+                self.assertEqual(meta["designator"], "U7")
+
+    # ------------------------------------------------------------------
+    # 负例 8.2（1~11, 17）与 8.3：旧版记录值冲突、身份篡改、缺 value 键、原生异常、基线变化、确认篡改
+    # ------------------------------------------------------------------
+    def test_legacy_nonempty_negative_conflicts_identity_probe_and_tampering_blocked(self):
+        def _mut_json(path: Path, fn):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            fn(data)
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        def _remove_value_key_in_project(project: Path, meta: dict):
+            sch = project / meta["schematic_path"]
+            body = {
+                "parentId": meta["component_id"],
+                "key": "Description",
+                "x": None,
+                "y": None,
+                "rotation": None,
+                "keyVisible": None,
+                "valueVisible": None,
+                "zIndex": 31,
+            }
+            with sch.open("a", encoding="utf-8") as handle:
+                handle.write(_rec({"type": "ATTR", "ticket": 30, "id": meta["attribute_id"]}, body))
+
+        def _update_sch_value(project: Path, meta: dict, new_text: str):
+            sch = project / meta["schematic_path"]
+            body = {
+                "parentId": meta["component_id"],
+                "key": "Description",
+                "value": new_text,
+                "x": None,
+                "y": None,
+                "rotation": None,
+                "keyVisible": None,
+                "valueVisible": None,
+                "zIndex": 31,
+            }
+            with sch.open("a", encoding="utf-8") as handle:
+                handle.write(_rec({"type": "ATTR", "ticket": 30, "id": meta["attribute_id"]}, body))
+
+        staged_cases = [
+            ("tampered_source_value", lambda td, p, m: _mut_json(td / "02_get_attribute.json", lambda d: d.__setitem__("source_value", "篡改源值"))),
+            ("tampered_current_value", lambda td, p, m: _mut_json(td / "02_get_attribute.json", lambda d: d.__setitem__("current_value", "篡改当前值"))),
+            ("tampered_native_value", lambda td, p, m: _mut_json(td / "02_get_attribute.json", lambda d: d.__setitem__("native_value", "篡改原生值"))),
+            ("deleted_source_value_key", lambda td, p, m: _mut_json(td / "02_get_attribute.json", lambda d: d.pop("source_value", None))),
+            ("deleted_native_value_key", lambda td, p, m: _mut_json(td / "02_get_attribute.json", lambda d: d.pop("native_value", None))),
+            (
+                "replaced_target_component",
+                lambda td, p, m: _mut_json(
+                    td / "02_get_attribute.json",
+                    lambda d: d.update(
+                        {
+                            "designator": m["other_designator"],
+                            "component_id": m["other_component_id"],
+                            "attribute_id": m["other_attribute_id"],
+                            "attribute_key": ["ATTR", m["other_attribute_id"]],
+                        }
+                    ),
+                ),
+            ),
+            ("replaced_attribute_id", lambda td, p, m: _mut_json(td / "02_get_attribute.json", lambda d: d.__setitem__("attribute_id", "wrong-attr-id"))),
+            (
+                "mismatched_attr_key_and_id",
+                lambda td, p, m: _mut_json(td / "02_get_attribute.json", lambda d: d.__setitem__("attribute_key", ["ATTR", "wrong-attr-id"])),
+            ),
+            ("missing_native_probe_file", lambda td, p, m: (td / "evidence/baseline-probe/baseline-schematic.json").unlink()),
+            ("native_probe_ok_false", lambda td, p, m: _mut_json(td / "evidence/baseline-probe/baseline-schematic.json", lambda d: d.__setitem__("ok", False))),
+            (
+                "native_probe_wrong_sheet_uuid",
+                lambda td, p, m: _mut_json(
+                    td / "evidence/baseline-probe/baseline-schematic.json",
+                    lambda d: d["value"]["document"].__setitem__("uuid", "other-sheet-uuid"),
+                ),
+            ),
+            ("baseline_project_changed", lambda td, p, m: _update_sch_value(p, m, "外部中途修改说明")),
+        ]
+
+        expected_log_step = {"plan": "create-plan", "confirm": "confirm-plan", "execute": "execute-and-verify"}
+        for stage in ("plan", "confirm", "execute"):
+            for label, mutator in staged_cases:
+                with self.subTest(stage=stage, case=label), TemporaryDirectory(prefix=f"BoardGuard-lneg-{stage}-{label}-") as tmp:
+                    tmp_dir = Path(tmp)
+                    meta, project, task_dir, sentinel, flag, plan = self._build_legacy_task(
+                        tmp_dir,
+                        with_plan=(stage != "plan"),
+                        with_confirmation=(stage == "execute"),
+                        strip_to_legacy=True,
+                    )
+                    mutator(task_dir, project, meta)
+                    project_hashes_before_step = compute_manifest(project)
+                    with (
+                        mock.patch("boardguard.workflow.session.query_doctor", return_value={}),
+                        mock.patch("boardguard.workflow.session.execute_whitelisted_edit", wraps=execute_whitelisted_edit) as writer_spy,
+                        mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_spy,
+                    ):
+                        with self.assertRaises(BoardGuardError) as ctx:
+                            if stage == "plan":
+                                create_plan_step(task_dir, append_text=" [不应生成]")
+                            elif stage == "confirm":
+                                confirm_plan_step(task_dir, confirmed_by="neg_test", expected_plan_sha256=plan["plan_sha256"])
+                            else:
+                                execute_and_verify_step(task_dir, cli=str(sentinel))
+                    self.assertTrue(ctx.exception.message.strip())
+                    self.assertEqual(writer_spy.call_count, 0)
+                    self.assertEqual(native_spy.call_count, 0)
+                    self.assertFalse(flag.exists())
+                    if stage == "plan":
+                        self.assertFalse((task_dir / "03_plan.json").exists())
+                    if stage in ("plan", "confirm"):
+                        self.assertFalse((task_dir / "04_contract.json").exists())
+                        self.assertFalse((task_dir / "04_confirmation.json").exists())
+                    self.assertFalse((task_dir / "05_baseline_snapshot").exists())
+                    self.assertFalse((task_dir / "05_candidate_copy").exists())
+                    self.assertFalse((task_dir / "05_execution.json").exists())
+                    self.assertFalse((task_dir / "07_audit_summary.json").exists())
+                    self.assertEqual(compute_manifest(project), project_hashes_before_step)
+                    logs = json.loads((task_dir / "tool_calls.json").read_text(encoding="utf-8"))
+                    self.assertFalse(logs[-1]["ok"])
+                    self.assertEqual(logs[-1]["step"], expected_log_step[stage])
+                    self.assertEqual(logs[-1]["error"]["error_code"], ctx.exception.code)
+
+        # 真实工程源记录缺失 value 键（即便同步更新基线指纹且旧版查询与原生读回均非空）-> 仍必须以 MISSING_ATTRIBUTE_VALUE_KEY 拒绝。
+        for stage in ("plan", "confirm", "execute"):
+            with self.subTest(stage=stage, case="live_source_missing_value_key"), TemporaryDirectory(prefix="BoardGuard-lnokey-") as tmp:
+                tmp_dir = Path(tmp)
+                meta, project, task_dir, sentinel, flag, plan = self._build_legacy_task(
+                    tmp_dir,
+                    with_plan=(stage != "plan"),
+                    with_confirmation=(stage == "execute"),
+                    strip_to_legacy=True,
+                )
+                _remove_value_key_in_project(project, meta)
+                # 即使同步刷新基线清单模拟“一开始就缺 value 键的工程”，仍须由实时源记录检查拦下。
+                new_manifest = compute_manifest(project)
+                _mut_json(task_dir / "00_task.json", lambda d: d.__setitem__("original_hashes_before", new_manifest))
+                if plan is not None:
+                    plan_obj = json.loads((task_dir / "03_plan.json").read_text(encoding="utf-8"))
+                    plan_obj["baseline_files"] = new_manifest
+                    body = {
+                        k: plan_obj[k]
+                        for k in ("plan_version", "operation", "user_task", "project_path", "baseline_files", "target", "allowed_scope")
+                    }
+                    plan_obj["plan_sha256"] = canonical_sha256(body)
+                    (task_dir / "03_plan.json").write_text(json.dumps(plan_obj, ensure_ascii=False), encoding="utf-8")
+                    plan = plan_obj
+                if stage == "execute":
+                    conf_obj = json.loads((task_dir / "04_confirmation.json").read_text(encoding="utf-8"))
+                    conf_obj["baseline_files"] = new_manifest
+                    conf_obj["plan_sha256"] = plan["plan_sha256"]
+                    (task_dir / "04_confirmation.json").write_text(json.dumps(conf_obj, ensure_ascii=False), encoding="utf-8")
+                with (
+                    mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy,
+                    mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_spy,
+                ):
+                    with self.assertRaises(BoardGuardError) as ctx:
+                        if stage == "plan":
+                            create_plan_step(task_dir, append_text=" [不应生成]")
+                        elif stage == "confirm":
+                            confirm_plan_step(task_dir, confirmed_by="neg_test", expected_plan_sha256=plan["plan_sha256"])
+                        else:
+                            execute_and_verify_step(task_dir, cli=str(sentinel))
+                self.assertEqual(ctx.exception.code, "MISSING_ATTRIBUTE_VALUE_KEY")
+                self.assertEqual(writer_spy.call_count, 0)
+                self.assertEqual(native_spy.call_count, 0)
+                self.assertFalse(flag.exists())
+
+        # 已确认旧计划、确认记录或冻结契约被篡改 -> 必须在执行前拦截。
+        tamper_cases = [
+            ("tampered_confirmed_plan", lambda td: _mut_json(td / "03_plan.json", lambda d: d["target"].__setitem__("new_value", "篡改目标")), "PLAN_TAMPERED"),
+            ("tampered_confirmation", lambda td: _mut_json(td / "04_confirmation.json", lambda d: d["frozen_target"].__setitem__("new_value", "篡改目标")), "CONFIRMATION_MISMATCH"),
+            ("tampered_contract", lambda td: _mut_json(td / "04_contract.json", lambda d: d.__setitem__("after", "篡改目标")), "CONTRACT_TAMPERED"),
+        ]
+        for label, mutator, expected_code in tamper_cases:
+            with self.subTest(case=label), TemporaryDirectory(prefix=f"BoardGuard-ltamper-{label}-") as tmp:
+                tmp_dir = Path(tmp)
+                _, project, task_dir, sentinel, flag, _ = self._build_legacy_task(
+                    tmp_dir, with_plan=True, with_confirmation=True, strip_to_legacy=True
+                )
+                orig_hashes = compute_manifest(project)
+                mutator(task_dir)
+                with (
+                    mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy,
+                    mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_spy,
+                ):
+                    with self.assertRaises(BoardGuardError) as ctx:
+                        execute_and_verify_step(task_dir, cli=str(sentinel))
+                self.assertEqual(ctx.exception.code, expected_code)
+                self.assertEqual(writer_spy.call_count, 0)
+                self.assertEqual(native_spy.call_count, 0)
+                self.assertFalse(flag.exists())
+                self.assertEqual(compute_manifest(project), orig_hashes)
+
+    # ------------------------------------------------------------------
+    # 负例 8.2（12~16）：显式错误标志、非法类型、半残缺标志、新版指纹篡改、伪装旧格式绕过首填
+    # ------------------------------------------------------------------
+    def test_auxiliary_flag_types_modern_markers_and_empty_first_fill_disguise_rejected(self):
+        def _mut_q2(td: Path, fn):
+            p = td / "02_get_attribute.json"
+            data = json.loads(p.read_text(encoding="utf-8"))
+            fn(data)
+            p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        # 1. 显式 false、非法数据类型（绝不接受 Python 宽松真值）、半残缺标志
+        bad_flag_mutations = [
+            ("explicit_source_false", lambda d: d.update({"source_has_value_key": False, "native_field_present": True})),
+            ("explicit_native_false", lambda d: d.update({"source_has_value_key": True, "native_field_present": False})),
+            ("only_source_flag_present", lambda d: (d.__setitem__("source_has_value_key", True), d.pop("native_field_present", None))),
+            ("only_native_flag_present", lambda d: (d.pop("source_has_value_key", None), d.__setitem__("native_field_present", True))),
+        ]
+        for idx, bad_val in enumerate((None, 0, 1, "true", "false", [], [1], {}, {"ok": True})):
+            bad_flag_mutations.append(
+                (f"source_invalid_type_{idx}_{type(bad_val).__name__}", lambda d, v=bad_val: d.update({"source_has_value_key": v, "native_field_present": True}))
+            )
+            bad_flag_mutations.append(
+                (f"native_invalid_type_{idx}_{type(bad_val).__name__}", lambda d, v=bad_val: d.update({"source_has_value_key": True, "native_field_present": v}))
+            )
+
+        for stage in ("plan", "confirm", "execute"):
+            for label, mut_fn in bad_flag_mutations:
+                with self.subTest(stage=stage, flag_case=label), TemporaryDirectory(prefix="BoardGuard-badflag-") as tmp:
+                    tmp_dir = Path(tmp)
+                    _, project, task_dir, sentinel, flag, plan = self._build_legacy_task(
+                        tmp_dir,
+                        with_plan=(stage != "plan"),
+                        with_confirmation=(stage == "execute"),
+                        strip_to_legacy=True,
+                    )
+                    orig_hashes = compute_manifest(project)
+                    _mut_q2(task_dir, mut_fn)
+                    with (
+                        mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy,
+                        mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_spy,
+                    ):
+                        with self.assertRaises(BoardGuardError) as ctx:
+                            if stage == "plan":
+                                create_plan_step(task_dir, append_text=" [测试]")
+                            elif stage == "confirm":
+                                confirm_plan_step(task_dir, confirmed_by="flag_test", expected_plan_sha256=plan["plan_sha256"])
+                            else:
+                                execute_and_verify_step(task_dir, cli=str(sentinel))
+                    self.assertIn(ctx.exception.code, ("QUERY_VALUE_CONFLICT", "EMPTY_VALUE_EVIDENCE_INVALID"))
+                    self.assertEqual(writer_spy.call_count, 0)
+                    self.assertEqual(native_spy.call_count, 0)
+                    self.assertFalse(flag.exists())
+                    self.assertEqual(compute_manifest(project), orig_hashes)
+
+        # 直接调用 build_plan 时非法类型的辅助标志同样被拦截，不依赖 Python 宽松真值。
+        with TemporaryDirectory(prefix="BoardGuard-buildplan-flag-") as tmp:
+            tmp_dir = Path(tmp)
+            meta, project, task_dir, _, _, _ = self._build_legacy_task(tmp_dir, with_plan=False, strip_to_legacy=False)
+            q1 = json.loads((task_dir / "01_find_component.json").read_text(encoding="utf-8"))
+            q2_base = json.loads((task_dir / "02_get_attribute.json").read_text(encoding="utf-8"))
+            manifest = compute_manifest(project)
+            for bad_val in (None, 1, "true", [1], {"a": 1}):
+                with self.subTest(direct_build_plan_source=repr(bad_val)):
+                    with self.assertRaises(BoardGuardError) as ctx:
+                        build_plan("测试", manifest, q1, {**q2_base, "source_has_value_key": bad_val}, append_text=" [x]")
+                    self.assertEqual(ctx.exception.code, "INVALID_QUERY_EVIDENCE")
+                with self.subTest(direct_build_plan_native=repr(bad_val)):
+                    with self.assertRaises(BoardGuardError) as ctx:
+                        build_plan("测试", manifest, q1, {**q2_base, "native_field_present": bad_val}, append_text=" [x]")
+                    self.assertEqual(ctx.exception.code, "INVALID_QUERY_EVIDENCE")
+
+        # 2. 仅源码模式下若显式写入非 None 的 native_field_present 或错误类型 source_has_value_key -> 拒绝。
+        with TemporaryDirectory(prefix="BoardGuard-srconly-flag-") as tmp:
+            tmp_dir = Path(tmp)
+            _, project, task_dir, _, _, plan = self._build_legacy_task(
+                tmp_dir, source_val="仅源码说明", native_val=None, use_eda_probe=False, with_plan=True, strip_to_legacy=True
+            )
+            for bad_nat in (True, False, 1, "true", []):
+                with self.subTest(source_only_bad_native_flag=repr(bad_nat)):
+                    _mut_q2(task_dir, lambda d, v=bad_nat: d.update({"source_has_value_key": True, "native_field_present": v}))
+                    with self.assertRaises(BoardGuardError) as ctx:
+                        confirm_plan_step(task_dir, confirmed_by="src_flag_test", expected_plan_sha256=plan["plan_sha256"])
+                    self.assertEqual(ctx.exception.code, "EMPTY_VALUE_EVIDENCE_INVALID")
+
+        # 3. 新版记录的辅助标记或指纹遭到异常删除或篡改 -> 必须拦截（不得借旧版兼容规避）。
+        modern_tamper_cases = [
+            (
+                "modern_strip_both_aux_keep_baseline_sha",
+                lambda d: (d.pop("source_has_value_key", None), d.pop("native_field_present", None)),
+            ),
+            (
+                "modern_strip_probe_file_and_sha_keep_baseline_sha",
+                lambda d: (d.pop("native_probe_file", None), d.pop("native_probe_sha256", None)),
+            ),
+            ("modern_strip_probe_sha_only", lambda d: d.pop("native_probe_sha256", None)),
+            ("modern_strip_probe_file_only", lambda d: d.pop("native_probe_file", None)),
+            ("modern_null_probe_sha", lambda d: d.__setitem__("native_probe_sha256", None)),
+            ("modern_wrong_probe_file", lambda d: d.__setitem__("native_probe_file", "evidence/other.json")),
+            ("modern_wrong_probe_sha", lambda d: d.__setitem__("native_probe_sha256", "0" * 64)),
+            ("modern_null_baseline_sha", lambda d: d.__setitem__("baseline_manifest_sha256", None)),
+            ("modern_wrong_baseline_sha", lambda d: d.__setitem__("baseline_manifest_sha256", "f" * 64)),
+        ]
+        for stage in ("plan", "confirm", "execute"):
+            for label, mut_fn in modern_tamper_cases:
+                with self.subTest(stage=stage, modern_case=label), TemporaryDirectory(prefix="BoardGuard-modern-tamper-") as tmp:
+                    tmp_dir = Path(tmp)
+                    _, project, task_dir, sentinel, flag, plan = self._build_legacy_task(
+                        tmp_dir,
+                        with_plan=(stage != "plan"),
+                        with_confirmation=(stage == "execute"),
+                        strip_to_legacy=False,
+                    )
+                    orig_hashes = compute_manifest(project)
+                    _mut_q2(task_dir, mut_fn)
+                    with (
+                        mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy,
+                        mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_spy,
+                    ):
+                        with self.assertRaises(BoardGuardError) as ctx:
+                            if stage == "plan":
+                                create_plan_step(task_dir, append_text=" [测试]")
+                            elif stage == "confirm":
+                                confirm_plan_step(task_dir, confirmed_by="modern_test", expected_plan_sha256=plan["plan_sha256"])
+                            else:
+                                execute_and_verify_step(task_dir, cli=str(sentinel))
+                    self.assertIn(ctx.exception.code, ("QUERY_VALUE_CONFLICT", "EMPTY_VALUE_EVIDENCE_INVALID"))
+                    self.assertEqual(writer_spy.call_count, 0)
+                    self.assertEqual(native_spy.call_count, 0)
+                    self.assertFalse(flag.exists())
+                    self.assertEqual(compute_manifest(project), orig_hashes)
+
+        # 新版已生成带 native_probe_sha256 的计划后，即使删光 02_get_attribute.json 全部 5 个新版字段，confirm/execute 仍须拒绝。
+        for stage in ("confirm", "execute"):
+            with self.subTest(stage=stage, modern_case="strip_all_5_modern_fields_after_plan"), TemporaryDirectory(prefix="BoardGuard-strip5-") as tmp:
+                tmp_dir = Path(tmp)
+                _, project, task_dir, sentinel, flag, plan = self._build_legacy_task(
+                    tmp_dir, with_plan=True, with_confirmation=(stage == "execute"), strip_to_legacy=False
+                )
+                self.assertIn("native_probe_sha256", plan["target"])
+                _mut_q2(
+                    task_dir,
+                    lambda d: [
+                        d.pop(k, None)
+                        for k in (
+                            "source_has_value_key",
+                            "native_field_present",
+                            "baseline_manifest_sha256",
+                            "native_probe_file",
+                            "native_probe_sha256",
+                        )
+                    ],
+                )
+                with (
+                    mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy,
+                    mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_spy,
+                ):
+                    with self.assertRaises(BoardGuardError) as ctx:
+                        if stage == "confirm":
+                            confirm_plan_step(task_dir, confirmed_by="strip5_test", expected_plan_sha256=plan["plan_sha256"])
+                        else:
+                            execute_and_verify_step(task_dir, cli=str(sentinel))
+                self.assertEqual(ctx.exception.code, "EMPTY_VALUE_EVIDENCE_INVALID")
+                self.assertEqual(writer_spy.call_count, 0)
+                self.assertEqual(native_spy.call_count, 0)
+                self.assertFalse(flag.exists())
+
+        # 4. 伪装旧格式尝试绕过已有空白 Description 首次填写证据要求 -> 任何阶段一律拒绝。
+        disguise_modes = [
+            (
+                "strip_aux_flags_on_empty_first_fill",
+                lambda d: (d.pop("source_has_value_key", None), d.pop("native_field_present", None)),
+            ),
+            (
+                "strip_all_5_modern_fields_on_empty_first_fill",
+                lambda d: [
+                    d.pop(k, None)
+                    for k in (
+                        "source_has_value_key",
+                        "native_field_present",
+                        "baseline_manifest_sha256",
+                        "native_probe_file",
+                        "native_probe_sha256",
+                    )
+                ],
+            ),
+            (
+                "disguise_empty_as_legacy_nonempty",
+                lambda d: (
+                    [
+                        d.pop(k, None)
+                        for k in (
+                            "source_has_value_key",
+                            "native_field_present",
+                            "baseline_manifest_sha256",
+                            "native_probe_file",
+                            "native_probe_sha256",
+                        )
+                    ],
+                    d.__setitem__("current_value", "伪装非空说明"),
+                ),
+            ),
+        ]
+        for stage in ("plan", "confirm", "execute"):
+            for label, mut_fn in disguise_modes:
+                with self.subTest(stage=stage, disguise=label), TemporaryDirectory(prefix="BoardGuard-disguise-") as tmp:
+                    tmp_dir = Path(tmp)
+                    _, project, task_dir, sentinel, flag, plan = self._build_legacy_task(
+                        tmp_dir,
+                        source_val="",
+                        native_val="",
+                        use_eda_probe=True,
+                        with_plan=(stage != "plan"),
+                        with_confirmation=(stage == "execute"),
+                        strip_to_legacy=False,
+                    )
+                    orig_hashes = compute_manifest(project)
+                    _mut_q2(task_dir, mut_fn)
+                    with (
+                        mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy,
+                        mock.patch("boardguard.adapters.easyeda.native_modify_attribute") as native_spy,
+                    ):
+                        with self.assertRaises(BoardGuardError) as ctx:
+                            if stage == "plan":
+                                create_plan_step(task_dir, append_text="首次填写文本")
+                            elif stage == "confirm":
+                                confirm_plan_step(task_dir, confirmed_by="disguise_test", expected_plan_sha256=plan["plan_sha256"])
+                            else:
+                                execute_and_verify_step(task_dir, cli=str(sentinel))
+                    self.assertEqual(ctx.exception.code, "EMPTY_VALUE_EVIDENCE_INVALID")
+                    self.assertEqual(writer_spy.call_count, 0)
+                    self.assertEqual(native_spy.call_count, 0)
+                    self.assertFalse(flag.exists())
+                    self.assertEqual(compute_manifest(project), orig_hashes)
+                    logs = json.loads((task_dir / "tool_calls.json").read_text(encoding="utf-8"))
+                    self.assertFalse(logs[-1]["ok"])
+                    self.assertEqual(logs[-1]["error"]["error_code"], "EMPTY_VALUE_EVIDENCE_INVALID")
+
+
 if __name__ == "__main__":
     unittest.main()
