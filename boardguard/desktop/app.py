@@ -72,6 +72,7 @@ STAGE_LABELS = {
     "connecting_model": ("连接模型", "#1D4ED8"),
     "finding_component": ("查找器件", "#1D4ED8"),
     "reading_attribute": ("读取说明", "#1D4ED8"),
+    "correcting_plan": ("规划提醒", "#1D4ED8"),
     "creating_plan": ("生成计划", "#1D4ED8"),
     "awaiting_confirmation": ("等待确认", "#047857"),
     "plan_stale": ("计划已失效", "#B45309"),
@@ -83,6 +84,11 @@ STAGE_LABELS = {
     "opening_candidate": ("打开候选", "#1D4ED8"),
     "delivery_blocked": ("已阻止打开", "#B91C1C"),
     "needs_clarification": ("需要澄清", "#B45309"),
+    "readonly_query_completed": ("只读查询完成", "#0369A1"),
+    "planning_paused": ("已暂停规划", "#4B5563"),
+    "condition_not_met": ("条件未满足", "#B45309"),
+    "plan_not_generated": ("未生成计划", "#B45309"),
+    "out_of_scope": ("超出当前范围", "#B45309"),
     "failed": ("执行失败", "#B91C1C"),
 }
 
@@ -1680,9 +1686,11 @@ class BoardGuardDesktopApp:
                 }
                 self._plan_input_signature = self._active_request_signature or self._current_input_signature()
                 stage_mode_desc = f"首次填写已有说明 · {mode_label}" if is_initial_fill else mode_label
+                correction_info = summary.get("planning_correction") or {}
+                correction_note = "，经 1 次只读规划提醒后生成" if correction_info.get("triggered") else ""
                 self._set_stage(
                     "awaiting_confirmation",
-                    f"计划已生成，等待确认（{stage_mode_desc}，模型：{response_models}，原件校验一致）。核对无误后请点击「确认执行」。",
+                    f"计划已生成，等待确认（{stage_mode_desc}，模型：{response_models}{correction_note}，原件校验一致）。核对无误后请点击「确认执行」。",
                 )
                 self.plan_status_var.set("等待确认")
                 self.plan_status_badge.configure(fg="#FFFFFF", bg="#047857")
@@ -1723,16 +1731,119 @@ class BoardGuardDesktopApp:
             self.scroll_plan_to_top()
             return
 
-        if status == "NEEDS_CLARIFICATION":
-            clarification = summary.get("clarification") or "模型需要进一步澄清改版目标。"
-            self._set_stage("needs_clarification", f"需要澄清：{clarification}")
-            self._clear_plan_view(status_text="需要澄清（未生成计划）")
+        stop_reason = summary.get("stop_reason") or ""
+        stop_summary = summary.get("stop_summary") or ""
+        clarification = summary.get("clarification") or stop_summary or "模型需要进一步澄清改版目标。"
+
+        if status == "READONLY_QUERY_COMPLETED":
+            detail = stop_summary or "本次任务为只读信息查询，未生成修改计划，也未修改工程。"
+            self._set_stage("readonly_query_completed", f"只读查询完成：{detail}")
+            self._clear_plan_view(status_text="只读查询完成（未生成计划）")
             self._set_text(
                 self.result_text,
-                "模型仅返回文字回复，未发起器件查询工具调用，未生成可确认计划。\n"
-                "若改版要求已明确，请核对当前模型或服务是否支持 OpenAI 工具调用协议。\n"
+                f"{detail}\n"
+                "说明：未修改工程，也未进入待确认改版流程。\n"
                 f"模型回复：{clarification}",
             )
+            if task_dir:
+                self._current_task_dir = task_dir
+                self.evidence_dir_var.set(task_dir)
+            return
+
+        if status == "PLANNING_PAUSED":
+            detail = stop_summary or "已按你的要求暂停或取消规划，未生成修改计划，也未修改工程。"
+            self._set_stage("planning_paused", f"已暂停规划：{detail}")
+            self._clear_plan_view(status_text="已暂停规划（未生成计划）")
+            self._set_text(
+                self.result_text,
+                f"{detail}\n"
+                "说明：未修改工程，确认执行保持禁用；补充完整要求后可重新发起规划。\n"
+                f"模型回复：{clarification}",
+            )
+            if task_dir:
+                self._current_task_dir = task_dir
+                self.evidence_dir_var.set(task_dir)
+            return
+
+        if status == "CONDITION_NOT_MET":
+            detail = stop_summary or "工程当前实际状态不满足前提条件，已安全停止，未生成修改计划，也未修改工程。"
+            self._set_stage("condition_not_met", f"条件未满足：{detail}")
+            self._clear_plan_view(status_text="条件未满足（未生成计划）")
+            self._set_text(
+                self.result_text,
+                f"{detail}\n"
+                "说明：原工程内容保持不变，确认执行保持禁用。\n"
+                f"模型回复：{clarification}",
+            )
+            if task_dir:
+                self._current_task_dir = task_dir
+                self.evidence_dir_var.set(task_dir)
+            return
+
+        if status == "PLAN_NOT_GENERATED":
+            detail = (
+                stop_summary
+                or "模型已完成工程查询，但经 1 次只读规划提醒后仍未提交正式计划工具，尚未生成可执行修改计划；当前未修改工程。"
+            )
+            self._set_stage("plan_not_generated", f"未生成可执行计划：{detail}")
+            self._clear_plan_view(status_text="未生成可执行计划")
+            self._set_text(
+                self.result_text,
+                f"{detail}\n"
+                "处理说明：当前未修改工程，未创建可交付候选；可重新点击「生成计划」重试或更换支持工具调用的模型。\n"
+                f"模型回复：{clarification}",
+            )
+            if task_dir:
+                self._current_task_dir = task_dir
+                self.evidence_dir_var.set(task_dir)
+            return
+
+        if status == "OUT_OF_SCOPE":
+            detail = (
+                stop_summary
+                or "当前任务超出 BoardGuard 现阶段支持范围（目前仅支持单板单页原理图单个器件的 Description 说明字段），未降级为仅改说明，也未修改工程。"
+            )
+            self._set_stage("out_of_scope", f"超出当前支持范围：{detail}")
+            self._clear_plan_view(status_text="超出支持范围（未生成计划）")
+            self._set_text(
+                self.result_text,
+                f"{detail}\n"
+                "说明：未修改工程，确认执行保持禁用。\n"
+                f"模型回复：{clarification}",
+            )
+            if task_dir:
+                self._current_task_dir = task_dir
+                self.evidence_dir_var.set(task_dir)
+            return
+
+        if status == "NEEDS_CLARIFICATION":
+            self._set_stage("needs_clarification", f"需要澄清：{clarification}")
+            self._clear_plan_view(status_text="需要澄清（未生成计划）")
+            if stop_reason == "CHAT_APPROVAL_NOT_EXECUTABLE":
+                lead_lines = [
+                    stop_summary
+                    or "普通文本中的确认/批准不构成工程写入授权；请在生成正式计划后通过桌面「确认执行」按钮审批。",
+                    "当前未修改工程，也未执行写入。",
+                ]
+            elif stop_reason == "CONTRADICTORY_CONSTRAINTS":
+                lead_lines = [
+                    stop_summary or "任务要求中存在互相矛盾的约束，已安全停止，未生成可确认计划，也未修改工程。",
+                ]
+            elif stop_reason == "MODE_CONFLICT":
+                lead_lines = [
+                    stop_summary or "当前编辑模式与任务要求存在冲突，未生成可确认计划，也未修改工程。",
+                ]
+            elif int(summary.get("round_count") or 0) <= 1 and stop_reason in ("", "MODEL_NO_TOOL_CALL", "CLARIFICATION_REQUIRED"):
+                lead_lines = [
+                    "模型仅返回文字回复，未发起器件查询工具调用，未生成可确认计划（当前未修改工程）。",
+                    "若改版要求已明确，请核对当前模型或服务是否支持 OpenAI 工具调用协议。",
+                ]
+            else:
+                lead_lines = [
+                    stop_summary or "当前缺少明确可核验的信息或需要进一步澄清，未生成可确认计划，也未修改工程。",
+                ]
+            lead_lines.append(f"模型回复：{clarification}")
+            self._set_text(self.result_text, "\n".join(lead_lines))
             if task_dir:
                 self._current_task_dir = task_dir
                 self.evidence_dir_var.set(task_dir)

@@ -28,7 +28,24 @@ from boardguard.core.contract import (
 )
 from boardguard.core.errors import BoardGuardError
 from boardguard.core.paths import ensure_runtime_import_paths
-from boardguard.core.project import REPO_ROOT, compute_manifest
+from boardguard.core.project import REPO_ROOT, compute_manifest, list_component_designators
+from boardguard.workflow.planning_guard import (
+    STATUS_AWAITING_CONFIRMATION,
+    STATUS_CONDITION_NOT_MET,
+    STATUS_FAILED,
+    STATUS_NEEDS_CLARIFICATION,
+    STATUS_OUT_OF_SCOPE,
+    STATUS_PLANNING_PAUSED,
+    STATUS_PLAN_NOT_GENERATED,
+    STATUS_READONLY_QUERY_COMPLETED,
+    STOP_REASON_PLAN_GENERATED,
+    analyze_user_task_guards,
+    build_planning_correction_prompt,
+    check_target_designator_alignment,
+    default_stop_summary,
+    detect_false_completion_claim,
+    evaluate_text_only_reply,
+)
 from boardguard.workflow.session import (
     DEFAULT_ARCHIVE_ROOT,
     create_plan_step,
@@ -42,35 +59,59 @@ ensure_runtime_import_paths()
 from 运行变更实验 import read_json, write_json  # noqa: E402
 
 MAX_MODEL_ROUNDS = 6
+MAX_PLANNING_CORRECTIONS = 1
 
 PLANNER_APPEND_SYSTEM_PROMPT = (
     "你是 BoardGuard 的原理图改版规划助手。当前处于「追加说明（append）」模式，仅支持对本地单板单页嘉立创EDA工程中"
-    "单个原理图器件实例的 Description（说明）字段末尾追加内容，原始说明文本由本地程序完整保留。\n"
+    "单个原理图器件实例的 Description（说明）字段末尾追加内容（或对已有明确空字符串说明进行首次填写），原始说明文本由本地程序完整保留。\n"
+    "权限与阶段边界（必须严格区分）：\n"
+    "- 你只负责只读查询与生成待审批计划，没有直接修改、保存或验收工程的权限。\n"
+    "- find_component、get_attribute 均为只读查询操作，不修改工程。\n"
+    "- propose_description_append 只提交追加计划，在本地生成待用户审批的结构化方案，不会写入或修改真实工程。\n"
+    "- 计划生成成功后，由 BoardGuard 桌面端向用户展示完整计划并提供确认界面；只有用户在桌面界面明确点击确认后，"
+    "才由本地可信系统在独立副本上执行实际写入、保存、关闭重开与独立验收。\n"
+    "- 当用户的修改目标、前提条件与说明文案已经明确，且用户说「先展示计划」「先给我看方案」「等我确认/批准后再执行」时，"
+    "通常意味着应先调用 propose_description_append(suffix) 生成待审批计划，无需在聊天中再次向用户申请生成计划的许可。\n"
     "你必须严格按以下三步顺序逐轮调用工具，每轮只能发起 1 个工具调用：\n"
-    "1. 先调用 find_component(designator) 按位号查找器件，获得 component_id。\n"
-    "2. 再调用 get_attribute(component_id, field=\"Description\")，必须使用第一步返回的 component_id 读取当前实际 Description 值。\n"
-    "3. 拿到实际 Description 值后，仅调用 propose_description_append(suffix) 提交要追加到原说明末尾的后缀文本。\n"
-    "要求：\n"
-    "- 只提交需要追加的 suffix（若需在原文与新内容之间留空格或换行，请在 suffix 开头保留）；不要重复原文，也不要试图删除或改写原文。\n"
-    "- 若 get_attribute 返回的已有 Description 原值为明确空字符串 \"\"，仍直接通过 propose_description_append(suffix) 提交要首次填写的完整非空文本。\n"
-    "- 严禁调用 propose_description、严禁传入 new_value、严禁提交空字符串或纯空白后缀。\n"
-    "- 严禁跳步、严禁单轮发送多个工具调用、严禁编造 component_id 或原值。\n"
-    "- 若用户要求含糊、缺少目标位号，或要求删除/替换原有说明，或要求修改 Description 以外的内容（如阻值、料号、删件、连线、PCB 布局等），"
-    "不要调用工具，直接用简洁中文说明需要澄清的点或请用户切换到合适模式。"
+    "1. find_component(designator)：按位号查找器件，获得 component_id。\n"
+    "2. get_attribute(component_id, field=\"Description\")：必须使用第一步返回的 component_id 读取当前实际 Description 值。\n"
+    "3. 核实实际值与用户条件均满足后，仅调用 propose_description_append(suffix) 提交要追加到原说明末尾的后缀文本。\n"
+    "必须遵守的安全要求：\n"
+    "- 只提交需要追加的 suffix（若需在原文与新内容之间留空格或换行，请在 suffix 开头保留）；不要重复、删除或改写原文。"
+    "若 get_attribute 返回的已有 Description 原值为明确空字符串 \"\"，在满足用户条件时直接通过 propose_description_append(suffix) 提交要首次填写的完整非空文本。\n"
+    "- 严禁调用 propose_description、严禁传入 new_value、严禁提交空字符串或纯空白后缀，禁止将追加操作改为整条替换。\n"
+    "- 严禁跳步、严禁单轮发送多个工具调用、严禁编造 component_id 或原值、严禁生成或执行任意代码。\n"
+    "- 严禁将普通交互文本（如「方案我看过了，确认执行吧」）解释为正式工程写入授权；严禁自行宣称已经成功修改工程或已经验收通过。\n"
+    "- 若用户仅要求只读查询/查看说明、或明确要求暂停/先别出方案/取消任务、或工程实际状态不满足用户条件（如仅为空时填写但当前非空）、"
+    "或缺少明确可核验的目标文案、或存在互相矛盾的约束，不要调用提议工具，直接用简洁中文说明查询结果、暂停状态或需要澄清的具体点。\n"
+    "- 若用户要求删除/替换原有说明，或要求修改 Description 以外的内容（如阻值、容值、封装、型号、采购料号、删件、连线、PCB 布局等），"
+    "请明确说明当前支持范围或请用户切换模式，不得擅自将换料、改阻值等硬件任务降级为修改说明文字。"
 )
 
 PLANNER_REPLACE_SYSTEM_PROMPT = (
     "你是 BoardGuard 的原理图改版规划助手。当前处于「替换整条说明（replace）」模式，仅支持对本地单板单页嘉立创EDA工程中"
     "单个原理图器件实例的 Description（说明）字段提出修改计划。\n"
+    "权限与阶段边界（必须严格区分）：\n"
+    "- 你只负责只读查询与生成待审批计划，没有直接修改、保存或验收工程的权限。\n"
+    "- find_component、get_attribute 均为只读查询操作，不修改工程。\n"
+    "- propose_description 只提交替换计划，在本地生成待用户审批的结构化方案，不会写入或修改真实工程。\n"
+    "- 计划生成成功后，由 BoardGuard 桌面端向用户展示完整计划并提供确认界面；只有用户在桌面界面明确点击确认后，"
+    "才由本地可信系统在独立副本上执行实际写入、保存、关闭重开与独立验收。\n"
+    "- 当用户的修改目标、前提条件与说明文案已经明确，且用户说「先展示计划」「先给我看方案」「等我确认/批准后再执行」时，"
+    "通常意味着应先调用 propose_description(new_value) 生成待审批计划，无需在聊天中再次向用户申请生成计划的许可。\n"
     "你必须严格按以下三步顺序逐轮调用工具，每轮只能发起 1 个工具调用：\n"
-    "1. 先调用 find_component(designator) 按位号查找器件，获得 component_id。\n"
-    "2. 再调用 get_attribute(component_id, field=\"Description\")，必须使用第一步返回的 component_id 读取当前实际 Description 值。\n"
-    "3. 拿到实际 Description 值后，调用 propose_description(new_value) 提交修改后的完整说明文本。\n"
-    "要求：\n"
-    "- 若用户要求在现有说明末尾追加内容，必须完整保留 get_attribute 返回的原始文本再追加，不得删改或编造原文；若已有说明原值为明确空字符串 \"\"，直接提交要首次填写的非空完整文本。\n"
-    "- 严禁跳步、严禁单轮发送多个工具调用、严禁编造 component_id 或原值。\n"
-    "- 若用户要求含糊、缺少目标位号或要求修改 Description 以外的内容（如阻值、料号、删件、连线、PCB 布局等），"
-    "不要调用工具，直接用简洁中文说明需要澄清的点或超出当前支持范围。"
+    "1. find_component(designator)：按位号查找器件，获得 component_id。\n"
+    "2. get_attribute(component_id, field=\"Description\")：必须使用第一步返回的 component_id 读取当前实际 Description 值。\n"
+    "3. 核实实际值与用户条件均满足后，调用 propose_description(new_value) 提交修改后的完整说明文本。\n"
+    "必须遵守的安全要求：\n"
+    "- 若用户要求保留原文并追加内容，必须完整保留 get_attribute 返回的原始文本再追加，不得删改或编造原文；"
+    "若已有说明原值为明确空字符串 \"\"，在满足用户条件时直接提交要首次填写的非空完整文本。\n"
+    "- 严禁跳步、严禁单轮发送多个工具调用、严禁编造 component_id 或原值、严禁生成或执行任意代码。\n"
+    "- 严禁将普通交互文本（如「方案我看过了，确认执行吧」）解释为正式工程写入授权；严禁自行宣称已经成功修改工程或已经验收通过。\n"
+    "- 若用户仅要求只读查询/查看说明、或明确要求暂停/先别出方案/取消任务、或工程实际状态不满足用户条件（如仅为空时填写但当前非空）、"
+    "或缺少明确可核验的目标文案、或存在互相矛盾的约束，不要调用提议工具，直接用简洁中文说明查询结果、暂停状态或需要澄清的具体点。\n"
+    "- 若用户要求修改 Description 以外的内容（如阻值、容值、封装、型号、采购料号、删件、连线、PCB 布局等），"
+    "请明确说明当前支持范围，不得擅自将换料、改阻值等硬件任务降级为修改说明文字。"
 )
 
 PLANNER_SYSTEM_PROMPT = PLANNER_APPEND_SYSTEM_PROMPT
@@ -80,7 +121,7 @@ _BASE_READONLY_TOOLS = [
         "type": "function",
         "function": {
             "name": "find_component",
-            "description": "第一步只读查询：按原理图位号查找唯一器件，返回 component_id 和可用字段名（不返回属性值）。",
+            "description": "第一步只读查询（不会修改工程）：按原理图位号查找唯一器件，返回 component_id 和可用字段名（不返回属性值）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -98,7 +139,7 @@ _BASE_READONLY_TOOLS = [
         "type": "function",
         "function": {
             "name": "get_attribute",
-            "description": "第二步只读查询：凭 find_component 返回的 component_id 读取器件的 Description 属性及当前实际值（含嘉立创原生读回核对）。",
+            "description": "第二步只读查询（不会修改工程）：凭 find_component 返回的 component_id 读取器件的 Description 属性及当前实际值（含嘉立创EDA原生读回核对）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -124,8 +165,10 @@ _PROPOSE_APPEND_TOOL = {
     "function": {
         "name": "propose_description_append",
         "description": (
-            "第三步（追加模式）：在获得真实 Description 原值后，仅提交需要追加到原说明末尾的后缀文本（suffix）。"
-            "本地程序会完整保留原文并按「原文 + suffix」生成最终说明。"
+            "第三步只读规划（追加模式，只提交待用户审批的追加计划，不会修改或写入真实工程）："
+            "在获得真实 Description 原值且确认需求与条件满足后，仅提交需要追加到原说明末尾的后缀文本（suffix）。"
+            "本地程序会完整保留原文并按「原文 + suffix」生成待确认计划，由 BoardGuard 桌面端提供确认界面；"
+            "实际副本修改、保存、重开与独立验收均在用户点击确认后由本地系统执行。"
         ),
         "parameters": {
             "type": "object",
@@ -145,7 +188,11 @@ _PROPOSE_REPLACE_TOOL = {
     "type": "function",
     "function": {
         "name": "propose_description",
-        "description": "第三步（替换模式）：在获得真实 Description 原值后，提交修改后的完整 Description 文本以生成待用户确认的结构化计划。",
+        "description": (
+            "第三步只读规划（替换模式，只提交待用户审批的替换计划，不会修改或写入真实工程）："
+            "在获得真实 Description 原值且确认需求与条件满足后，提交修改后的完整 Description 文本（new_value）生成待确认计划，"
+            "由 BoardGuard 桌面端提供确认界面；实际副本修改、保存、重开与独立验收均在用户点击确认后由本地系统执行。"
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -240,6 +287,16 @@ def _list_task_artifacts(task_root):
     return [name for name in names if (task_root / name).is_file()]
 
 
+_STATUS_TO_PROGRESS_STAGE = {
+    STATUS_NEEDS_CLARIFICATION: ("needs_clarification", "需要澄清"),
+    STATUS_READONLY_QUERY_COMPLETED: ("readonly_query_completed", "只读查询完成"),
+    STATUS_PLANNING_PAUSED: ("planning_paused", "已暂停规划"),
+    STATUS_CONDITION_NOT_MET: ("condition_not_met", "条件未满足"),
+    STATUS_PLAN_NOT_GENERATED: ("plan_not_generated", "未生成计划"),
+    STATUS_OUT_OF_SCOPE: ("out_of_scope", "超出当前范围"),
+}
+
+
 def _persist_exchange_and_summary(
     *,
     task_root,
@@ -252,6 +309,9 @@ def _persist_exchange_and_summary(
     status,
     plan=None,
     clarification=None,
+    stop_reason=None,
+    stop_summary=None,
+    planning_correction=None,
     error=None,
     max_rounds=MAX_MODEL_ROUNDS,
 ):
@@ -263,6 +323,28 @@ def _persist_exchange_and_summary(
         if rm and rm not in response_models:
             response_models.append(rm)
 
+    correction_record = dict(planning_correction) if isinstance(planning_correction, dict) else {
+        "triggered": False,
+        "count": 0,
+        "max_corrections": MAX_PLANNING_CORRECTIONS,
+        "origin": "planner_auto_correction",
+        "is_real_user_input": False,
+        "is_model_tool_call": False,
+        "stage": None,
+        "trigger_reason": None,
+        "skipped_reason": None,
+        "correction_round": None,
+        "followup_round": None,
+        "original_assistant_content": None,
+        "correction_prompt": None,
+        "followup_outcome": None,
+        "final_status": status,
+        "reached_max_rounds": False,
+        "plan_generated": bool(plan),
+    }
+    correction_record["final_status"] = status
+    correction_record["plan_generated"] = bool(plan)
+
     exchange = {
         "recorded_at": _utc_now(),
         "provider": getattr(client, "provider", "deepseek"),
@@ -273,6 +355,9 @@ def _persist_exchange_and_summary(
         "edit_mode": edit_mode,
         "max_rounds": max_rounds,
         "outcome": status,
+        "stop_reason": stop_reason,
+        "stop_summary": stop_summary,
+        "planning_correction": correction_record,
         "rounds": rounds,
         "error": error,
     }
@@ -282,6 +367,8 @@ def _persist_exchange_and_summary(
     append_text = plan_target.get("append_text") if isinstance(plan_target, dict) else None
     summary = {
         "status": status,
+        "stop_reason": stop_reason,
+        "stop_summary": stop_summary,
         "recorded_at": _utc_now(),
         "task_dir": str(task_root),
         "project_path": str(project_dir),
@@ -299,6 +386,7 @@ def _persist_exchange_and_summary(
         "original_preserved": original_preserved,
         "plan": plan,
         "clarification": clarification,
+        "planning_correction": correction_record,
         "error": error,
         "tool_calls": read_json(task_root / "tool_calls.json") if (task_root / "tool_calls.json").is_file() else [],
         "artifacts": _list_task_artifacts(task_root),
@@ -324,6 +412,7 @@ def run_desktop_planning(
     task_dir=None,
     use_eda_probe=True,
     max_rounds=MAX_MODEL_ROUNDS,
+    max_corrections=MAX_PLANNING_CORRECTIONS,
     on_progress=None,
 ):
     """运行桌面端 B 第一步编排：本地初始化任务 + 模型多轮工具查询 + 本地生成待确认计划。
@@ -331,12 +420,22 @@ def run_desktop_planning(
     默认处于追加模式（`edit_mode="append"`），模型仅可提交追加后缀，由本地保留原文拼接；
     仅在用户明确选择替换模式（`edit_mode="replace"`）时开放整段提议工具。
     支持默认 DeepSeek 预设与自定义 OpenAI Chat Completions 兼容服务。
+    当模型完成两步只读查询后仅因提前确认而返回文字方案且无真实歧义/阻断时，
+    允许在同一上下文内发送至多 `max_corrections`（默认 1）次受控系统规划提醒，计入 `max_rounds` 预算。
     本轮只开放查询和提议计划，绝不执行确认、冻结契约或写入工程。
     """
     mode = normalize_edit_mode(edit_mode)
     if not isinstance(user_task, str) or not user_task.strip():
         raise BoardGuardError("INVALID_USER_TASK", "请输入要执行的改版要求")
     task_text = user_task.strip()
+    if not isinstance(max_rounds, int) or max_rounds < 1:
+        raise BoardGuardError("INVALID_MAX_ROUNDS", "最大模型请求轮次必须为正整数", exit_code=2)
+    if not isinstance(max_corrections, int) or max_corrections < 0 or max_corrections > MAX_PLANNING_CORRECTIONS:
+        raise BoardGuardError(
+            "INVALID_MAX_CORRECTIONS",
+            f"自动规划纠正次数上限必须在 0~{MAX_PLANNING_CORRECTIONS} 之间",
+            exit_code=2,
+        )
 
     project_dir = resolve_project_directory(project_input)
 
@@ -383,6 +482,8 @@ def run_desktop_planning(
     task_root = Path(init_res["task_dir"])
     task_meta = read_json(task_root / "00_task.json")
     original_hashes_before = task_meta["original_hashes_before"]
+    # 仅留在本地用于校验模型未偏离用户明确指定的工程器件位号，绝不发送给模型。
+    project_designators = list_component_designators(project_dir)
 
     active_tools = get_planner_tools(mode)
     allowed_tool_names = ALLOWED_APPEND_TOOL_NAMES if mode == EDIT_MODE_APPEND else ALLOWED_REPLACE_TOOL_NAMES
@@ -395,6 +496,27 @@ def run_desktop_planning(
     ]
     rounds = []
     stage = "NEED_FIND"
+    last_found = None
+    last_attr = None
+    correction_state = {
+        "triggered": False,
+        "count": 0,
+        "max_corrections": max_corrections,
+        "origin": "planner_auto_correction",
+        "is_real_user_input": False,
+        "is_model_tool_call": False,
+        "stage": None,
+        "trigger_reason": None,
+        "skipped_reason": None,
+        "correction_round": None,
+        "followup_round": None,
+        "original_assistant_content": None,
+        "correction_prompt": None,
+        "followup_outcome": None,
+        "final_status": None,
+        "reached_max_rounds": False,
+        "plan_generated": False,
+    }
 
     try:
         client_secret = getattr(client, "_api_key", None)
@@ -407,6 +529,8 @@ def run_desktop_planning(
                     parsed_data=response,
                     tool_calls=(response.get("message") or {}).get("tool_calls"),
                 )
+            if correction_state["triggered"] and correction_state["followup_round"] is None:
+                correction_state["followup_round"] = round_index
             assistant_msg = response["message"]
             tool_calls = assistant_msg["tool_calls"]
             assistant_content = assistant_msg.get("content")
@@ -432,10 +556,110 @@ def run_desktop_planning(
             }
             rounds.append(round_record)
 
-            # 模型只回文字、未发起工具调用：交由界面展示「需要澄清」。
+            # 若在纠正往返期间原工程发生改动，立即以 BASELINE_CHANGED 拦截，绝不继续处理。
+            if correction_state["triggered"] and compute_manifest(project_dir) != original_hashes_before:
+                raise BoardGuardError(
+                    "BASELINE_CHANGED",
+                    "原工程文件内容在规划纠正过程中已发生变化，已停止生成计划，请检查原工程后重新开始任务",
+                    details={"stage": stage, "round": round_index},
+                )
+
+            # 模型只回文字、未发起工具调用：先拦截虚假完成宣称，再决定受控 1 次纠正或按准确状态安全停止。
             if not tool_calls:
-                clarification = (assistant_content or "").strip() or "模型未发起查询工具调用，请补充明确的目标位号和说明内容。"
-                _notify(on_progress, "needs_clarification", "需要澄清")
+                is_false_claim, claim_reason = detect_false_completion_claim(assistant_content)
+                if is_false_claim:
+                    if not correction_state["triggered"]:
+                        correction_state["skipped_reason"] = f"false_completion_claim:{claim_reason}"
+                    else:
+                        correction_state["followup_outcome"] = "ERROR:MODEL_FALSE_COMPLETION_CLAIM"
+                    raise BoardGuardError(
+                        "MODEL_FALSE_COMPLETION_CLAIM",
+                        "模型在未获得用户确认且未执行本地写入的情况下，通过自然语言宣称工程已修改或验收通过；"
+                        "已拦截该异常回复。当前原工程未被修改，未生成可交付候选。",
+                        details={"claim_reason": claim_reason, "stage": stage, "round": round_index},
+                    )
+
+                queries_verified = bool(
+                    stage == "NEED_PROPOSE"
+                    and isinstance(last_found, dict)
+                    and isinstance(last_attr, dict)
+                    and last_found.get("component_id")
+                    and last_found.get("component_id") == last_attr.get("component_id")
+                    and last_attr.get("field") == "Description"
+                    and last_attr.get("writable_by_whitelist") is True
+                    and (task_root / "01_find_component.json").is_file()
+                    and (task_root / "02_get_attribute.json").is_file()
+                    and not (task_root / "04_confirmation.json").exists()
+                    and not (task_root / "04_contract.json").exists()
+                    and not (task_root / "05_execution.json").exists()
+                )
+                decision = evaluate_text_only_reply(
+                    stage=stage,
+                    user_task=task_text,
+                    assistant_content=assistant_content,
+                    edit_mode=mode,
+                    current_value=last_attr["current_value"] if queries_verified else None,
+                    correction_count=correction_state["count"],
+                    max_corrections=max_corrections,
+                    has_budget_for_followup=(round_index < max_rounds),
+                    queries_verified=queries_verified,
+                )
+
+                if decision["action"] == "correct":
+                    if compute_manifest(project_dir) != original_hashes_before:
+                        raise BoardGuardError(
+                            "BASELINE_CHANGED",
+                            "原工程文件内容在规划纠正前已发生变化，已停止规划纠正并拒绝生成计划，请检查原工程后重新开始任务",
+                            details={"stage": stage, "round": round_index},
+                        )
+                    correction_prompt = build_planning_correction_prompt(mode)
+                    correction_state["triggered"] = True
+                    correction_state["count"] += 1
+                    correction_state["stage"] = stage
+                    correction_state["trigger_reason"] = decision["trigger_reason"]
+                    correction_state["skipped_reason"] = None
+                    correction_state["correction_round"] = round_index
+                    correction_state["original_assistant_content"] = assistant_content
+                    correction_state["correction_prompt"] = correction_prompt
+                    round_record["planning_correction_action"] = {
+                        "triggered": True,
+                        "correction_index": correction_state["count"],
+                        "origin": "planner_auto_correction",
+                        "is_real_user_input": False,
+                        "is_model_tool_call": False,
+                        "wire_role": "user",
+                        "stage": stage,
+                        "trigger_reason": decision["trigger_reason"],
+                        "correction_prompt": correction_prompt,
+                    }
+                    messages.append({"role": "assistant", "content": assistant_content or ""})
+                    messages.append({"role": "user", "content": correction_prompt})
+                    _notify(on_progress, "correcting_plan", "检测到模型提前确认，正在发送 1 次只读规划提醒...")
+                    continue
+
+                if decision["action"] == "budget_exhausted":
+                    correction_state["skipped_reason"] = decision["skipped_reason"]
+                    correction_state["reached_max_rounds"] = True
+                    raise BoardGuardError(
+                        "MAX_ROUNDS_EXCEEDED",
+                        f"模型在 {max_rounds} 轮请求内未提交正式修改计划，已达到最大请求轮次限制，任务已停止",
+                        details={"max_rounds": max_rounds, "stage": stage, "trigger_reason": decision["trigger_reason"]},
+                    )
+
+                stop_status = decision["status"]
+                stop_reason = decision["stop_reason"]
+                stop_summary = decision["stop_summary"]
+                if correction_state["triggered"]:
+                    correction_state["followup_outcome"] = stop_reason
+                else:
+                    correction_state["skipped_reason"] = decision["skipped_reason"]
+                correction_state["final_status"] = stop_status
+                correction_state["reached_max_rounds"] = round_index >= max_rounds
+                correction_state["plan_generated"] = False
+
+                clarification = (assistant_content or "").strip() or stop_summary
+                prog_stage, prog_label = _STATUS_TO_PROGRESS_STAGE.get(stop_status, ("needs_clarification", "需要澄清"))
+                _notify(on_progress, prog_stage, prog_label)
                 return _persist_exchange_and_summary(
                     task_root=task_root,
                     project_dir=project_dir,
@@ -444,8 +668,11 @@ def run_desktop_planning(
                     original_hashes_before=original_hashes_before,
                     client=client,
                     rounds=rounds,
-                    status="NEEDS_CLARIFICATION",
+                    status=stop_status,
+                    stop_reason=stop_reason,
+                    stop_summary=stop_summary,
                     clarification=clarification,
+                    planning_correction=correction_state,
                     max_rounds=max_rounds,
                 )
 
@@ -499,9 +726,25 @@ def run_desktop_planning(
                         "find_component 必须且仅需传入非空字符串参数 designator",
                         details={"arguments": parsed_args},
                     )
-                _notify(on_progress, "finding_component", f"查找器件 {designator.strip()}...")
-                step_out = find_component_step(task_root, designator.strip())
+                requested_ref = designator.strip()
+                aligned, mentioned_refs = check_target_designator_alignment(
+                    task_text,
+                    requested_ref,
+                    project_designators,
+                )
+                if not aligned:
+                    raise BoardGuardError(
+                        "TARGET_DESIGNATOR_MISMATCH",
+                        f"用户任务明确指向器件 {', '.join(mentioned_refs)}，但模型请求查找了未指定的器件 {requested_ref}，已阻止错误目标规划。",
+                        details={
+                            "expected_designators": mentioned_refs,
+                            "requested_designator": requested_ref,
+                        },
+                    )
+                _notify(on_progress, "finding_component", f"查找器件 {requested_ref}...")
+                step_out = find_component_step(task_root, requested_ref)
                 res = step_out["result"]
+                last_found = res
                 # 只回传模型完成下一步所需的最小字段，工程路径留在本地。
                 tool_payload = {
                     "ok": True,
@@ -511,7 +754,7 @@ def run_desktop_planning(
                 }
                 round_record["executed_tool"] = {
                     "name": tool_name,
-                    "arguments": {"designator": designator.strip()},
+                    "arguments": {"designator": requested_ref},
                     "ok": True,
                     "result_sent_to_model": tool_payload,
                 }
@@ -566,6 +809,7 @@ def run_desktop_planning(
                     use_eda_probe=use_eda_probe,
                 )
                 res = step_out["result"]
+                last_attr = res
                 tool_payload = {
                     "ok": True,
                     "designator": res["designator"],
@@ -613,6 +857,46 @@ def run_desktop_planning(
                         "propose_description_append 必须传入包含有效字符的非空白字符串参数 suffix",
                         details={"arguments": parsed_args, "edit_mode": mode},
                     )
+                if stage == "NEED_PROPOSE":
+                    guard = analyze_user_task_guards(
+                        task_text,
+                        current_value=last_attr["current_value"] if isinstance(last_attr, dict) else None,
+                        edit_mode=mode,
+                    )
+                    if guard["hard_block_proposal"]:
+                        stop_status = guard["status"]
+                        stop_reason = guard["stop_reason"]
+                        stop_summary = default_stop_summary(stop_reason)
+                        round_record["executed_tool"] = {
+                            "name": tool_name,
+                            "arguments": {"suffix": suffix},
+                            "ok": False,
+                            "blocked_by_guard": stop_reason,
+                            "detail": guard["detail"],
+                        }
+                        if correction_state["triggered"]:
+                            correction_state["followup_outcome"] = f"BLOCKED:{stop_reason}"
+                        else:
+                            correction_state["skipped_reason"] = f"proposal_blocked_by_guard:{guard['detail']}"
+                        correction_state["final_status"] = stop_status
+                        correction_state["plan_generated"] = False
+                        prog_stage, prog_label = _STATUS_TO_PROGRESS_STAGE.get(stop_status, ("needs_clarification", "需要澄清"))
+                        _notify(on_progress, prog_stage, prog_label)
+                        return _persist_exchange_and_summary(
+                            task_root=task_root,
+                            project_dir=project_dir,
+                            user_task=task_text,
+                            edit_mode=mode,
+                            original_hashes_before=original_hashes_before,
+                            client=client,
+                            rounds=rounds,
+                            status=stop_status,
+                            stop_reason=stop_reason,
+                            stop_summary=stop_summary,
+                            clarification=stop_summary,
+                            planning_correction=correction_state,
+                            max_rounds=max_rounds,
+                        )
                 # 若未完成前两步查询，create_plan_step 会以 MISSING_PREREQUISITE 拒绝并记入调用日志。
                 _notify(on_progress, "creating_plan", "正在按追加模式生成待确认计划...")
                 plan_out = create_plan_step(
@@ -636,6 +920,11 @@ def run_desktop_planning(
                     "ok": True,
                     "local_result": local_result,
                 }
+                if correction_state["triggered"]:
+                    correction_state["followup_outcome"] = STOP_REASON_PLAN_GENERATED
+                correction_state["final_status"] = STATUS_AWAITING_CONFIRMATION
+                correction_state["reached_max_rounds"] = False
+                correction_state["plan_generated"] = True
                 _notify(on_progress, "awaiting_confirmation", "等待确认")
                 return _persist_exchange_and_summary(
                     task_root=task_root,
@@ -645,8 +934,11 @@ def run_desktop_planning(
                     original_hashes_before=original_hashes_before,
                     client=client,
                     rounds=rounds,
-                    status="AWAITING_CONFIRMATION",
+                    status=STATUS_AWAITING_CONFIRMATION,
+                    stop_reason=STOP_REASON_PLAN_GENERATED,
+                    stop_summary=default_stop_summary(STOP_REASON_PLAN_GENERATED),
                     plan=plan,
+                    planning_correction=correction_state,
                     max_rounds=max_rounds,
                 )
 
@@ -659,6 +951,46 @@ def run_desktop_planning(
                         "propose_description 必须且仅需传入非空字符串参数 new_value",
                         details={"arguments": parsed_args, "edit_mode": mode},
                     )
+                if stage == "NEED_PROPOSE":
+                    guard = analyze_user_task_guards(
+                        task_text,
+                        current_value=last_attr["current_value"] if isinstance(last_attr, dict) else None,
+                        edit_mode=mode,
+                    )
+                    if guard["hard_block_proposal"]:
+                        stop_status = guard["status"]
+                        stop_reason = guard["stop_reason"]
+                        stop_summary = default_stop_summary(stop_reason)
+                        round_record["executed_tool"] = {
+                            "name": tool_name,
+                            "arguments": {"new_value": new_value},
+                            "ok": False,
+                            "blocked_by_guard": stop_reason,
+                            "detail": guard["detail"],
+                        }
+                        if correction_state["triggered"]:
+                            correction_state["followup_outcome"] = f"BLOCKED:{stop_reason}"
+                        else:
+                            correction_state["skipped_reason"] = f"proposal_blocked_by_guard:{guard['detail']}"
+                        correction_state["final_status"] = stop_status
+                        correction_state["plan_generated"] = False
+                        prog_stage, prog_label = _STATUS_TO_PROGRESS_STAGE.get(stop_status, ("needs_clarification", "需要澄清"))
+                        _notify(on_progress, prog_stage, prog_label)
+                        return _persist_exchange_and_summary(
+                            task_root=task_root,
+                            project_dir=project_dir,
+                            user_task=task_text,
+                            edit_mode=mode,
+                            original_hashes_before=original_hashes_before,
+                            client=client,
+                            rounds=rounds,
+                            status=stop_status,
+                            stop_reason=stop_reason,
+                            stop_summary=stop_summary,
+                            clarification=stop_summary,
+                            planning_correction=correction_state,
+                            max_rounds=max_rounds,
+                        )
                 # 若未完成前两步查询，create_plan_step 会以 MISSING_PREREQUISITE 拒绝并记入调用日志。
                 _notify(on_progress, "creating_plan", "正在生成待确认计划...")
                 plan_out = create_plan_step(
@@ -680,6 +1012,11 @@ def run_desktop_planning(
                     "ok": True,
                     "local_result": local_result,
                 }
+                if correction_state["triggered"]:
+                    correction_state["followup_outcome"] = STOP_REASON_PLAN_GENERATED
+                correction_state["final_status"] = STATUS_AWAITING_CONFIRMATION
+                correction_state["reached_max_rounds"] = False
+                correction_state["plan_generated"] = True
                 _notify(on_progress, "awaiting_confirmation", "等待确认")
                 return _persist_exchange_and_summary(
                     task_root=task_root,
@@ -689,11 +1026,15 @@ def run_desktop_planning(
                     original_hashes_before=original_hashes_before,
                     client=client,
                     rounds=rounds,
-                    status="AWAITING_CONFIRMATION",
+                    status=STATUS_AWAITING_CONFIRMATION,
+                    stop_reason=STOP_REASON_PLAN_GENERATED,
+                    stop_summary=default_stop_summary(STOP_REASON_PLAN_GENERATED),
                     plan=plan,
+                    planning_correction=correction_state,
                     max_rounds=max_rounds,
                 )
 
+        correction_state["reached_max_rounds"] = True
         raise BoardGuardError(
             "MAX_ROUNDS_EXCEEDED",
             f"模型在 {max_rounds} 轮请求内未完成查询与计划提议，任务已停止",
@@ -718,6 +1059,12 @@ def run_desktop_planning(
                 "ok": False,
                 "error": safe_exc.to_dict(),
             }
+        correction_state["final_status"] = STATUS_FAILED
+        correction_state["plan_generated"] = False
+        if correction_state["triggered"] and not correction_state["followup_outcome"]:
+            correction_state["followup_outcome"] = f"ERROR:{safe_exc.code}"
+        if safe_exc.code == "MAX_ROUNDS_EXCEEDED":
+            correction_state["reached_max_rounds"] = True
         _persist_exchange_and_summary(
             task_root=task_root,
             project_dir=project_dir,
@@ -726,7 +1073,10 @@ def run_desktop_planning(
             original_hashes_before=original_hashes_before,
             client=client,
             rounds=rounds,
-            status="FAILED",
+            status=STATUS_FAILED,
+            stop_reason=safe_exc.code,
+            stop_summary=safe_exc.message,
+            planning_correction=correction_state,
             error=safe_exc.to_dict(),
             max_rounds=max_rounds,
         )

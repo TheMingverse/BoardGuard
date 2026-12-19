@@ -342,6 +342,20 @@ def _load_schematic_records(project_path):
     return info, sch_path, lines, records
 
 
+def list_component_designators(project_path):
+    """只读读取原理图中全部有效器件实例的位号集合（仅用于本地校验，不得整表发送给模型）。"""
+    _, _, _, records = _load_schematic_records(project_path)
+    designators = set()
+    for (kind, _), (_, body) in records.items():
+        if kind != "ATTR" or body.get("key") != "Designator":
+            continue
+        val = body.get("value")
+        parent_id = body.get("parentId")
+        if isinstance(val, str) and val.strip() and ("COMPONENT", parent_id) in records:
+            designators.add(val.strip())
+    return sorted(designators)
+
+
 def find_component(project_path, designator):
     """只读查询 1：按位号查找原理图器件。
 
