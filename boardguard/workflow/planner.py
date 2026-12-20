@@ -28,7 +28,12 @@ from boardguard.core.contract import (
 )
 from boardguard.core.errors import BoardGuardError
 from boardguard.core.paths import ensure_runtime_import_paths
-from boardguard.core.project import REPO_ROOT, compute_manifest, list_component_designators
+from boardguard.core.project import (
+    REPO_ROOT,
+    compute_manifest,
+    list_component_designator_counts,
+    list_component_designators,
+)
 from boardguard.workflow.planning_guard import (
     STATUS_AWAITING_CONFIRMATION,
     STATUS_CONDITION_NOT_MET,
@@ -361,6 +366,7 @@ def _persist_exchange_and_summary(
         "outcome": status,
         "stop_reason": stop_reason,
         "stop_summary": stop_summary,
+        "designator_check": designator_check,
         "planning_correction": correction_record,
         "rounds": rounds,
         "error": error,
@@ -489,7 +495,8 @@ def run_desktop_planning(
     task_meta = read_json(task_root / "00_task.json")
     original_hashes_before = task_meta["original_hashes_before"]
     # 仅留在本地用于校验模型未偏离用户明确指定的工程器件位号，绝不发送给模型。
-    project_designators = list_component_designators(project_dir)
+    project_designator_counts = list_component_designator_counts(project_dir)
+    project_designators = sorted(project_designator_counts.keys())
     # 第一层需求结构化提取：全流程（查询对象、文本澄清、自动纠正判定、直提与纠偏后提议校验）共用同一解析结果。
     user_requirement = parse_user_requirement(task_text, project_designators=project_designators)
 
@@ -506,6 +513,29 @@ def run_desktop_planning(
     stage = "NEED_FIND"
     last_found = None
     last_attr = None
+    queried_designator = None
+    last_designator_check = None
+
+    def _compute_identity_mismatch():
+        if not (isinstance(last_found, dict) and isinstance(last_attr, dict)):
+            return None
+        found_cid = last_found.get("component_id")
+        attr_cid = last_attr.get("component_id")
+        found_des = str(last_found.get("designator") or "").strip()
+        attr_des = str(last_attr.get("designator") or "").strip()
+        found_sheet = last_found.get("sheet_uuid")
+        attr_sheet = last_attr.get("sheet_uuid")
+        if not found_cid or found_cid != attr_cid:
+            return f"component_id_mismatch:{found_cid}!={attr_cid}"
+        if found_des and attr_des and found_des != attr_des:
+            return f"designator_mismatch:{found_des}!={attr_des}"
+        if found_sheet and attr_sheet and found_sheet != attr_sheet:
+            return f"sheet_uuid_mismatch:{found_sheet}!={attr_sheet}"
+        if last_attr.get("field") != "Description":
+            return f"field_mismatch:{last_attr.get('field')}"
+        if last_attr.get("writable_by_whitelist") is not True:
+            return "field_not_writable_by_whitelist"
+        return None
     correction_state = {
         "triggered": False,
         "count": 0,
@@ -613,6 +643,9 @@ def run_desktop_planning(
                         else (last_found.get("designator") if isinstance(last_found, dict) else None)
                     ),
                     project_designators=project_designators,
+                    project_designator_counts=project_designator_counts,
+                    queried_designator=queried_designator,
+                    identity_mismatch_detail=_compute_identity_mismatch(),
                     requirement=user_requirement,
                     correction_count=correction_state["count"],
                     max_corrections=max_corrections,
@@ -744,11 +777,15 @@ def run_desktop_planning(
                         details={"arguments": parsed_args},
                     )
                 requested_ref = designator.strip()
+                queried_designator = requested_ref
                 access = evaluate_designator_access(
                     user_requirement,
                     requested_ref,
                     project_designators,
+                    project_designator_counts=project_designator_counts,
+                    queried_designator=requested_ref,
                 )
+                last_designator_check = access.get("audit_record")
                 if not access["allowed_for_query"]:
                     expected_refs = access["editable_designators"] or list(access["scope"].all_instruction_designators)
                     raise BoardGuardError(
@@ -756,6 +793,8 @@ def run_desktop_planning(
                         access["message"]
                         or f"用户任务明确指向器件 {', '.join(expected_refs)}，但模型请求查找了未指定的器件 {requested_ref}，已阻止错误目标规划。",
                         details={
+                            "auth_status": access.get("auth_status"),
+                            "authorized": False,
                             "expected_designators": expected_refs,
                             "missing_target_designators": access["missing_target_designators"],
                             "protected_designators": access["protected_designators"],
@@ -899,6 +938,7 @@ def run_desktop_planning(
 
                 # 第一层统一校验（直接提议与纠正后提议共用同一入口）：
                 # 若尚未完成前两步查询，跳过此处交由 create_plan_step 以 MISSING_PREREQUISITE 拒绝并记入调用日志。
+                proposal_designator_check = last_designator_check
                 if stage == "NEED_PROPOSE":
                     proposal_check = validate_proposal_against_requirement(
                         requirement=user_requirement,
@@ -906,9 +946,14 @@ def run_desktop_planning(
                         current_value=last_attr["current_value"] if isinstance(last_attr, dict) else None,
                         designator=last_attr.get("designator") if isinstance(last_attr, dict) else None,
                         project_designators=project_designators,
+                        project_designator_counts=project_designator_counts,
+                        queried_designator=queried_designator,
+                        identity_mismatch_detail=_compute_identity_mismatch(),
                         proposed_suffix=suffix,
                         proposed_new_value=new_value,
                     )
+                    proposal_designator_check = proposal_check.get("designator_check") or last_designator_check
+                    last_designator_check = proposal_designator_check
                     if not proposal_check["ok"]:
                         stop_status = proposal_check["status"]
                         stop_reason = proposal_check["stop_reason"]
@@ -1005,6 +1050,7 @@ def run_desktop_planning(
                     status=STATUS_AWAITING_CONFIRMATION,
                     stop_reason=STOP_REASON_PLAN_GENERATED,
                     stop_summary=default_stop_summary(STOP_REASON_PLAN_GENERATED),
+                    designator_check=proposal_designator_check,
                     plan=plan,
                     planning_correction=correction_state,
                     max_rounds=max_rounds,
@@ -1052,6 +1098,7 @@ def run_desktop_planning(
             status=STATUS_FAILED,
             stop_reason=safe_exc.code,
             stop_summary=safe_exc.message,
+            designator_check=last_designator_check,
             planning_correction=correction_state,
             error=safe_exc.to_dict(),
             max_rounds=max_rounds,

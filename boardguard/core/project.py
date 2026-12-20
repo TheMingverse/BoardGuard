@@ -344,16 +344,22 @@ def _load_schematic_records(project_path):
 
 def list_component_designators(project_path):
     """只读读取原理图中全部有效器件实例的位号集合（仅用于本地校验，不得整表发送给模型）。"""
+    return sorted(list_component_designator_counts(project_path))
+
+
+def list_component_designator_counts(project_path):
+    """只读统计原理图中各有效器件位号的出现次数（用于识别重复位号与工程身份不唯一）。"""
     _, _, _, records = _load_schematic_records(project_path)
-    designators = set()
+    counts = {}
     for (kind, _), (_, body) in records.items():
         if kind != "ATTR" or body.get("key") != "Designator":
             continue
         val = body.get("value")
         parent_id = body.get("parentId")
         if isinstance(val, str) and val.strip() and ("COMPONENT", parent_id) in records:
-            designators.add(val.strip())
-    return sorted(designators)
+            ref = val.strip()
+            counts[ref] = counts.get(ref, 0) + 1
+    return counts
 
 
 def find_component(project_path, designator):

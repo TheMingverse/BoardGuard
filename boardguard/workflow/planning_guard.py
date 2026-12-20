@@ -15,6 +15,20 @@
 from dataclasses import dataclass, field
 import re
 
+from boardguard.workflow.target_authorization import (
+    AUTH_STATUS_AMBIGUOUS_PROJECT_IDENTITY,
+    AUTH_STATUS_AUTHORIZED,
+    AUTH_STATUS_CONFLICT_WITH_PROTECTION,
+    AUTH_STATUS_MULTIPLE_TARGETS,
+    AUTH_STATUS_TARGET_MISSING,
+    AUTH_STATUS_TARGET_MISMATCH,
+    AUTH_STATUS_TARGET_UNSPECIFIED,
+    _ATTR_AWARE_RIGHT_BOUND,
+    authorize_target_action,
+    find_all_refs_in_text,
+    suggest_project_designators,
+)
+
 # 规划结果停止原因常量（供审计日志与桌面状态区分使用）
 STOP_REASON_PLAN_GENERATED = "PLAN_GENERATED"
 STOP_REASON_CLARIFICATION_REQUIRED = "CLARIFICATION_REQUIRED"
@@ -23,6 +37,7 @@ STOP_REASON_AMBIGUOUS_USER_CHOICE = "AMBIGUOUS_USER_CHOICE"
 STOP_REASON_AMBIGUOUS_TARGET_TEXT = "AMBIGUOUS_TARGET_TEXT"
 STOP_REASON_TARGET_TEXT_MISMATCH = "TARGET_TEXT_MISMATCH"
 STOP_REASON_TARGET_DESIGNATOR_MISMATCH = "TARGET_DESIGNATOR_MISMATCH"
+STOP_REASON_TARGET_NOT_AUTHORIZED = "TARGET_NOT_AUTHORIZED"
 STOP_REASON_UNVERIFIABLE_CONDITION = "UNVERIFIABLE_CONDITION"
 STOP_REASON_CONTRADICTORY_CONSTRAINTS = "CONTRADICTORY_CONSTRAINTS"
 STOP_REASON_CHAT_APPROVAL_NOT_EXECUTABLE = "CHAT_APPROVAL_NOT_EXECUTABLE"
@@ -642,15 +657,15 @@ def _build_placeholder_text(text, spans, block_range):
 
 
 def _find_refs_in_text(text, project_designators=None):
-    """提取文本中出现的所有候选器件位号（提供工程位号清单时严格按工程清单匹配）。"""
+    """提取文本中出现的所有候选器件位号（提供工程位号清单时严格按工程清单匹配，兼容 `<位号>.Description` 属性表达）。"""
     if not text:
         return []
     if project_designators:
         known = [str(ref).strip() for ref in project_designators if isinstance(ref, str) and str(ref).strip()]
         hits = []
-        for ref in known:
-            bound = r"[A-Za-z0-9_]" if ("-" in ref or "." in ref) else r"[A-Za-z0-9_.-]"
-            pat = re.compile(rf"(?<!{bound}){re.escape(ref)}(?!{bound})", re.IGNORECASE)
+        for ref in sorted(dict.fromkeys(known), key=len, reverse=True):
+            left_bound = r"(?<![A-Za-z0-9_])" if ("-" in ref or "." in ref) else r"(?<![A-Za-z0-9_.-])"
+            pat = re.compile(rf"{left_bound}{re.escape(ref)}{_ATTR_AWARE_RIGHT_BOUND}", re.IGNORECASE)
             for m in pat.finditer(text):
                 hits.append((m.start(), m.end(), ref))
         hits.sort(key=lambda item: (item[0], -(item[1] - item[0])))
@@ -662,93 +677,13 @@ def _find_refs_in_text(text, project_designators=None):
 
 
 def _find_all_refs_in_text(text, project_designators=None):
-    """同时提取工程中实际存在的位号与用户明确写出但工程中不存在的位号。
-
-    返回非重叠的 `(start, end, ref_text, exists_in_project)` 列表：
-    - 工程内实际存在的位号按工程原大小写规范化；
-    - 工程中不存在的位号保留用户书写原样，且排除型号/料号/编号/版本/封装/电气参数误判。
-    """
-    if not text:
-        return []
-    known = [str(ref).strip() for ref in (project_designators or []) if isinstance(ref, str) and str(ref).strip()]
-    known_by_cf = {ref.casefold(): ref for ref in known}
-
-    hits = []
-    occupied = []
-
-    def _overlaps(s, e):
-        return any(not (e <= os_ or s >= oe_) for os_, oe_ in occupied)
-
-    # 1) 优先匹配工程中实际存在的位号（按长度降序避免前缀截断）
-    for ref in sorted(known, key=len, reverse=True):
-        bound = r"[A-Za-z0-9_]" if ("-" in ref or "." in ref) else r"[A-Za-z0-9_.-]"
-        pat = re.compile(rf"(?<!{bound}){re.escape(ref)}(?!{bound})", re.IGNORECASE)
-        for m in pat.finditer(text):
-            s, e = m.span()
-            if _overlaps(s, e):
-                continue
-            occupied.append((s, e))
-            hits.append((s, e, ref, True))
-
-    # 2) 匹配带“位号/器件/元件”显式前缀的缺失位号
-    for m in _EXPLICIT_LABELLED_REF_RE.finditer(text):
-        token = m.group(1)
-        s, e = m.span(1)
-        if _overlaps(s, e):
-            continue
-        if token.casefold() in known_by_cf:
-            occupied.append((s, e))
-            hits.append((s, e, known_by_cf[token.casefold()], True))
-            continue
-        occupied.append((s, e))
-        hits.append((s, e, token, False))
-
-    # 3) 匹配指令文本中裸写的标准 EDA 器件位号，跳过非位号元标签前缀（料号/型号/编号/版本/封装等）
-    for m in _STANDARD_REF_TOKEN_RE.finditer(text):
-        token = m.group(0)
-        s, e = m.span()
-        if _overlaps(s, e):
-            continue
-        left_ctx = text[max(0, s - 16) : s]
-        if _NON_DESIGNATOR_LEFT_RE.search(left_ctx):
-            continue
-        if token.casefold() in known_by_cf:
-            occupied.append((s, e))
-            hits.append((s, e, known_by_cf[token.casefold()], True))
-            continue
-        occupied.append((s, e))
-        hits.append((s, e, token, False))
-
-    hits.sort(key=lambda item: (item[0], -(item[1] - item[0])))
-    return hits
+    """委托 target_authorization 模块提取工程内位号、属性引用与缺失/自定义目标标识。"""
+    return find_all_refs_in_text(text, project_designators=project_designators)
 
 
 def _suggest_project_designators(missing_refs, project_designators, *, limit=6):
-    """从当前工程真实位号清单中筛选与缺失目标同前缀的候选器件，仅供提示参考，绝不自动替换。"""
-    known = [str(ref).strip() for ref in (project_designators or []) if isinstance(ref, str) and str(ref).strip()]
-    if not known or not missing_refs:
-        return []
-    prefixes = set()
-    for ref in missing_refs:
-        m = _REF_PREFIX_SPLIT_RE.match(str(ref).strip())
-        if m:
-            prefixes.add(m.group(1).casefold())
-    if not prefixes:
-        return []
-
-    def _nat_key(ref_str):
-        m = _REF_PREFIX_SPLIT_RE.match(ref_str)
-        if m:
-            return (m.group(1).casefold(), int(m.group(2)), m.group(3).casefold())
-        return (ref_str.casefold(), 0, "")
-
-    matched = []
-    for ref in known:
-        m = _REF_PREFIX_SPLIT_RE.match(ref)
-        if m and m.group(1).casefold() in prefixes:
-            matched.append(ref)
-    matched.sort(key=_nat_key)
-    return matched[:limit]
+    """委托 target_authorization 模块筛选同前缀候选器件，仅供提示参考，绝不自动替换。"""
+    return suggest_project_designators(missing_refs, project_designators, limit=limit)
 
 
 def _invert_precondition_kind(kind):
@@ -1577,154 +1512,34 @@ def analyze_designator_roles(requirement, project_designators):
     )
 
 
-def evaluate_designator_access(requirement, requested_designator, project_designators):
-    """统一评估某器件位号是否允许「只读查询」与「生成修改计划」（严格保留工程中不存在的明确目标身份）。"""
-    req = requirement if isinstance(requirement, UserRequirement) else parse_user_requirement(requirement, project_designators=project_designators)
-    scope = analyze_designator_roles(req, project_designators) if project_designators is not None else req.designator_scope
-    missing_targets = list(scope.missing_editable_designators)
-    suggestions = _suggest_project_designators(missing_targets or list(scope.missing_instruction_designators), project_designators)
-
-    if not isinstance(requested_designator, str) or not requested_designator.strip():
-        return {
-            "allowed_for_query": True,
-            "allowed_for_edit": True,
-            "reason": None,
-            "query_reason": None,
-            "message": None,
-            "edit_message": None,
-            "editable_designators": list(scope.editable_designators),
-            "existing_editable_designators": list(scope.existing_editable_designators),
-            "missing_target_designators": missing_targets,
-            "protected_designators": list(scope.protected_designators),
-            "quoted_only_designators": list(scope.quoted_only_designators),
-            "suggested_project_designators": suggestions,
-            "scope": scope,
-        }
-
-    req_ref = requested_designator.strip()
-    req_cf = req_ref.casefold()
-    editable = list(scope.editable_designators)
-    protected = list(scope.protected_designators)
-    query_refs = list(scope.query_designators)
-    quoted_only = list(scope.quoted_only_designators)
-    all_instr = list(scope.all_instruction_designators)
-
-    in_editable = any(r.casefold() == req_cf for r in editable)
-    in_protected = any(r.casefold() == req_cf for r in protected)
-    in_query = any(r.casefold() == req_cf for r in query_refs)
-    in_quoted_only = any(r.casefold() == req_cf for r in quoted_only)
-    in_all_instr = any(r.casefold() == req_cf for r in all_instr)
-
-    suggestion_hint = (
-        f"（当前工程中存在的同前缀候选器件：{'、'.join(suggestions)}；未经用户明确重新指定，禁止自动替换目标）"
-        if suggestions
-        else "（未经用户明确重新指定，禁止自动替换目标）"
+def evaluate_designator_access(
+    requirement,
+    requested_designator,
+    project_designators,
+    *,
+    project_designator_counts=None,
+    queried_designator=None,
+    proposed_designator=None,
+    identity_mismatch_detail=None,
+):
+    """统一评估某器件位号是否允许「只读查询」与「生成修改计划」（默认拒绝未授权修改）。"""
+    req = (
+        requirement
+        if isinstance(requirement, UserRequirement)
+        else parse_user_requirement(requirement, project_designators=project_designators)
     )
-
-    # 1) 先判定修改计划权限（始终严格拦截：自相矛盾、缺失目标被替代、受保护器件、正文引用位号与未指定器件）
-    allowed_for_edit = True
-    edit_reason = None
-    edit_msg = None
-
-    if scope.conflicting_designators and any(r.casefold() == req_cf for r in scope.conflicting_designators):
-        allowed_for_edit = False
-        edit_reason = "conflicting_designator_constraint"
-        edit_msg = (
-            f"任务中同时要求修改器件 {req_ref} 又要求保持 {req_ref} 不变，约束互相矛盾；"
-            "已安全停止，未生成修改计划，也未修改工程。"
-        )
-    elif missing_targets and not in_editable:
-        allowed_for_edit = False
-        missing_text = ", ".join(missing_targets)
-        if in_protected:
-            edit_reason = "missing_target_and_protected_designator_selected"
-            edit_msg = (
-                f"用户任务明确指向器件 {missing_text}，但当前工程中不存在 {missing_text}；"
-                f"模型却选择了用户明确保护的器件 {req_ref}（保持不变/禁止修改），已阻止错误目标规划{suggestion_hint}。"
-                "当前未生成修改计划，也未修改工程。"
-            )
-        elif in_quoted_only:
-            edit_reason = "missing_target_and_quoted_designator_selected"
-            edit_msg = (
-                f"用户任务明确指向器件 {missing_text}，但当前工程中不存在 {missing_text}；"
-                f"模型却选择了仅出现在说明正文中的器件 {req_ref}（正文引用不具备修改权限），已阻止错误目标规划{suggestion_hint}。"
-                "当前未生成修改计划，也未修改工程。"
-            )
-        else:
-            edit_reason = "missing_target_designator_substituted"
-            edit_msg = (
-                f"用户任务明确指向器件 {missing_text}，但当前工程中不存在器件 {missing_text}；"
-                f"模型擅自选择了其他器件 {req_ref}，已阻止错误目标规划{suggestion_hint}。"
-                "当前未生成修改计划，也未修改工程。"
-            )
-    elif in_protected:
-        allowed_for_edit = False
-        edit_reason = "protected_designator_selected"
-        target_hint = f"用户任务明确指向修改器件 {', '.join(editable)}，" if editable else ""
-        edit_msg = (
-            f"{target_hint}器件 {req_ref} 已被用户明确列为受保护对象（保持不变/禁止修改），"
-            f"禁止为受保护器件 {req_ref} 生成修改计划；已拦截，当前未修改工程。"
-        )
-    elif editable and not in_editable:
-        allowed_for_edit = False
-        edit_reason = "quoted_only_designator_selected" if in_quoted_only else "non_target_designator_selected"
-        extra = "（该位号仅出现在说明正文或引用内容中，不具备修改权限）" if in_quoted_only else ""
-        edit_msg = (
-            f"用户任务明确指向修改器件 {', '.join(editable)}，但模型选择了非目标器件 {req_ref}{extra}，"
-            "已阻止错误目标规划；当前未生成修改计划，也未修改工程。"
-        )
-    elif not editable and all_instr and not in_all_instr:
-        allowed_for_edit = False
-        edit_reason = "quoted_only_designator_selected" if in_quoted_only else "unmentioned_designator_selected"
-        missing_hint = (
-            f"（其中 {', '.join(scope.missing_instruction_designators)} 在当前工程中不存在）"
-            if scope.missing_instruction_designators
-            else ""
-        )
-        edit_msg = (
-            f"用户任务明确指向器件 {', '.join(all_instr)}{missing_hint}，但模型请求了未指定的器件 {req_ref}，"
-            "已阻止错误目标规划；当前未生成修改计划，也未修改工程。"
-        )
-
-    # 2) 再判定 find_component 只读查询权限：允许必要的只读查询（纯只读任务或显式查询对象），
-    #    但对编辑任务中未要求查询的替代/受保护/错目标位号在查询入口即刻拦截。
-    if req.readonly_query_only:
-        allowed_query_set = query_refs or all_instr
-        if allowed_query_set and not any(r.casefold() == req_cf for r in allowed_query_set):
-            allowed_for_query = False
-            query_reason = "readonly_unmentioned_designator"
-            query_msg = (
-                f"用户只读查询指向器件 {', '.join(allowed_query_set)}，但模型请求查找了未指定的器件 {req_ref}，已阻止错误查询。"
-            )
-        else:
-            allowed_for_query = True
-            query_reason = None
-            query_msg = None
-    else:
-        if in_query or (scope.conflicting_designators and any(r.casefold() == req_cf for r in scope.conflicting_designators)):
-            allowed_for_query = True
-            query_reason = None
-            query_msg = None
-        else:
-            allowed_for_query = allowed_for_edit
-            query_reason = edit_reason
-            query_msg = edit_msg
-
-    return {
-        "allowed_for_query": allowed_for_query,
-        "allowed_for_edit": allowed_for_edit,
-        "reason": edit_reason if not allowed_for_edit else query_reason,
-        "query_reason": query_reason,
-        "message": query_msg if not allowed_for_query else edit_msg,
-        "edit_message": edit_msg,
-        "editable_designators": editable,
-        "existing_editable_designators": list(scope.existing_editable_designators),
-        "missing_target_designators": missing_targets,
-        "protected_designators": protected,
-        "quoted_only_designators": quoted_only,
-        "suggested_project_designators": suggestions,
-        "scope": scope,
-    }
+    scope = analyze_designator_roles(req, project_designators) if project_designators is not None else req.designator_scope
+    return authorize_target_action(
+        scope=scope,
+        instruction_text=req.instruction_text or req.raw_text,
+        readonly_query_only=bool(req.readonly_query_only),
+        requested_designator=requested_designator,
+        project_designators=project_designators,
+        project_designator_counts=project_designator_counts,
+        queried_designator=queried_designator,
+        proposed_designator=proposed_designator,
+        identity_mismatch_detail=identity_mismatch_detail,
+    )
 
 
 def parse_user_requirement(user_task, *, project_designators=None):
@@ -2025,7 +1840,18 @@ def _evaluate_precondition(pre, *, current_value=None, designator=None):
     return None
 
 
-def assess_planning_readiness(req, *, edit_mode="append", current_value=None, designator=None, project_designators=None):
+def assess_planning_readiness(
+    req,
+    *,
+    edit_mode="append",
+    current_value=None,
+    designator=None,
+    project_designators=None,
+    project_designator_counts=None,
+    queried_designator=None,
+    proposed_designator=None,
+    identity_mismatch_detail=None,
+):
     """阶段二：结合已提取需求、器件角色、当前操作模式与真实工程原值，统一判定是否具备规划与自动纠正条件。
 
     凡返回 `ready=False` 的阻断条件，对自动纠正、直接工具提议和纠正后工具提议均具有一致阻断效力。
@@ -2093,56 +1919,32 @@ def assess_planning_readiness(req, *, edit_mode="append", current_value=None, de
             "message": default_stop_summary(STOP_REASON_READONLY_QUERY_ONLY),
         }
 
-    # 5b. 器件角色与单器件修改范围校验（防止将缺失目标替代件、受保护器件、引用位号或非目标器件带入正式计划）
+    # 5b. 正向目标授权校验（默认拒绝：必须由用户明确授权唯一且工程唯一匹配的器件，并与模型所选及查询身份一致）
+    designator_check_record = None
     if project_designators is not None:
-        scope = analyze_designator_roles(req, project_designators)
-        if scope.conflicting_designators:
+        access = evaluate_designator_access(
+            req,
+            designator,
+            project_designators,
+            project_designator_counts=project_designator_counts,
+            queried_designator=queried_designator,
+            proposed_designator=proposed_designator or designator,
+            identity_mismatch_detail=identity_mismatch_detail,
+        )
+        designator_check_record = access.get("audit_record")
+        if not access["allowed_for_edit"]:
+            rec_status = access.get("recommended_status") or STATUS_PLAN_NOT_GENERATED
+            rec_stop = access.get("recommended_stop_reason") or STOP_REASON_TARGET_NOT_AUTHORIZED
             return {
                 "ready": False,
                 "blocked": True,
                 "hard_block_proposal": True,
-                "status": STATUS_NEEDS_CLARIFICATION,
-                "stop_reason": STOP_REASON_CONTRADICTORY_CONSTRAINTS,
-                "detail": f"designator_both_editable_and_protected:{','.join(scope.conflicting_designators)}",
-                "message": (
-                    f"任务中对器件 {', '.join(scope.conflicting_designators)} 同时提出了修改与保持不变的矛盾要求；"
-                    "已安全停止，未生成修改计划，也未修改工程。"
-                ),
+                "status": rec_status,
+                "stop_reason": rec_stop,
+                "detail": access["reason"] or "target_not_authorized",
+                "message": access["edit_message"] or default_stop_summary(rec_stop),
+                "designator_check": designator_check_record,
             }
-        if len(scope.editable_designators) > 1:
-            return {
-                "ready": False,
-                "blocked": True,
-                "hard_block_proposal": True,
-                "status": STATUS_OUT_OF_SCOPE,
-                "stop_reason": STOP_REASON_UNSUPPORTED_HARDWARE_TASK,
-                "detail": f"multiple_editable_designators:{','.join(scope.editable_designators)}",
-                "message": (
-                    f"任务同时要求修改多个器件（{', '.join(scope.editable_designators)}），"
-                    "当前仅支持单板单页原理图单个器件的 Description 说明修改；请一次指定一个目标器件，当前未修改工程。"
-                ),
-            }
-        if designator:
-            access = evaluate_designator_access(req, designator, project_designators)
-            if not access["allowed_for_edit"]:
-                return {
-                    "ready": False,
-                    "blocked": True,
-                    "hard_block_proposal": True,
-                    "status": STATUS_PLAN_NOT_GENERATED,
-                    "stop_reason": STOP_REASON_TARGET_DESIGNATOR_MISMATCH,
-                    "detail": access["reason"] or "target_designator_not_editable",
-                    "message": access["edit_message"] or default_stop_summary(STOP_REASON_TARGET_DESIGNATOR_MISMATCH),
-                    "designator_check": {
-                        "requested_designator": designator,
-                        "expected_designators": access["editable_designators"],
-                        "missing_target_designators": access["missing_target_designators"],
-                        "protected_designators": access["protected_designators"],
-                        "quoted_only_designators": access["quoted_only_designators"],
-                        "suggested_project_designators": access["suggested_project_designators"],
-                        "reason": access["reason"],
-                    },
-                }
 
     # 6. 工程前提条件校验（包含不可靠条件澄清、跨器件前提澄清，以及依赖真实 current_value 的精确旧值/空值比对）
     pre_result = _evaluate_precondition(
@@ -2236,10 +2038,19 @@ def assess_planning_readiness(req, *, edit_mode="append", current_value=None, de
         "stop_reason": None,
         "detail": None,
         "message": None,
+        "designator_check": designator_check_record,
     }
 
 
-def analyze_user_task_guards(user_task, *, current_value=None, edit_mode="append", designator=None, project_designators=None):
+def analyze_user_task_guards(
+    user_task,
+    *,
+    current_value=None,
+    edit_mode="append",
+    designator=None,
+    project_designators=None,
+    project_designator_counts=None,
+):
     """兼容接口：返回用户任务在给定模式、器件与原值下的护栏判定结果。"""
     req = parse_user_requirement(user_task, project_designators=project_designators)
     return assess_planning_readiness(
@@ -2248,6 +2059,7 @@ def analyze_user_task_guards(user_task, *, current_value=None, edit_mode="append
         current_value=current_value,
         designator=designator,
         project_designators=project_designators,
+        project_designator_counts=project_designator_counts,
     )
 
 
@@ -2324,6 +2136,9 @@ def evaluate_text_only_reply(
     current_value=None,
     designator=None,
     project_designators=None,
+    project_designator_counts=None,
+    queried_designator=None,
+    identity_mismatch_detail=None,
     requirement=None,
     correction_count=0,
     max_corrections=1,
@@ -2343,6 +2158,10 @@ def evaluate_text_only_reply(
         current_value=current_value,
         designator=designator,
         project_designators=project_designators,
+        project_designator_counts=project_designator_counts,
+        queried_designator=queried_designator,
+        proposed_designator=designator,
+        identity_mismatch_detail=identity_mismatch_detail,
     )
 
     # 1. 第一层需求充分性与安全护栏不通过时，任何阶段严禁触发自动纠正（统一覆盖对象保护/前提条件/模式冲突/缺文案/歧义及暂停/只读/越界）。
@@ -2446,13 +2265,16 @@ def validate_proposal_against_requirement(
     current_value,
     designator=None,
     project_designators=None,
+    project_designator_counts=None,
+    queried_designator=None,
+    identity_mismatch_detail=None,
     proposed_suffix=None,
     proposed_new_value=None,
 ):
     """阶段三 B：统一校验模型实际提议（直接提议与纠正后提议共用同一入口）。
 
     校验顺序：
-    1. 第一层需求充分性与阻断护栏（受保护/错目标器件、精确前提条件、模式冲突、暂停、只读、越界、缺目标文字、选项歧义）；
+    1. 第一层需求充分性与阻断护栏（正向目标授权、受保护/错目标器件、精确前提条件、模式冲突、暂停、只读、越界、缺目标文字、选项歧义）；
     2. 替换模式下若用户明确要求保留原文并追加，核验模型未删改原文；
     3. 核验模型提议文本与用户明确指定的目标文字逐字一致（禁止静默 strip/大小写折叠/标点替换）。
     """
@@ -2467,6 +2289,10 @@ def validate_proposal_against_requirement(
         current_value=current_value,
         designator=designator,
         project_designators=project_designators,
+        project_designator_counts=project_designator_counts,
+        queried_designator=queried_designator,
+        proposed_designator=designator,
+        identity_mismatch_detail=identity_mismatch_detail,
     )
     if not readiness["ready"]:
         return {
@@ -2530,6 +2356,7 @@ def validate_proposal_against_requirement(
         "message": None,
         "expected_text": spec.value if spec.status == "EXACT" else None,
         "actual_text": proposed_suffix if edit_mode == "append" else proposed_new_value,
+        "designator_check": readiness.get("designator_check"),
     }
 
 
@@ -2543,6 +2370,7 @@ def default_stop_summary(stop_reason):
         STOP_REASON_AMBIGUOUS_TARGET_TEXT: "任务中包含多段引用文字，当前无法可靠确定唯一目标内容；请明确指定最终需要写入的完整文字，当前未修改工程。",
         STOP_REASON_TARGET_TEXT_MISMATCH: "模型提交的文字与用户明确指定的目标内容不一致，已拒绝该提议；本次未生成计划，也未修改工程。",
         STOP_REASON_TARGET_DESIGNATOR_MISMATCH: "模型选择的目标器件与用户明确指定的修改对象不一致或命中受保护器件，已拦截该提议；本次未生成计划，也未修改工程。",
+        STOP_REASON_TARGET_NOT_AUTHORIZED: "当前任务未能明确授权唯一且工程内唯一对应的待修改器件，已安全停止；本次未生成计划，也未修改工程。",
         STOP_REASON_UNVERIFIABLE_CONDITION: "当前任务中的前提条件无法可靠自动核验，请用引号明确指定期望的现有 Description 说明文字或简化条件后重试；当前未生成计划，也未修改工程。",
         STOP_REASON_CONTRADICTORY_CONSTRAINTS: "任务要求中存在互相矛盾的约束，已安全停止；请明确唯一意图后重试，当前未修改工程。",
         STOP_REASON_CHAT_APPROVAL_NOT_EXECUTABLE: "普通文本中的确认/批准不构成工程写入授权；请在生成正式计划后通过桌面「确认执行」按钮审批。当前未修改工程。",
