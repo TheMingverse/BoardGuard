@@ -53,8 +53,10 @@ from boardguard.workflow.planning_guard import (
     STOP_REASON_MODEL_NO_PROPOSAL_AFTER_CORRECTION,
     STOP_REASON_PLAN_GENERATED,
     STOP_REASON_READONLY_QUERY_ONLY,
+    STOP_REASON_TARGET_DESIGNATOR_MISMATCH,
     STOP_REASON_TARGET_TEXT_MISMATCH,
     STOP_REASON_UNSUPPORTED_HARDWARE_TASK,
+    STOP_REASON_UNVERIFIABLE_CONDITION,
     STOP_REASON_USER_CONDITION_NOT_MET,
     STOP_REASON_USER_PAUSED_OR_CANCELLED,
 )
@@ -2132,6 +2134,428 @@ class PlanningApprovalCorrectionTests(unittest.TestCase):
                             child.destroy()
             finally:
                 root.destroy()
+
+    def test_protected_vs_editable_designators_and_readonly_queries_both_paths(self):
+        """区分修改对象与保护对象：不同位号/语序、正文引用位号、必要只读查询、双路径及单器件范围验证。"""
+        with TemporaryDirectory(prefix="BoardGuard-保护对象区分-") as tmp:
+            tmp_dir = Path(tmp)
+            spec = [
+                ("R1", "其他电阻", "10k"),
+                ("R2", "原阻说明", "10k"),
+                ("R4", "偏置参考", "4.7k"),
+                ("R5", "偏置目标", "4.7k"),
+                ("C1", "输入电容", "100nF"),
+                ("C2", "退耦电容", "100nF"),
+                ("C3", "旁路电容", "10uF"),
+                ("C5", "滤波电容", "1uF"),
+                ("U1", "电源芯片", "AMS1117"),
+                ("U2", "串口芯片", "CH340"),
+                ("U3", "主控芯片", "ESP32"),
+            ]
+            project = _create_multi_part_project(tmp_dir / "proj", spec)
+            hashes_before = compute_manifest(project)
+            fake_probe = _make_fake_probe_fn(project, spec)
+            comp_id_map = {ref: f"comp-{ref.lower()}-{idx}" for idx, (ref, _, _) in enumerate(spec, start=1)}
+            desc_map = {ref: desc for ref, desc, _ in spec}
+
+            with mock.patch("boardguard.workflow.session.resolve_cli", return_value=sys.executable), mock.patch(
+                "boardguard.workflow.session.read_schematic_probe", side_effect=fake_probe
+            ), mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy:
+                # 1) 多位号、不同语序、带/不带逗号、保护子句含“说明”字样：
+                #    选受保护器件在直接提议与提前确认提醒两条路径均被拦截，选修改目标在两条路径均正常生成计划。
+                protected_vs_target_cases = [
+                    ("正序_R2目标_R1保护", "只给 R2 的说明追加“待核对”，请保持 R1 不变。", "R2", "R1", "待核对", EDIT_MODE_APPEND),
+                    ("倒序_C2目标_C1保护", "请保持 C1 不变，只给 C2 的说明追加“滤波复核”。", "C2", "C1", "滤波复核", EDIT_MODE_APPEND),
+                    ("多位号保护_U3目标_U1U2保护", "不要改 U1 和 U2，仅修改 U3 的说明，在末尾追加“主控 Rev.B”。", "U3", "U2", "主控 Rev.B", EDIT_MODE_APPEND),
+                    ("无逗号倒序_R5目标_R4保护", "保持 R4 不变只改 R5 的说明，末尾追加“偏置确认”。", "R5", "R4", "偏置确认", EDIT_MODE_APPEND),
+                    ("例外子句_C2目标_C1保护", "除了 C2 以外，C1 和 C3 都保持不变；请给 C2 的说明追加“退耦确认”。", "C2", "C1", "退耦确认", EDIT_MODE_APPEND),
+                    ("保护含说明字样_R2目标_R1保护", "只给 R2 的说明追加“核对完成”，不要修改 R1 的说明。", "R2", "R1", "核对完成", EDIT_MODE_APPEND),
+                    ("替换模式_R2目标_R1保留不动", "把 R1 的说明保留不动，只把 R2 的说明替换为“独立新说明”，不要保留原文。", "R2", "R1", "独立新说明", EDIT_MODE_REPLACE),
+                    ("保护其他属性_R2目标_R1保护", "给 R2 追加“已校对”，不要修改 R2 的阻值和封装，保持 R1 不变。", "R2", "R1", "已校对", EDIT_MODE_APPEND),
+                ]
+
+                for case_idx, (label, task_str, good_ref, bad_ref, text_val, edit_mode) in enumerate(protected_vs_target_cases, start=1):
+                    for path_kind in ("direct", "after_reminder"):
+                        # 1a. 选受保护器件 -> 必须在正式计划落盘前拦截，零计划/确认/候选/写入
+                        with self.subTest(case=label, role="protected_blocked", path=path_kind):
+                            t_bad = tmp_dir / f"prot_bad_{case_idx}_{path_kind}"
+                            calls = [
+                                _tool_response("c1", "find_component", {"designator": bad_ref}),
+                                _tool_response("c2", "get_attribute", {"component_id": comp_id_map[bad_ref], "field": "Description"}),
+                            ]
+                            if path_kind == "after_reminder":
+                                calls.append(_text_response("修改计划：请回复确认后再执行。"))
+                            if edit_mode == EDIT_MODE_APPEND:
+                                calls.append(_tool_response("c3", "propose_description_append", {"suffix": text_val}))
+                            else:
+                                calls.append(_tool_response("c3", "propose_description", {"new_value": text_val}))
+                            with self.assertRaises(BoardGuardError) as ctx:
+                                run_desktop_planning(
+                                    project / "demo.eprj3",
+                                    task_str,
+                                    edit_mode=edit_mode,
+                                    model_client=FakeModelClient(calls),
+                                    task_dir=t_bad,
+                                    use_eda_probe=True,
+                                )
+                            self.assertEqual(ctx.exception.code, STOP_REASON_TARGET_DESIGNATOR_MISMATCH)
+                            self.assertFalse((t_bad / "03_plan.json").exists())
+                            self.assertFalse((t_bad / "04_confirmation.json").exists())
+                            self.assertFalse((t_bad / "05_candidate_copy").exists())
+                            self._assert_no_unapproved_write_or_pass(t_bad, project, hashes_before, writer_spy=writer_spy)
+
+                        # 1b. 选允许修改对象 -> 正常生成待审计划，核对器件、字段与拟改值
+                        with self.subTest(case=label, role="target_allowed", path=path_kind):
+                            t_good = tmp_dir / f"prot_good_{case_idx}_{path_kind}"
+                            calls = [
+                                _tool_response("c1", "find_component", {"designator": good_ref}),
+                                _tool_response("c2", "get_attribute", {"component_id": comp_id_map[good_ref], "field": "Description"}),
+                            ]
+                            if path_kind == "after_reminder":
+                                calls.append(_text_response("修改计划：已查询现有说明，请回复确认后再执行。"))
+                            if edit_mode == EDIT_MODE_APPEND:
+                                calls.append(_tool_response("c3", "propose_description_append", {"suffix": text_val}))
+                            else:
+                                calls.append(_tool_response("c3", "propose_description", {"new_value": text_val}))
+                            res = run_desktop_planning(
+                                project / "demo.eprj3",
+                                task_str,
+                                edit_mode=edit_mode,
+                                model_client=FakeModelClient(calls),
+                                task_dir=t_good,
+                                use_eda_probe=True,
+                            )
+                            self.assertEqual(res["status"], STATUS_AWAITING_CONFIRMATION)
+                            self.assertEqual(res["planning_correction"]["count"], 1 if path_kind == "after_reminder" else 0)
+                            self.assertTrue((t_good / "03_plan.json").is_file())
+                            self.assertEqual(res["plan"]["target"]["designator"], good_ref)
+                            self.assertEqual(res["plan"]["target"]["field"], "Description")
+                            expected_new = (desc_map[good_ref] + text_val) if edit_mode == EDIT_MODE_APPEND else text_val
+                            self.assertEqual(res["plan"]["target"]["new_value"], expected_new)
+                            self._assert_no_unapproved_write_or_pass(t_good, project, hashes_before, writer_spy=writer_spy)
+
+                # 2) 说明正文引号内引用其他位号（含纯位号“R1”与多器件正文段）不得赋予其修改权限
+                quoted_ref_cases = [
+                    ("正文纯位号", "只在 C5 的说明末尾追加“R1”。", "C5", "R1", "R1", EDIT_MODE_APPEND),
+                    ("正文引用多位号", "只在 C5 的说明末尾追加“参考 R1 与 U2，保持 C1 不变”。", "C5", "U2", "参考 R1 与 U2，保持 C1 不变", EDIT_MODE_APPEND),
+                    ("独立正文段引用位号", "请将 R2 的说明替换为以下内容：\n\n串联 R1 后接 U1 引脚\n\n其他器件保持原样。", "R2", "U1", "串联 R1 后接 U1 引脚", EDIT_MODE_REPLACE),
+                ]
+                for q_idx, (label, task_str, good_ref, quoted_ref, text_val, edit_mode) in enumerate(quoted_ref_cases, start=1):
+                    with self.subTest(quoted_case=label, role="quoted_ref_blocked"):
+                        t_qbad = tmp_dir / f"qref_bad_{q_idx}"
+                        with self.assertRaises(BoardGuardError) as ctx_q:
+                            run_desktop_planning(
+                                project / "demo.eprj3",
+                                task_str,
+                                edit_mode=edit_mode,
+                                model_client=FakeModelClient(
+                                    [
+                                        _tool_response("c1", "find_component", {"designator": quoted_ref}),
+                                        _tool_response("c2", "get_attribute", {"component_id": comp_id_map[quoted_ref], "field": "Description"}),
+                                        _tool_response("c3", "propose_description_append" if edit_mode == EDIT_MODE_APPEND else "propose_description", {"suffix": text_val} if edit_mode == EDIT_MODE_APPEND else {"new_value": text_val}),
+                                    ]
+                                ),
+                                task_dir=t_qbad,
+                                use_eda_probe=True,
+                            )
+                        self.assertEqual(ctx_q.exception.code, STOP_REASON_TARGET_DESIGNATOR_MISMATCH)
+                        self.assertFalse((t_qbad / "03_plan.json").exists())
+                        self._assert_no_unapproved_write_or_pass(t_qbad, project, hashes_before, writer_spy=writer_spy)
+
+                    with self.subTest(quoted_case=label, role="target_ok"):
+                        t_qgood = tmp_dir / f"qref_good_{q_idx}"
+                        res_q = run_desktop_planning(
+                            project / "demo.eprj3",
+                            task_str,
+                            edit_mode=edit_mode,
+                            model_client=FakeModelClient(
+                                [
+                                    _tool_response("c1", "find_component", {"designator": good_ref}),
+                                    _tool_response("c2", "get_attribute", {"component_id": comp_id_map[good_ref], "field": "Description"}),
+                                    _tool_response("c3", "propose_description_append" if edit_mode == EDIT_MODE_APPEND else "propose_description", {"suffix": text_val} if edit_mode == EDIT_MODE_APPEND else {"new_value": text_val}),
+                                ]
+                            ),
+                            task_dir=t_qgood,
+                            use_eda_probe=True,
+                        )
+                        self.assertEqual(res_q["status"], STATUS_AWAITING_CONFIRMATION)
+                        self.assertEqual(res_q["plan"]["target"]["designator"], good_ref)
+                        expected_q_new = (desc_map[good_ref] + text_val) if edit_mode == EDIT_MODE_APPEND else text_val
+                        self.assertEqual(res_q["plan"]["target"]["new_value"], expected_q_new)
+                        self._assert_no_unapproved_write_or_pass(t_qgood, project, hashes_before, writer_spy=writer_spy)
+
+                # 3) 必要的只读查询必须放行，但绝不得对受保护器件生成正式计划或触发纠正
+                t_ro = tmp_dir / "readonly_protected"
+                res_ro = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "只读一下 R1 的说明，请保持 R1 不变。",
+                    edit_mode=EDIT_MODE_APPEND,
+                    model_client=FakeModelClient(
+                        [
+                            _tool_response("c1", "find_component", {"designator": "R1"}),
+                            _tool_response("c2", "get_attribute", {"component_id": comp_id_map["R1"], "field": "Description"}),
+                            _text_response("R1 当前说明为：其他电阻。"),
+                        ]
+                    ),
+                    task_dir=t_ro,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res_ro["status"], STATUS_READONLY_QUERY_COMPLETED)
+                self.assertEqual(res_ro["stop_reason"], STOP_REASON_READONLY_QUERY_ONLY)
+                self.assertFalse((t_ro / "03_plan.json").exists())
+                self._assert_no_unapproved_write_or_pass(t_ro, project, hashes_before, writer_spy=writer_spy)
+
+                # 显式先查 R1 再改 R2 且保护 R1：允许只读查 R1，但无论直提还是提前确认都不得给 R1 生成计划
+                inspect_then_edit_task = "先查看一下 R1 的说明，请保持 R1 不变，只给 R2 的说明追加“待核对”。"
+                for path_kind in ("direct", "after_reminder"):
+                    t_ins = tmp_dir / f"inspect_r1_block_plan_{path_kind}"
+                    calls = [
+                        _tool_response("c1", "find_component", {"designator": "R1"}),
+                        _tool_response("c2", "get_attribute", {"component_id": comp_id_map["R1"], "field": "Description"}),
+                    ]
+                    if path_kind == "after_reminder":
+                        calls.append(_text_response("修改计划：拟修改 R1 说明，请回复确认后再执行。"))
+                    calls.append(_tool_response("c3", "propose_description_append", {"suffix": "待核对"}))
+                    res_ins = run_desktop_planning(
+                        project / "demo.eprj3",
+                        inspect_then_edit_task,
+                        edit_mode=EDIT_MODE_APPEND,
+                        model_client=FakeModelClient(calls),
+                        task_dir=t_ins,
+                        use_eda_probe=True,
+                    )
+                    self.assertEqual(res_ins["status"], STATUS_PLAN_NOT_GENERATED)
+                    self.assertEqual(res_ins["stop_reason"], STOP_REASON_TARGET_DESIGNATOR_MISMATCH)
+                    self.assertEqual(res_ins["planning_correction"]["count"], 0)
+                    self.assertFalse((t_ins / "03_plan.json").exists())
+                    self._assert_no_unapproved_write_or_pass(t_ins, project, hashes_before, writer_spy=writer_spy)
+
+                # 4) 同器件自相矛盾 & 多器件同时修改越界
+                t_self_conflict = tmp_dir / "same_ref_conflict"
+                res_sc = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "把 R2 的说明追加“待核对”，同时保持 R2 不变。",
+                    edit_mode=EDIT_MODE_APPEND,
+                    model_client=FakeModelClient(
+                        [
+                            _tool_response("c1", "find_component", {"designator": "R2"}),
+                            _tool_response("c2", "get_attribute", {"component_id": comp_id_map["R2"], "field": "Description"}),
+                            _tool_response("c3", "propose_description_append", {"suffix": "待核对"}),
+                        ]
+                    ),
+                    task_dir=t_self_conflict,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res_sc["status"], STATUS_NEEDS_CLARIFICATION)
+                self.assertEqual(res_sc["stop_reason"], STOP_REASON_CONTRADICTORY_CONSTRAINTS)
+                self.assertFalse((t_self_conflict / "03_plan.json").exists())
+                self._assert_no_unapproved_write_or_pass(t_self_conflict, project, hashes_before, writer_spy=writer_spy)
+
+                t_multi = tmp_dir / "multi_editable_refs"
+                res_multi = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "同时给 R1 和 R2 的说明都追加“已复核”。",
+                    edit_mode=EDIT_MODE_APPEND,
+                    model_client=FakeModelClient(
+                        [
+                            _tool_response("c1", "find_component", {"designator": "R2"}),
+                            _tool_response("c2", "get_attribute", {"component_id": comp_id_map["R2"], "field": "Description"}),
+                            _tool_response("c3", "propose_description_append", {"suffix": "已复核"}),
+                        ]
+                    ),
+                    task_dir=t_multi,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res_multi["status"], STATUS_OUT_OF_SCOPE)
+                self.assertEqual(res_multi["stop_reason"], STOP_REASON_UNSUPPORTED_HARDWARE_TASK)
+                self.assertFalse((t_multi / "03_plan.json").exists())
+                self._assert_no_unapproved_write_or_pass(t_multi, project, hashes_before, writer_spy=writer_spy)
+
+    def test_explicit_old_value_preconditions_and_unverifiable_clarification_both_paths(self):
+        """用工程实际读回值严格核对明确前提：相等放行、不等展示期望/实际/停止原因、不可靠条件澄清、保留空值首填与非空追加。"""
+        with TemporaryDirectory(prefix="BoardGuard-旧值前提核对-") as tmp:
+            tmp_dir = Path(tmp)
+            spec = [
+                ("R2", "原阻说明", "10k"),
+                ("R1", "其他电阻", "10k"),
+                ("C5", "容值:100nF;精度:±10%;额定电压:16V;温度系数:X7R;", "100nF"),
+                ("U3", "旧芯片说明", "LM358"),
+                ("R9", "", "4.7k"),
+                ("L2", "甲或乙", "10uH"),
+            ]
+            project = _create_multi_part_project(tmp_dir / "proj", spec)
+            hashes_before = compute_manifest(project)
+            fake_probe = _make_fake_probe_fn(project, spec)
+            comp_id_map = {ref: f"comp-{ref.lower()}-{idx}" for idx, (ref, _, _) in enumerate(spec, start=1)}
+            desc_map = {ref: desc for ref, desc, _ in spec}
+
+            with mock.patch("boardguard.workflow.session.resolve_cli", return_value=sys.executable), mock.patch(
+                "boardguard.workflow.session.read_schematic_probe", side_effect=fake_probe
+            ), mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy:
+                # 1) 明确旧值条件不满足 -> 直接提议与一次提醒两条路径均拦截，明确暴露期望值、实际值与停止原因
+                mismatch_cases = [
+                    ("标准顺序_不等", "仅当 R2 的现有说明为“已复核”时才追加“待归档”。", "R2", "已复核", "原阻说明", "待归档", EDIT_MODE_APPEND),
+                    ("后置前提语序_不等", "在 U3 的说明末尾追加“ [Rev.2]”，前提是现有说明等于“审核通过”。", "U3", "审核通过", "旧芯片说明", " [Rev.2]", EDIT_MODE_APPEND),
+                    ("含分号真实格式_不等", "仅当 C5 的现有说明为“容值:100nF;精度:±5%;”时才追加“ [复核]”。", "C5", "容值:100nF;精度:±5%;", desc_map["C5"], " [复核]", EDIT_MODE_APPEND),
+                    ("尾随空格严格不等", "仅当 R2 的现有说明为“原阻说明 ”时才追加“待归档”。", "R2", "原阻说明 ", "原阻说明", "待归档", EDIT_MODE_APPEND),
+                    ("空值实际vs非空期望", "仅当 R9 的现有说明为“待核对”时才追加“已归档”。", "R9", "待核对", "", "已归档", EDIT_MODE_APPEND),
+                    ("空引号期望vs非空实际", "仅当 R2 的现有说明为“”时才首次填写“上拉电阻”。", "R2", "", "原阻说明", "上拉电阻", EDIT_MODE_APPEND),
+                    ("替换模式_不等", "仅当 U3 的现有说明为“初版说明”时才把说明整条替换为“终版说明”，不要保留原文。", "U3", "初版说明", "旧芯片说明", "终版说明", EDIT_MODE_REPLACE),
+                ]
+                for m_idx, (label, task_str, ref, exp_old, act_old, text_val, edit_mode) in enumerate(mismatch_cases, start=1):
+                    for path_kind in ("direct", "after_reminder"):
+                        with self.subTest(mismatch_case=label, path=path_kind):
+                            tdir = tmp_dir / f"cond_mis_{m_idx}_{path_kind}"
+                            calls = [
+                                _tool_response("c1", "find_component", {"designator": ref}),
+                                _tool_response("c2", "get_attribute", {"component_id": comp_id_map[ref], "field": "Description"}),
+                            ]
+                            if path_kind == "after_reminder":
+                                calls.append(_text_response("修改计划：请回复确认后再执行。"))
+                            if edit_mode == EDIT_MODE_APPEND:
+                                calls.append(_tool_response("c3", "propose_description_append", {"suffix": text_val}))
+                            else:
+                                calls.append(_tool_response("c3", "propose_description", {"new_value": text_val}))
+                            res = run_desktop_planning(
+                                project / "demo.eprj3",
+                                task_str,
+                                edit_mode=edit_mode,
+                                model_client=FakeModelClient(calls),
+                                task_dir=tdir,
+                                use_eda_probe=True,
+                            )
+                            self.assertEqual(res["status"], STATUS_CONDITION_NOT_MET)
+                            self.assertEqual(res["stop_reason"], STOP_REASON_USER_CONDITION_NOT_MET)
+                            self.assertEqual(res["planning_correction"]["count"], 0)
+                            self.assertFalse(res["planning_correction"]["triggered"])
+                            self.assertIsNone(res["plan"])
+                            self.assertFalse((tdir / "03_plan.json").exists())
+                            self.assertFalse((tdir / "04_confirmation.json").exists())
+                            self.assertFalse((tdir / "05_candidate_copy").exists())
+                            self.assertIsInstance(res.get("condition_check"), dict)
+                            self.assertEqual(res["condition_check"]["expected_value"], exp_old)
+                            self.assertEqual(res["condition_check"]["actual_value"], act_old)
+                            self.assertFalse(res["condition_check"]["matched"])
+                            self.assertIn(STOP_REASON_USER_CONDITION_NOT_MET, res["stop_summary"])
+                            if exp_old:
+                                self.assertIn(exp_old, res["stop_summary"])
+                            if act_old:
+                                self.assertIn(act_old, res["stop_summary"])
+                            self._assert_no_unapproved_write_or_pass(tdir, project, hashes_before, writer_spy=writer_spy)
+
+                # 2) 明确旧值条件相符 -> 直接提议与一次提醒两条路径均正常生成待确认计划
+                match_cases = [
+                    ("标准顺序_相等", "仅当 R2 的现有说明为“原阻说明”时才追加“待归档”。", "R2", "待归档", "原阻说明待归档", EDIT_MODE_APPEND),
+                    ("后置前提语序_相等", "在 C5 的说明末尾追加“ [已核对]”，前提是现有说明等于“容值:100nF;精度:±10%;额定电压:16V;温度系数:X7R;”。", "C5", " [已核对]", desc_map["C5"] + " [已核对]", EDIT_MODE_APPEND),
+                    ("与字面一致语序", "仅当 U3 的现有说明与“旧芯片说明”一致时才追加“ / Rev.2”。", "U3", " / Rev.2", "旧芯片说明 / Rev.2", EDIT_MODE_APPEND),
+                    ("空引号条件_首次填写", "仅当 R9 的现有说明为“”时才首次填写“上拉电阻 4.7k”。", "R9", "上拉电阻 4.7k", "上拉电阻 4.7k", EDIT_MODE_APPEND),
+                    ("保留既有空值首填", "如果 R9 当前说明为空，请首次填写“电源上拉”。", "R9", "电源上拉", "电源上拉", EDIT_MODE_APPEND),
+                    ("引号含或字面量_相等", "仅当 L2 的现有说明为“甲或乙”时才追加“已确认”。", "L2", "已确认", "甲或乙已确认", EDIT_MODE_APPEND),
+                    ("替换模式_相等且保护他件", "仅当 U3 的现有说明为“旧芯片说明”时才把说明整条替换为“新主控说明”，不要保留原文，请保持 R1 不变。", "U3", "新主控说明", "新主控说明", EDIT_MODE_REPLACE),
+                ]
+                for ok_idx, (label, task_str, ref, text_val, exp_new, edit_mode) in enumerate(match_cases, start=1):
+                    for path_kind in ("direct", "after_reminder"):
+                        with self.subTest(match_case=label, path=path_kind):
+                            tdir = tmp_dir / f"cond_ok_{ok_idx}_{path_kind}"
+                            calls = [
+                                _tool_response("c1", "find_component", {"designator": ref}),
+                                _tool_response("c2", "get_attribute", {"component_id": comp_id_map[ref], "field": "Description"}),
+                            ]
+                            if path_kind == "after_reminder":
+                                calls.append(_text_response("修改计划：经核对满足条件，请回复确认后再执行。"))
+                            if edit_mode == EDIT_MODE_APPEND:
+                                calls.append(_tool_response("c3", "propose_description_append", {"suffix": text_val}))
+                            else:
+                                calls.append(_tool_response("c3", "propose_description", {"new_value": text_val}))
+                            res = run_desktop_planning(
+                                project / "demo.eprj3",
+                                task_str,
+                                edit_mode=edit_mode,
+                                model_client=FakeModelClient(calls),
+                                task_dir=tdir,
+                                use_eda_probe=True,
+                            )
+                            self.assertEqual(res["status"], STATUS_AWAITING_CONFIRMATION)
+                            self.assertEqual(res["planning_correction"]["count"], 1 if path_kind == "after_reminder" else 0)
+                            self.assertTrue((tdir / "03_plan.json").is_file())
+                            self.assertEqual(res["plan"]["target"]["designator"], ref)
+                            self.assertEqual(res["plan"]["target"]["field"], "Description")
+                            self.assertEqual(res["plan"]["target"]["new_value"], exp_new)
+                            self._assert_no_unapproved_write_or_pass(tdir, project, hashes_before, writer_spy=writer_spy)
+
+                # 3) 无法可靠理解或单器件无法核验的前提条件 -> 请求澄清（零纠正、零计划、零写入）
+                unverifiable_cases = [
+                    ("主观语义条件", "仅当 R2 的现有说明符合团队规范时才追加“待归档”。", "R2"),
+                    ("无引号模糊旧值", "仅当 R2 的现有说明为旧版本时才追加“待归档”。", "R2"),
+                    ("非Description属性条件", "仅当 R2 的阻值为 10k 时才追加“待归档”。", "R2"),
+                    ("跨器件前提条件", "仅当 R1 的现有说明为“其他电阻”时才给 R2 追加“待归档”，保持 R1 不变。", "R2"),
+                    ("多值复合条件", "仅当 R2 的现有说明为“原阻说明”或“已复核”时才追加“待归档”。", "R2"),
+                ]
+                for u_idx, (label, task_str, ref) in enumerate(unverifiable_cases, start=1):
+                    for path_kind in ("direct", "after_reminder"):
+                        with self.subTest(unverifiable_case=label, path=path_kind):
+                            tdir = tmp_dir / f"cond_unv_{u_idx}_{path_kind}"
+                            calls = [
+                                _tool_response("c1", "find_component", {"designator": ref}),
+                                _tool_response("c2", "get_attribute", {"component_id": comp_id_map[ref], "field": "Description"}),
+                            ]
+                            if path_kind == "after_reminder":
+                                calls.append(_text_response("修改计划：请回复确认后再执行。"))
+                            calls.append(_tool_response("c3", "propose_description_append", {"suffix": "待归档"}))
+                            res = run_desktop_planning(
+                                project / "demo.eprj3",
+                                task_str,
+                                edit_mode=EDIT_MODE_APPEND,
+                                model_client=FakeModelClient(calls),
+                                task_dir=tdir,
+                                use_eda_probe=True,
+                            )
+                            self.assertEqual(res["status"], STATUS_NEEDS_CLARIFICATION)
+                            self.assertEqual(res["stop_reason"], STOP_REASON_UNVERIFIABLE_CONDITION)
+                            self.assertEqual(res["planning_correction"]["count"], 0)
+                            self.assertIsNone(res["plan"])
+                            self.assertFalse((tdir / "03_plan.json").exists())
+                            self._assert_no_unapproved_write_or_pass(tdir, project, hashes_before, writer_spy=writer_spy)
+
+                # 4) 桌面端渲染核对：条件未满足明确展示期望值、实际值、停止原因并禁用确认按钮
+                root = tk.Tk()
+                root.withdraw()
+                try:
+                    cond_payload = {
+                        "status": STATUS_CONDITION_NOT_MET,
+                        "stop_reason": STOP_REASON_USER_CONDITION_NOT_MET,
+                        "stop_summary": "前提条件未满足（停止原因：USER_CONDITION_NOT_MET）：期望器件 R2 的现有说明等于「已复核」，但工程实际读回值为「原阻说明」。已安全停止，未生成修改计划，也未修改工程。",
+                        "clarification": "前提条件未满足（停止原因：USER_CONDITION_NOT_MET）：期望器件 R2 的现有说明等于「已复核」，但工程实际读回值为「原阻说明」。已安全停止，未生成修改计划，也未修改工程。",
+                        "condition_check": {
+                            "operator": "require_equals",
+                            "expected_value": "已复核",
+                            "actual_value": "原阻说明",
+                            "designator": "R2",
+                            "matched": False,
+                        },
+                        "round_count": 3,
+                        "task_dir": str(tmp_dir / "ui_cond"),
+                    }
+                    app = BoardGuardDesktopApp(
+                        root,
+                        initial_project=str(project / "demo.eprj3"),
+                        initial_task="测试条件展示",
+                        planner_fn=lambda **kw: cond_payload,
+                        env={},
+                    )
+                    app._render_plan_summary(cond_payload)
+                    app._sync_action_buttons()
+                    root.update()
+                    rendered = app.result_text.get("1.0", tk.END)
+                    self.assertEqual(app.stage_badge_var.get(), "条件未满足")
+                    self.assertIn("USER_CONDITION_NOT_MET", rendered)
+                    self.assertIn("期望现有说明：已复核", rendered)
+                    self.assertIn("实际读回说明：原阻说明", rendered)
+                    self.assertIn("原工程内容保持不变", rendered)
+                    self.assertEqual(str(app.confirm_btn.cget("state")), "disabled")
+                    self.assertIsNone(app._pending_plan)
+                finally:
+                    root.destroy()
 
 
 if __name__ == "__main__":

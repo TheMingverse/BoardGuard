@@ -1769,12 +1769,22 @@ class BoardGuardDesktopApp:
             detail = stop_summary or "工程当前实际状态不满足前提条件，已安全停止，未生成修改计划，也未修改工程。"
             self._set_stage("condition_not_met", f"条件未满足：{detail}")
             self._clear_plan_view(status_text="条件未满足（未生成计划）")
-            self._set_text(
-                self.result_text,
-                f"{detail}\n"
-                "说明：原工程内容保持不变，确认执行保持禁用。\n"
-                f"模型回复：{clarification}",
-            )
+            cond_lines = [detail]
+            cond_check = summary.get("condition_check")
+            if isinstance(cond_check, dict):
+                exp_val = cond_check.get("expected_value")
+                act_val = cond_check.get("actual_value")
+                exp_disp = '""（空字符串）' if exp_val == "" else str(exp_val)
+                act_disp = '""（空字符串）' if act_val == "" else str(act_val)
+                cond_lines.append(f"停止原因：{stop_reason or 'USER_CONDITION_NOT_MET'}")
+                if exp_val is not None:
+                    cond_lines.append(f"期望现有说明：{exp_disp}")
+                if act_val is not None:
+                    cond_lines.append(f"实际读回说明：{act_disp}")
+            cond_lines.append("说明：原工程内容保持不变，确认执行保持禁用。")
+            if clarification and clarification != detail:
+                cond_lines.append(f"模型回复：{clarification}")
+            self._set_text(self.result_text, "\n".join(cond_lines))
             if task_dir:
                 self._current_task_dir = task_dir
                 self.evidence_dir_var.set(task_dir)
@@ -1792,6 +1802,18 @@ class BoardGuardDesktopApp:
                     self.result_text,
                     f"{detail}\n"
                     "处理说明：未生成可确认计划，未修改工程，也未悄悄改写模型结果；请重新点击「生成计划」重试。",
+                )
+            elif stop_reason == "TARGET_DESIGNATOR_MISMATCH":
+                detail = (
+                    stop_summary
+                    or "模型选择的器件与用户指定的修改目标不一致或命中受保护器件，已拒绝该提议；本次尚未修改工程。"
+                )
+                self._set_stage("plan_not_generated", f"目标器件不符或受保护：{detail}")
+                self._clear_plan_view(status_text="目标器件拦截（未生成计划）")
+                self._set_text(
+                    self.result_text,
+                    f"{detail}\n"
+                    "处理说明：未生成可确认计划，未修改工程，确认执行保持禁用；请重新点击「生成计划」重试。",
                 )
             else:
                 detail = (
@@ -1846,9 +1868,9 @@ class BoardGuardDesktopApp:
                 lead_lines = [
                     stop_summary or "当前编辑模式与任务要求存在冲突，未生成可确认计划，也未修改工程。",
                 ]
-            elif stop_reason in ("MISSING_TARGET_TEXT", "AMBIGUOUS_USER_CHOICE", "AMBIGUOUS_TARGET_TEXT"):
+            elif stop_reason in ("MISSING_TARGET_TEXT", "AMBIGUOUS_USER_CHOICE", "AMBIGUOUS_TARGET_TEXT", "UNVERIFIABLE_CONDITION"):
                 lead_lines = [
-                    stop_summary or "当前缺少唯一、明确可核验的目标说明文字，未生成可确认计划，也未修改工程。",
+                    stop_summary or "当前缺少唯一、明确可核验的目标说明文字或前提条件，未生成可确认计划，也未修改工程。",
                 ]
             elif int(summary.get("round_count") or 0) <= 1 and stop_reason in ("", "MODEL_NO_TOOL_CALL", "CLARIFICATION_REQUIRED"):
                 lead_lines = [

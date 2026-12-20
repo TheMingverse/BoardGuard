@@ -43,6 +43,7 @@ from boardguard.workflow.planning_guard import (
     check_target_designator_alignment,
     default_stop_summary,
     detect_false_completion_claim,
+    evaluate_designator_access,
     evaluate_text_only_reply,
     parse_user_requirement,
     validate_proposal_against_requirement,
@@ -312,6 +313,7 @@ def _persist_exchange_and_summary(
     clarification=None,
     stop_reason=None,
     stop_summary=None,
+    condition_check=None,
     planning_correction=None,
     error=None,
     max_rounds=MAX_MODEL_ROUNDS,
@@ -370,6 +372,7 @@ def _persist_exchange_and_summary(
         "status": status,
         "stop_reason": stop_reason,
         "stop_summary": stop_summary,
+        "condition_check": condition_check,
         "recorded_at": _utc_now(),
         "task_dir": str(task_root),
         "project_path": str(project_dir),
@@ -485,8 +488,8 @@ def run_desktop_planning(
     original_hashes_before = task_meta["original_hashes_before"]
     # 仅留在本地用于校验模型未偏离用户明确指定的工程器件位号，绝不发送给模型。
     project_designators = list_component_designators(project_dir)
-    # 第一层需求结构化提取：全流程（文本澄清、自动纠正判定、直提与纠偏后提议校验）共用同一解析结果。
-    user_requirement = parse_user_requirement(task_text)
+    # 第一层需求结构化提取：全流程（查询对象、文本澄清、自动纠正判定、直提与纠偏后提议校验）共用同一解析结果。
+    user_requirement = parse_user_requirement(task_text, project_designators=project_designators)
 
     active_tools = get_planner_tools(mode)
     allowed_tool_names = ALLOWED_APPEND_TOOL_NAMES if mode == EDIT_MODE_APPEND else ALLOWED_REPLACE_TOOL_NAMES
@@ -607,6 +610,7 @@ def run_desktop_planning(
                         if isinstance(last_attr, dict)
                         else (last_found.get("designator") if isinstance(last_found, dict) else None)
                     ),
+                    project_designators=project_designators,
                     requirement=user_requirement,
                     correction_count=correction_state["count"],
                     max_corrections=max_corrections,
@@ -680,6 +684,7 @@ def run_desktop_planning(
                     status=stop_status,
                     stop_reason=stop_reason,
                     stop_summary=stop_summary,
+                    condition_check=decision.get("condition_check"),
                     clarification=clarification,
                     planning_correction=correction_state,
                     max_rounds=max_rounds,
@@ -736,18 +741,23 @@ def run_desktop_planning(
                         details={"arguments": parsed_args},
                     )
                 requested_ref = designator.strip()
-                aligned, mentioned_refs = check_target_designator_alignment(
-                    task_text,
+                access = evaluate_designator_access(
+                    user_requirement,
                     requested_ref,
                     project_designators,
                 )
-                if not aligned:
+                if not access["allowed_for_query"]:
+                    expected_refs = access["editable_designators"] or list(access["scope"].all_instruction_designators)
                     raise BoardGuardError(
                         "TARGET_DESIGNATOR_MISMATCH",
-                        f"用户任务明确指向器件 {', '.join(mentioned_refs)}，但模型请求查找了未指定的器件 {requested_ref}，已阻止错误目标规划。",
+                        access["message"]
+                        or f"用户任务明确指向器件 {', '.join(expected_refs)}，但模型请求查找了未指定的器件 {requested_ref}，已阻止错误目标规划。",
                         details={
-                            "expected_designators": mentioned_refs,
+                            "expected_designators": expected_refs,
+                            "protected_designators": access["protected_designators"],
+                            "quoted_only_designators": access["quoted_only_designators"],
                             "requested_designator": requested_ref,
+                            "reason": access["query_reason"],
                         },
                     )
                 _notify(on_progress, "finding_component", f"查找器件 {requested_ref}...")
@@ -890,6 +900,7 @@ def run_desktop_planning(
                         edit_mode=mode,
                         current_value=last_attr["current_value"] if isinstance(last_attr, dict) else None,
                         designator=last_attr.get("designator") if isinstance(last_attr, dict) else None,
+                        project_designators=project_designators,
                         proposed_suffix=suffix,
                         proposed_new_value=new_value,
                     )
@@ -905,6 +916,7 @@ def run_desktop_planning(
                             "detail": proposal_check["detail"],
                             "expected_text": proposal_check.get("expected_text"),
                             "actual_text": proposal_check.get("actual_text"),
+                            "condition_check": proposal_check.get("condition_check"),
                         }
                         if correction_state["triggered"]:
                             correction_state["followup_outcome"] = f"BLOCKED:{stop_reason}"
@@ -925,6 +937,7 @@ def run_desktop_planning(
                             status=stop_status,
                             stop_reason=stop_reason,
                             stop_summary=stop_summary,
+                            condition_check=proposal_check.get("condition_check"),
                             clarification=stop_summary,
                             planning_correction=correction_state,
                             max_rounds=max_rounds,

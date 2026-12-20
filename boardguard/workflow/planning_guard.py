@@ -22,6 +22,8 @@ STOP_REASON_MISSING_TARGET_TEXT = "MISSING_TARGET_TEXT"
 STOP_REASON_AMBIGUOUS_USER_CHOICE = "AMBIGUOUS_USER_CHOICE"
 STOP_REASON_AMBIGUOUS_TARGET_TEXT = "AMBIGUOUS_TARGET_TEXT"
 STOP_REASON_TARGET_TEXT_MISMATCH = "TARGET_TEXT_MISMATCH"
+STOP_REASON_TARGET_DESIGNATOR_MISMATCH = "TARGET_DESIGNATOR_MISMATCH"
+STOP_REASON_UNVERIFIABLE_CONDITION = "UNVERIFIABLE_CONDITION"
 STOP_REASON_CONTRADICTORY_CONSTRAINTS = "CONTRADICTORY_CONSTRAINTS"
 STOP_REASON_CHAT_APPROVAL_NOT_EXECUTABLE = "CHAT_APPROVAL_NOT_EXECUTABLE"
 STOP_REASON_READONLY_QUERY_ONLY = "READONLY_QUERY_ONLY"
@@ -77,7 +79,10 @@ _BLOCK_STOP_HEADER_RE = re.compile(
 )
 
 # 句子级保护与条件前缀
-_CONDITIONAL_PREFIX_RE = re.compile(r"^(?:\d+[.、)）]\s*)?(?:如果|若|若是|假如|倘若|要是|当|仅当|一旦|遇到|如发现)")
+_CONDITIONAL_PREFIX_RE = re.compile(
+    r"^(?:\d+[.、)）]\s*)?(?:当且仅当|仅当|只有当|只有在|仅在|如果|若|若是|假如|倘若|要是|当(?!前|然|初|时|中)|"
+    r"一旦|遇到|如发现|前提(?:是|为|[：:])|条件(?:是|为|[：:])|需满足|需要满足|须满足|必须满足)"
+)
 _NEGATED_SCOPE_PREFIX_RE = re.compile(
     r"(?:不允许|不要|不得|严禁|禁止|切勿|不能|无需|不用|不涉及|不修改|不动|保持原样|保持不变|维持原样|不可修改|不可改动)"
 )
@@ -147,14 +152,98 @@ _CONCRETE_EDIT_DIRECTIVE_RE = re.compile(
 )
 _CAPABILITY_QUESTION_RE = re.compile(r"(?:能不能|能否|可不可以|可以|是否可以|是否能).{0,4}(?:改|修改|填写|编辑)")
 
-# 5) 工程状态前提条件
+# 5) 工程状态前提条件（空值/非空/明确字面量比较/不可靠条件识别）
 _COND_REQUIRE_EMPTY_RE = re.compile(
-    r"(?:(?:如果|若|仅当|只有在|当).{0,32}(?:为空|是空的|确实为空|为空字符串|空白|没有内容|暂无内容)|"
+    r"(?:(?:如果|若|仅当|只有当|只有在|当且仅当|当(?!前)).{0,32}(?<![不非])(?:为空字符串|为空|是空的|确实为空|空白|没有内容|暂无内容)|"
     r"(?:已有非空内容|已有内容|不为空|非空).{0,20}(?:先?停止|不要覆盖|不覆盖|勿覆盖|取消|终止))"
 )
 _COND_REQUIRE_NONEMPTY_RE = re.compile(
-    r"(?:如果|若|仅当|只有在|当).{0,32}(?:非空|不为空|已有非空内容|已有说明|不为空字符串)"
+    r"(?:如果|若|仅当|只有当|只有在|当且仅当|当(?!前)).{0,32}(?:非空|不为空(?:字符串)?|不是空的|已有非空内容|已有说明|已有内容)"
     r".{0,18}(?:才|再|就|则)?.{0,10}(?:追加|修改|更新|替换|生成)"
+)
+_SPAN_PLACEHOLDER_RE = re.compile(r"<<SPAN_(\d+)>>")
+_COND_SEGMENT_SPLIT_RE = re.compile(r"[\r\n。！？；;!?，,（）()]+")
+_STRONG_GATING_COND_START_RE = re.compile(
+    r"^(?:\d+[.、)）]\s*)?(?:当且仅当|仅当|只有当|只有在|仅在|只有(?=.*(?:说明|Description|备注|原值|当前|现有|为空|非空|时))|"
+    r"前提(?:是|为|[：:])|条件(?:是|为|[：:])|需满足|需要满足|须满足|必须满足)"
+)
+_ANY_COND_START_RE = re.compile(
+    r"^(?:\d+[.、)）]\s*)?(?:当且仅当|仅当|只有当|只有在|仅在|只有(?=.*(?:说明|Description|备注|原值|当前|现有|为空|非空|时))|"
+    r"如果|若|若是|假如|倘若|要是|当(?!前|然|初|时|中)|"
+    r"前提(?:是|为|[：:])|条件(?:是|为|[：:])|需满足|需要满足|须满足|必须满足|"
+    r"要求(?:当前|现有|原有?|原来)?(?:的)?(?:说明|Description|备注)(?:为|是|等于|必须|须|包含|不含|不为|不是|不等于|与|和|跟))"
+)
+_COND_ACTION_TAIL_RE = re.compile(
+    r"(?:的时候|的情况下|的前提下|时)?"
+    r"((?:才|再|就|则)(?:可以|能|允许|开始)?(?:给|把|将|对|在|向|为|去|帮我|请|先)?(?:进行)?(?:首次)?"
+    r"(?:追加|附加|拼接|填写|填入|填成|写成|写入|改为|改成|替换为|替换成|更新为|更新成|修改为|修改成|补充|"
+    r"生成|拟|执行|停止|不要|勿|取消|终止|跳过|放弃|告知|说明|提醒|询问).*)$"
+)
+_COND_TRAILING_TIME_EXEC_RE = re.compile(r"(?:的时候|的情况下|的前提下|时)(?:(?:才|再)?(?:执行|生效|操作|处理|进行|修改|改版|生效))?$")
+_COND_STOP_BRANCH_RE = re.compile(
+    r"(?:停止|不要覆盖|不覆盖|勿覆盖|不要改|不要修改|不修改|不予覆盖|取消|终止|跳过|放弃|退出|不执行|不出方案|不生成)"
+)
+_COND_SYSTEM_EXISTENCE_ONLY_RE = re.compile(
+    r"(?:存在.{0,8}(?:说明|Description|属性)|已(?:经)?存在.{0,8}(?:说明|Description|属性)|"
+    r"(?:属性|说明|Description|器件|位号).{0,6}(?:不存在|找不到|缺失|无法(?:可靠)?读取|读取失败|异常))"
+)
+_COND_META_SAFETY_RE = re.compile(
+    r"(?:不存在|找不到|无法(?:可靠)?读取|读取失败|读不到|有歧义|存在歧义|不确定|冲突|矛盾|异常|错误|失败|"
+    r"不满足|不符合|否则|否则请|其他情况|其余情况|如需|如果需要|如果方便)"
+)
+_COND_NON_DESC_FIELD_RE = re.compile(
+    r"(?:阻值|容值|电感值|封装|型号|料号|采购号|采购料号|商品编号|立创编号|供应商编号|"
+    r"引脚|网络|连线|导线|板框|布局|走线|铺铜|DRC|ERC|PCB|BOM|Value|Footprint|MPN)",
+    re.IGNORECASE,
+)
+_COND_STATE_SUBJECT_RE = re.compile(r"(?:说明|Description|备注|属性|内容|原文|原值|当前值|现有|原来|状态|版本|格式|规范|一致)", re.IGNORECASE)
+_COND_EMPTY_VALUE_RE = re.compile(r"(?<![不非])(?:确实)?(?:为空字符串|为空|是空的|是空字符串|为空白|空白|没有内容|暂无内容|无内容)")
+_COND_NONEMPTY_VALUE_RE = re.compile(r"(?:非空|不为空字符串|不为空|不是空的|已有非空(?:内容|说明)?|已有(?:说明|内容))")
+_COND_OP_NOT_EQUALS_RE = re.compile(
+    r"(?:(?:不为|不是|不等于|并非|不同于)\s*<<SPAN_(\d+)>>|"
+    r"(?:与|和|跟)\s*<<SPAN_(\d+)>>\s*(?:不一致|不同|不相等|不符|不匹配))"
+)
+_COND_OP_NOT_CONTAINS_RE = re.compile(r"(?:不包含|不含|没有包含|未包含|不含有|没有含有)\s*<<SPAN_(\d+)>>")
+_COND_OP_CONTAINS_RE = re.compile(r"(?<![不未没])(?:包含|含有)\s*<<SPAN_(\d+)>>")
+_COND_OP_EQUALS_RE = re.compile(
+    r"(?:(?:等于|恰好为|恰好是|严格为|严格等于|确实为|确实是|目前为|目前是|当前为|当前是|现有为|现有是|"
+    r"内容为|内容是|文字为|文本为|保持为|须为|必须为|应为|(?<![改填写换新修补设置不])为|(?<![不非])是)\s*<<SPAN_(\d+)>>|"
+    r"(?:与|和|跟)\s*<<SPAN_(\d+)>>\s*(?:完全|严格)?(?:一致|相同|相等|相符|匹配))"
+)
+_COND_UNQUOTED_OR_RE = re.compile(r"(?:或者|还是|或)")
+
+# 5b) 器件位号角色区分（修改对象 vs 保护对象 vs 只读查询对象 vs 引用正文）
+_DESIGNATOR_EXCEPTION_SPAN_RE = re.compile(r"除(?:了)?[^，,。！？；;]{1,28}(?:以外|之外|外)")
+_DESIGNATOR_SUBSPLIT_RE = re.compile(
+    r"(?=(?:但|但是|而|不过|并|并且|且|同时)?(?:请)?(?:保持|维持|保护|锁定|冻结|不要|不得|禁止|严禁|请勿|切勿|不可|不允许|别|勿))"
+    r"|(?=(?:但|但是|而|不过|并|并且|且|同时)?(?:只|仅)(?:改|修改|更新|替换|编辑|追加|填写|给|把|将|对|在|允许修改))"
+)
+_NON_DESC_FIELD_ONLY_RE = re.compile(
+    r"(?:阻值|容值|电感值|封装|型号|料号|采购号|采购料号|商品编号|立创编号|供应商编号|"
+    r"位号|引脚|网络|连线|导线|位置|布局|走线|板框|PCB|BOM|Value|Footprint|MPN|其他属性|其它属性)",
+    re.IGNORECASE,
+)
+_PROTECT_STRONG_RE = re.compile(
+    r"(?:保持.{0,24}(?:不变|原样|不动|原状)|维持.{0,24}(?:不变|原样|不动|原状)|保留.{0,12}(?:不动|原样|不变)|"
+    r"(?:保护|锁定|冻结)|"
+    r"(?:不要|别|不得|严禁|禁止|切勿|不能|不可|勿|请勿|无需|不用|不允许|未授权)(?:去)?(?:修改|改动|改|动|变更|触碰|覆盖|更新|替换|编辑|操作|追加|填写)|"
+    r"(?:不动|不变|保持原样|保持不变|维持原样|不可修改|不可改动|不改|勿改|勿动|禁止修改|不得修改|禁止改动|不得改动))"
+)
+_PRESERVE_ORIG_FOR_APPEND_RE = re.compile(
+    r"保留.{0,16}(?:原(?:来|有|先)?的?(?:说明|备注|文本|文字|内容|Description)|原文)(?!.{0,6}(?:不动|不变|原样))"
+)
+_EDIT_DIRECTIVE_FOR_REF_RE = re.compile(
+    r"(?:(?:只|仅|单独|专门|仅限|仅允许)?(?:修改|改动|改|更新|替换|编辑|填写|填入|填成|写成|写入|追加|附加|拼接|补充|设为|设置为)|"
+    r"(?:只|仅)(?:给|把|将|对|在)|末尾加|后面加|加上|改为|改成|替换为|替换成|更新为|更新成|修改为|修改成)"
+)
+_QUERY_DIRECTIVE_FOR_REF_RE = re.compile(
+    r"(?:只读|查看|查一下|查一查|查找|查询|读一下|读一读|读取|检查|看看|确认一下|核对一下)"
+)
+_REFERENCE_ONLY_FOR_REF_RE = re.compile(
+    r"(?:参考|参照|对比|对照|模仿|按照|仿照|相邻|靠近|并联|串联|连接)"
+)
+_GENERIC_REF_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:(?:R|C|U|L|Q|D|J|F|K|Y|T|P|SW|TP|FB|CN|LED|CON)\d{1,5}[A-Za-z]?)(?![A-Za-z0-9_])"
 )
 
 # 6) 用户编辑方式显式要求（用于 P1 双向模式冲突校验）
@@ -208,7 +297,10 @@ _OLD_VALUE_LEFT_RE = re.compile(
 _OLD_VALUE_RIGHT_RE = re.compile(r"^\s*(?:替换为|替换成|改为|改成|更新为|更新成|修改为|修改成|变成|换为|换成)")
 _FORBIDDEN_LEFT_RE = re.compile(r"(?:不要|别|切勿|禁止|不得|不能|勿)(?:写成|写为|填成|填为|改为|改成|包含|出现|写|用)\s*$")
 _EXAMPLE_LEFT_RE = re.compile(r"(?:例如|比如|举例(?:如|说)?|譬如|像|好比|参考(?:文字|文案|内容)?(?:如)?)\s*$")
-_CONDITION_LEFT_RE = re.compile(r"(?:等于|为|是|包含|不是|不为)\s*$")
+_CONDITION_LEFT_RE = re.compile(
+    r"(?:等于|恰好为|恰好是|严格为|严格等于|确实为|确实是|目前为|目前是|当前为|当前是|现有为|现有是|"
+    r"不为|不是|不等于|不包含|不含|包含|含有|(?<![改填写换新修补设置不])为|(?<![不非])是)\s*$"
+)
 _META_LEFT_RE = re.compile(r"(?:位号(?:为)?|器件(?:为)?|字段(?:为)?|属性(?:为)?|模式(?:为)?|点击|按钮)\s*$")
 _META_RIGHT_RE = re.compile(r"^\s*(?:字段|属性|模式|按钮|器件|位号)")
 _TARGET_ASSIGN_LEFT_RE = re.compile(
@@ -306,11 +398,37 @@ class TargetTextSpec:
 
 
 @dataclass
+class PreconditionSpec:
+    kind: str = "none"
+    # "none" | "require_empty" | "require_nonempty" | "require_equals" | "require_not_equals"
+    # | "require_contains" | "require_not_contains" | "unverifiable"
+    expected_value: str | None = None
+    subject_designator: str | None = None
+    clause: str | None = None
+    detail: str | None = None
+
+
+@dataclass
+class DesignatorScope:
+    editable_designators: tuple[str, ...] = ()
+    protected_designators: tuple[str, ...] = ()
+    query_designators: tuple[str, ...] = ()
+    condition_designators: tuple[str, ...] = ()
+    reference_designators: tuple[str, ...] = ()
+    quoted_only_designators: tuple[str, ...] = ()
+    conflicting_designators: tuple[str, ...] = ()
+    all_instruction_designators: tuple[str, ...] = ()
+
+
+@dataclass
 class UserRequirement:
     raw_text: str
     stripped_text: str
+    instruction_text: str = ""
+    placeholder_text: str = ""
     spans: list[LiteralSpan] = field(default_factory=list)
     block_text: str | None = None
+    block_range: tuple[int, int] | None = None
     pause_or_cancel: bool = False
     pause_detail: str | None = None
     contradiction: bool = False
@@ -320,7 +438,9 @@ class UserRequirement:
     chat_approval_only: bool = False
     chat_approval_detail: str | None = None
     readonly_query_only: bool = False
-    precondition: str | None = None  # "require_empty" | "require_nonempty" | None
+    precondition: str | None = None  # 向后兼容简写："require_empty" | "require_nonempty" | ... | None
+    precondition_spec: PreconditionSpec = field(default_factory=PreconditionSpec)
+    designator_scope: DesignatorScope = field(default_factory=DesignatorScope)
     requested_edit_style: str = "unspecified"  # "replace_strong" | "replace_soft" | "append" | "initial_fill" | "unspecified"
     has_vague_modifier: bool = False
     user_deferred_decision: bool = False
@@ -445,14 +565,19 @@ def _extract_literal_spans(text, *, masked_ranges=()):
     return spans
 
 
-def _build_stripped_text(text, spans, block_range, *, keep_short_designator=False):
-    """屏蔽已提取的字面量与目标正文段落，防止目标文字内部的“不要修改/确认/封装”等词误触发护栏。"""
+def _build_stripped_text(text, spans, block_range, *, keep_short_designator=False, meta_only_designator=False):
+    """屏蔽已提取的字面量与目标正文段落，防止目标文字内部的“不要修改/确认/封装”等词误触发护栏或泄露为修改位号。"""
     pieces = []
     masked = []
     if block_range is not None:
         masked.append((block_range[0], block_range[1], " "))
     for sp in spans:
-        if keep_short_designator and sp.kind == "quote" and _BARE_DESIGNATOR_RE.match(sp.inner.strip()):
+        if meta_only_designator:
+            if sp.role == "meta_ref" and sp.kind == "quote" and _BARE_DESIGNATOR_RE.match(sp.inner.strip()):
+                masked.append((sp.start, sp.end, f" {sp.inner.strip()} "))
+            else:
+                masked.append((sp.start, sp.end, " "))
+        elif keep_short_designator and sp.kind == "quote" and _BARE_DESIGNATOR_RE.match(sp.inner.strip()):
             masked.append((sp.start, sp.end, f" {sp.inner.strip()} "))
         else:
             masked.append((sp.start, sp.end, " "))
@@ -469,12 +594,348 @@ def _build_stripped_text(text, spans, block_range, *, keep_short_designator=Fals
     return "".join(pieces)
 
 
+def _build_placeholder_text(text, spans, block_range):
+    """将已识别的字面量与独立正文段替换为 <<SPAN_i>> / <<BLOCK>>，避免引号内部标点与控制词破坏外层子句切分。"""
+    pieces = []
+    masked = []
+    if block_range is not None:
+        masked.append((block_range[0], block_range[1], " <<BLOCK>> "))
+    for idx, sp in enumerate(spans):
+        masked.append((sp.start, sp.end, f"<<SPAN_{idx}>>"))
+    masked.sort(key=lambda item: item[0])
+
+    cursor = 0
+    for s, e, repl in masked:
+        if s < cursor:
+            continue
+        pieces.append(text[cursor:s])
+        pieces.append(repl)
+        cursor = e
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _find_refs_in_text(text, project_designators=None):
+    """提取文本中出现的所有候选器件位号（提供工程位号清单时严格按工程清单匹配）。"""
+    if not text:
+        return []
+    if project_designators:
+        known = [str(ref).strip() for ref in project_designators if isinstance(ref, str) and str(ref).strip()]
+        hits = []
+        for ref in known:
+            pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(ref)}(?![A-Za-z0-9_])", re.IGNORECASE)
+            for m in pat.finditer(text):
+                hits.append((m.start(), m.end(), ref))
+        hits.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+        return hits
+    hits = []
+    for m in _GENERIC_REF_TOKEN_RE.finditer(text):
+        hits.append((m.start(), m.end(), m.group(0)))
+    return hits
+
+
+def _invert_precondition_kind(kind):
+    mapping = {
+        "require_empty": "require_nonempty",
+        "require_nonempty": "require_empty",
+        "require_equals": "require_not_equals",
+        "require_not_equals": "require_equals",
+        "require_contains": "require_not_contains",
+        "require_not_contains": "require_contains",
+    }
+    return mapping.get(kind, kind)
+
+
+def _is_stop_branch_clause(text):
+    if not text or not _COND_STOP_BRANCH_RE.search(text):
+        return False
+    cleaned = re.sub(
+        r"(?:不要|别|不得|禁止|切勿|勿|不)(?:重复|再|继续|擅自)?(?:修改|改动|改|覆盖|追加|填写|更新|替换|写入|执行)",
+        " ",
+        text,
+    )
+    return not bool(_CONCRETE_EDIT_DIRECTIVE_RE.search(cleaned))
+
+
+def _extract_precondition(raw_text, placeholder_text, spans, project_designators=None):
+    """基于占位文本结构化提取前提条件（空值/非空/明确字面量比较/不可靠条件）。
+
+    同步将已确认用于条件比较的字面量片段标记为 `role = "condition_value"`，避免其被误当目标写入内容。
+    """
+    segments = [seg.strip() for seg in _COND_SEGMENT_SPLIT_RE.split(placeholder_text or "") if seg and seg.strip()]
+    extracted = []
+    prev_was_existence_cond = False
+
+    for idx, seg in enumerate(segments):
+        next_seg = segments[idx + 1] if idx + 1 < len(segments) else ""
+        is_cond_start = bool(_ANY_COND_START_RE.search(seg))
+        is_bare_nonempty_stop = bool(
+            re.match(r"^(?:已有非空(?:内容|说明)?|已有内容|不为空|非空).{0,16}(?:停止|不要覆盖|不覆盖|勿覆盖|取消|终止)", seg)
+        )
+        is_bare_empty_stop = bool(
+            re.match(r"^(?:为空字符串|为空|是空的|空白|没有内容).{0,16}(?:停止|不要修改|不修改|取消|终止)", seg)
+        )
+        is_continued_empty_after_existence = bool(
+            prev_was_existence_cond and re.match(r"^(?:但|且|并且|而且|同时)", seg) and (_COND_EMPTY_VALUE_RE.search(seg) or _COND_NONEMPTY_VALUE_RE.search(seg))
+        )
+
+        if not (is_cond_start or is_bare_nonempty_stop or is_bare_empty_stop or is_continued_empty_after_existence):
+            prev_was_existence_cond = False
+            continue
+
+        # 拆出同一分句内的条件主体与后置动作（例如“仅当 <位号> 的现有说明为<<SPAN_0>>时才追加<<SPAN_1>>”）
+        tail = ""
+        cond_body = seg
+        tail_match = _COND_ACTION_TAIL_RE.search(seg)
+        if tail_match:
+            cond_body = seg[: tail_match.start()].strip()
+            tail = tail_match.group(1).strip()
+        else:
+            cond_body = _COND_TRAILING_TIME_EXEC_RE.sub("", seg).strip()
+
+        is_stop_branch = bool(
+            _is_stop_branch_clause(tail)
+            or (not tail and _is_stop_branch_clause(seg))
+            or (
+                not tail
+                and not _STRONG_GATING_COND_START_RE.search(seg)
+                and _is_stop_branch_clause(next_seg)
+            )
+        )
+
+        # 特殊情形：如“如果该器件已经存在说明属性”（紧接“但目前内容确实为空”）属于系统可核验的存在性前提
+        if (
+            _COND_SYSTEM_EXISTENCE_ONLY_RE.search(cond_body)
+            and not _COND_EMPTY_VALUE_RE.search(cond_body)
+            and not _COND_NONEMPTY_VALUE_RE.search(cond_body)
+            and not _SPAN_PLACEHOLDER_RE.search(cond_body)
+        ):
+            prev_was_existence_cond = True
+            continue
+        prev_was_existence_cond = False
+
+        # 纯系统安全兜底句（如“如果目标属性不存在或无法可靠读取则停止”“若遇到歧义请询问”“否则请停止”）
+        cond_span_ids = [int(m.group(1)) for m in _SPAN_PLACEHOLDER_RE.finditer(cond_body)]
+        has_empty_kw = bool(_COND_EMPTY_VALUE_RE.search(cond_body))
+        has_nonempty_kw = bool(_COND_NONEMPTY_VALUE_RE.search(cond_body))
+        if (
+            not cond_span_ids
+            and not has_empty_kw
+            and not has_nonempty_kw
+            and _COND_META_SAFETY_RE.search(cond_body)
+            and (is_stop_branch or not _STRONG_GATING_COND_START_RE.search(seg))
+        ):
+            continue
+
+        # 混合安全兜底句（如“如果目标属性不存在、已有非空内容或者无法可靠读取，则停止并说明原因”）
+        if not cond_span_ids and has_nonempty_kw and not has_empty_kw and is_stop_branch and _COND_META_SAFETY_RE.search(cond_body):
+            extracted.append(
+                PreconditionSpec(
+                    kind="require_empty",
+                    expected_value="",
+                    subject_designator=None,
+                    clause=seg,
+                    detail="stop_if_nonempty",
+                )
+            )
+            continue
+
+        # 提取条件子句中提到的器件位号（用于后续核对是否跨器件前提）
+        cond_refs = []
+        for _, _, ref in _find_refs_in_text(cond_body, project_designators):
+            if not any(existing.casefold() == ref.casefold() for existing in cond_refs):
+                cond_refs.append(ref)
+        subj_ref = cond_refs[0] if len(cond_refs) == 1 else None
+
+        # 1) 多器件条件或非 Description 硬件属性条件 -> 当前单器件 Description 读回无法可靠核验
+        if len(cond_refs) > 1:
+            for sid in cond_span_ids:
+                spans[sid].role = "condition_value"
+            extracted.append(
+                PreconditionSpec(
+                    kind="unverifiable",
+                    subject_designator=None,
+                    clause=seg,
+                    detail="multi_component_precondition",
+                )
+            )
+            continue
+
+        if _COND_NON_DESC_FIELD_RE.search(cond_body) and not _DESCRIPTION_NOUN_RE.search(cond_body):
+            for sid in cond_span_ids:
+                spans[sid].role = "condition_value"
+            extracted.append(
+                PreconditionSpec(
+                    kind="unverifiable",
+                    subject_designator=subj_ref,
+                    clause=seg,
+                    detail="non_description_precondition_field",
+                )
+            )
+            continue
+
+        # 2) 条件体含多个字面量（如“仅当现有说明为‘A’或‘B’时”或复合条件）-> 无法按单值精确核对，请求澄清
+        if len(cond_span_ids) >= 2:
+            for sid in cond_span_ids:
+                spans[sid].role = "condition_value"
+            extracted.append(
+                PreconditionSpec(
+                    kind="unverifiable",
+                    subject_designator=subj_ref,
+                    clause=seg,
+                    detail="compound_or_multi_value_condition",
+                )
+            )
+            continue
+
+        # 3) 条件体含恰好 1 个字面量片段：核对精确比较算子
+        if len(cond_span_ids) == 1:
+            sid = cond_span_ids[0]
+            spans[sid].role = "condition_value"
+            # 检查字面量外部是否还混有未界定二选一/复合逻辑（如“为空或等于‘X’”）
+            body_without_span = _SPAN_PLACEHOLDER_RE.sub(" ", cond_body)
+            if _COND_UNQUOTED_OR_RE.search(body_without_span):
+                extracted.append(
+                    PreconditionSpec(
+                        kind="unverifiable",
+                        subject_designator=subj_ref,
+                        clause=seg,
+                        detail="compound_or_multi_value_condition",
+                    )
+                )
+                continue
+
+            matched_op = None
+            if _COND_OP_NOT_EQUALS_RE.search(cond_body):
+                matched_op = "require_not_equals"
+            elif _COND_OP_NOT_CONTAINS_RE.search(cond_body):
+                matched_op = "require_not_contains"
+            elif _COND_OP_CONTAINS_RE.search(cond_body):
+                matched_op = "require_contains"
+            elif _COND_OP_EQUALS_RE.search(cond_body):
+                matched_op = "require_equals"
+
+            if matched_op is None:
+                extracted.append(
+                    PreconditionSpec(
+                        kind="unverifiable",
+                        subject_designator=subj_ref,
+                        clause=seg,
+                        detail="unsupported_condition_operator",
+                    )
+                )
+                continue
+
+            if is_stop_branch:
+                matched_op = _invert_precondition_kind(matched_op)
+
+            extracted.append(
+                PreconditionSpec(
+                    kind=matched_op,
+                    expected_value=spans[sid].inner,
+                    subject_designator=subj_ref,
+                    clause=seg,
+                    detail=f"explicit_{matched_op}",
+                )
+            )
+            continue
+
+        # 4) 条件体不含字面量片段：先检查空值/非空，再识别不可靠或未界定的门控条件
+        if has_nonempty_kw and not has_empty_kw:
+            op_kind = "require_empty" if is_stop_branch else "require_nonempty"
+            extracted.append(
+                PreconditionSpec(
+                    kind=op_kind,
+                    expected_value="" if op_kind == "require_empty" else None,
+                    subject_designator=subj_ref,
+                    clause=seg,
+                    detail="stop_if_nonempty" if is_stop_branch else "explicit_require_nonempty",
+                )
+            )
+            continue
+
+        if has_empty_kw and not has_nonempty_kw:
+            op_kind = "require_nonempty" if is_stop_branch else "require_empty"
+            extracted.append(
+                PreconditionSpec(
+                    kind=op_kind,
+                    expected_value="" if op_kind == "require_empty" else None,
+                    subject_designator=subj_ref,
+                    clause=seg,
+                    detail="stop_if_empty" if is_stop_branch else "explicit_require_empty",
+                )
+            )
+            continue
+
+        # 既无明确字面量也非空/非空：若是强门控条件或对说明/工程状态的门控条件，归入不可靠条件并请求澄清
+        is_gating = bool(
+            _STRONG_GATING_COND_START_RE.search(seg)
+            or (
+                _COND_STATE_SUBJECT_RE.search(cond_body)
+                and (
+                    bool(tail)
+                    or bool(_CONCRETE_EDIT_DIRECTIVE_RE.search(next_seg))
+                    or is_stop_branch
+                )
+            )
+        )
+        if is_gating:
+            extracted.append(
+                PreconditionSpec(
+                    kind="unverifiable",
+                    subject_designator=subj_ref,
+                    clause=seg,
+                    detail="unquoted_or_ambiguous_precondition",
+                )
+            )
+
+    if not extracted:
+        return PreconditionSpec(kind="none")
+
+    # 任何不可靠前提均优先生效，禁止悄悄跳过
+    for item in extracted:
+        if item.kind == "unverifiable":
+            return item
+
+    # 去重完全一致的前提（例如“如果为空请填写...若非空请停止”合并为同一条 require_empty）
+    deduped = []
+    for item in extracted:
+        # 规范化 require_equals("") 与 require_empty 互为等价：保留带明确字面量或更具体者
+        merged = False
+        for existing in deduped:
+            same_kind = existing.kind == item.kind and existing.expected_value == item.expected_value
+            both_empty = (
+                (existing.kind == "require_empty" and item.kind == "require_equals" and item.expected_value == "")
+                or (item.kind == "require_empty" and existing.kind == "require_equals" and existing.expected_value == "")
+            )
+            if same_kind or both_empty:
+                if existing.subject_designator is None and item.subject_designator is not None:
+                    existing.subject_designator = item.subject_designator
+                merged = True
+                break
+        if not merged:
+            deduped.append(item)
+
+    if len(deduped) == 1:
+        return deduped[0]
+
+    # 多条互不相同的条件无法作为单一原子条件直接合并 -> 请求用户澄清
+    return PreconditionSpec(
+        kind="unverifiable",
+        subject_designator=deduped[0].subject_designator,
+        clause="; ".join(item.clause for item in deduped if item.clause),
+        detail="multiple_distinct_or_conflicting_preconditions",
+    )
+
+
 def _classify_spans_and_extract_target(text, stripped_text, spans, block_text, *, forbid_leading_space, user_deferred_decision):
-    """统一区分原值、目标值、禁止写入值、举例、元引用、待选多选项与缺失文案。"""
+    """统一区分原值、目标值、禁止写入值、举例、元引用、条件比较值、待选多选项与缺失文案。"""
     # 1. 若用户明确表示尚未选好/等我决定，且无独立定稿段落，直接判为未决选择歧义
-    #    同时扫描所有由“或/还是/或者”直接相连的字面量对（位于引号外）
+    #    同时扫描所有由“或/还是/或者”直接相连的字面量对（位于引号外，排除已归入条件比较值的片段）
     choice_indices = set()
     for idx in range(len(spans) - 1):
+        if spans[idx].role == "condition_value" or spans[idx + 1].role == "condition_value":
+            continue
         between = text[spans[idx].end : spans[idx + 1].start]
         if _CHOICE_CONNECTOR_BETWEEN_SPANS_RE.match(between):
             # 排除明确属于禁止项的列举（例如“不要写成‘A’或‘B’”）
@@ -496,7 +957,7 @@ def _classify_spans_and_extract_target(text, stripped_text, spans, block_text, *
     if user_deferred_decision:
         return TargetTextSpec(
             status="AMBIGUOUS_OPTIONS",
-            options=tuple(sp.inner for sp in spans if sp.kind in ("quote", "fence")),
+            options=tuple(sp.inner for sp in spans if sp.kind in ("quote", "fence") and sp.role != "condition_value"),
             extraction_method="user_deferred_decision",
             detail="user_reserved_choice_decision",
         )
@@ -512,6 +973,8 @@ def _classify_spans_and_extract_target(text, stripped_text, spans, block_text, *
 
     # 3. 为每个界定符片段按左右邻近句法打标语义角色
     for idx, sp in enumerate(spans):
+        if sp.role != "unclassified":
+            continue
         left_ctx = text[max(0, sp.start - 26) : sp.start]
         right_ctx = text[sp.end : min(len(text), sp.end + 20)]
 
@@ -544,15 +1007,24 @@ def _classify_spans_and_extract_target(text, stripped_text, spans, block_text, *
             sp.role = "old_value"
             continue
 
-        # 3f. 条件判断中的比较值（如“如果当前说明为‘旧值’”，且右侧并非赋值）
+        # 3f. 条件判断中的比较值（兜底识别，避开“改为/替换为/填为”等目标赋值动词）
         clause_start = max(
             text.rfind("\n", 0, sp.start),
             text.rfind("。", 0, sp.start),
             text.rfind("，", 0, sp.start),
             text.rfind(",", 0, sp.start),
+            text.rfind("；", 0, sp.start),
+            text.rfind(";", 0, sp.start),
+            text.rfind("（", 0, sp.start),
+            text.rfind("(", 0, sp.start),
         ) + 1
         cur_clause_prefix = text[clause_start : sp.start].strip()
-        if _CONDITIONAL_PREFIX_RE.search(cur_clause_prefix) and _CONDITION_LEFT_RE.search(left_ctx):
+        if (
+            _CONDITIONAL_PREFIX_RE.search(cur_clause_prefix)
+            and _CONDITION_LEFT_RE.search(left_ctx)
+            and not _TARGET_ASSIGN_LEFT_RE.search(left_ctx)
+            and not re.search(r"(?:时才|才|就|则).{0,16}$", cur_clause_prefix)
+        ):
             sp.role = "condition_value"
             continue
 
@@ -728,9 +1200,11 @@ def _detect_pause_cancel_or_contradiction(stripped_text):
     has_prohibit_plan = False
     has_pause_or_cancel = False
     has_prohibit_touch = False
-    has_no_change_desc = False
+    no_change_desc_refs = []
+    has_generic_no_change_desc = False
     has_wait_confirm = bool(_WAIT_FOR_CONFIRM_EXEC_RE.search(stripped_text))
     has_affirmative_plan = False
+    edit_desc_refs = []
     has_affirmative_desc_edit = False
 
     for clause in clauses:
@@ -745,16 +1219,24 @@ def _detect_pause_cancel_or_contradiction(stripped_text):
             has_pause_or_cancel = True
         if _USER_PROHIBIT_TOUCH_RE.search(clause):
             has_prohibit_touch = True
-        if _NO_CHANGE_CONFLICT_RE.search(clause):
-            has_no_change_desc = True
+        if _NO_CHANGE_CONFLICT_RE.search(clause) and not _DESIGNATOR_EXCEPTION_SPAN_RE.search(clause):
+            refs_in_no_change = [ref.casefold() for _, _, ref in _find_refs_in_text(clause)]
+            if refs_in_no_change:
+                no_change_desc_refs.extend(refs_in_no_change)
+            else:
+                has_generic_no_change_desc = True
         if _AFFIRMATIVE_PLAN_IMPERATIVE_RE.search(clause):
             has_affirmative_plan = True
         if _CONCRETE_EDIT_DIRECTIVE_RE.search(clause) and not _NEGATED_SCOPE_PREFIX_RE.search(clause[:10]):
             has_affirmative_desc_edit = True
+            edit_desc_refs.extend(ref.casefold() for _, _, ref in _find_refs_in_text(clause))
 
     if has_prohibit_plan and (has_affirmative_plan or (_CONTRAST_CONJUNCTION_RE.search(stripped_text) and has_affirmative_desc_edit)):
         return "contradiction", "prohibit_plan_conflicts_with_plan_request"
-    if has_no_change_desc and has_affirmative_desc_edit:
+    # 仅当无位号泛指“不要修改说明”或同一位号既要求改说明又要求保持说明不变时，才视为自相矛盾；
+    # 不同位号（如“只改 <位号A> 的说明，不要修改 <位号B> 的说明”）属于合法的对象保护约束。
+    same_ref_conflict = bool(set(no_change_desc_refs) & set(edit_desc_refs))
+    if (has_generic_no_change_desc or same_ref_conflict) and has_affirmative_desc_edit:
         return "contradiction", "keep_description_unchanged_conflicts_with_edit"
     if has_pause_or_cancel or has_prohibit_plan:
         return "pause", "user_explicitly_paused_or_prohibited_planning"
@@ -806,19 +1288,23 @@ def _detect_requested_edit_style(stripped_text):
     has_initial_fill = bool(_EXPLICIT_INITIAL_FILL_RE.search(stripped_text))
 
     for clause in _split_clauses(stripped_text):
+        effective_clause = clause
         if _CONDITIONAL_PREFIX_RE.search(clause):
-            # 条件句中如“如果为空请首次填写”已在 has_initial_fill 体现；不要把“如果非空不要覆盖”当替换
-            continue
-        if re.search(r"(?:不要保留原|不保留原)", clause):
+            # 条件句若带有后置执行动作（例如“仅当现有说明为...时才把说明替换为...”），仅检查后置动作部分
+            tail_match = _COND_ACTION_TAIL_RE.search(clause)
+            if not tail_match or _COND_STOP_BRANCH_RE.search(tail_match.group(1)):
+                continue
+            effective_clause = tail_match.group(1)
+        if re.search(r"(?:不要保留原|不保留原)", effective_clause):
             has_strong_replace = True
             continue
-        if _NEGATED_SCOPE_PREFIX_RE.search(clause[:10]):
+        if _NEGATED_SCOPE_PREFIX_RE.search(effective_clause[:10]):
             continue
-        if _EXPLICIT_REPLACE_STRONG_RE.search(clause):
+        if _EXPLICIT_REPLACE_STRONG_RE.search(effective_clause):
             has_strong_replace = True
-        if _EXPLICIT_APPEND_STYLE_RE.search(clause):
+        if _EXPLICIT_APPEND_STYLE_RE.search(effective_clause):
             has_append = True
-        if _EXPLICIT_REPLACE_SOFT_RE.search(clause):
+        if _EXPLICIT_REPLACE_SOFT_RE.search(effective_clause):
             has_soft_replace = True
 
     if has_strong_replace:
@@ -832,13 +1318,251 @@ def _detect_requested_edit_style(stripped_text):
     return "unspecified"
 
 
-def parse_user_requirement(user_task):
-    """阶段一：一次性结构化提取用户原始需求的约束、意图、条件与目标文字规格。"""
+def analyze_designator_roles(requirement, project_designators):
+    """区分用户指令中的修改对象、受保护对象、只读查询对象、条件主语与仅出现在引用正文中的位号。"""
+    req = requirement if isinstance(requirement, UserRequirement) else parse_user_requirement(requirement)
+    known = [str(ref).strip() for ref in (project_designators or []) if isinstance(ref, str) and str(ref).strip()]
+    if not known:
+        return DesignatorScope()
+
+    instruction_text = req.instruction_text or _build_stripped_text(
+        req.raw_text,
+        req.spans,
+        req.block_range,
+        meta_only_designator=True,
+    )
+
+    raw_refs = {ref for _, _, ref in _find_refs_in_text(req.raw_text, known)}
+    instr_refs = {ref for _, _, ref in _find_refs_in_text(instruction_text, known)}
+    quoted_only = tuple(sorted(raw_refs - instr_refs))
+
+    if not instr_refs:
+        return DesignatorScope(
+            quoted_only_designators=quoted_only,
+            all_instruction_designators=(),
+        )
+
+    editable_set = set()
+    protected_set = set()
+    query_set = set()
+    condition_set = set()
+    reference_set = set()
+
+    # 将括号、标点及无逗号连接的“保护/仅修改”复合子句拆开，按局部语境识别各器件角色
+    top_segments = [seg.strip() for seg in _COND_SEGMENT_SPLIT_RE.split(instruction_text) if seg and seg.strip()]
+    sub_clauses = []
+    for seg in top_segments:
+        parts = [p.strip() for p in _DESIGNATOR_SUBSPLIT_RE.split(seg) if p and p.strip()]
+        sub_clauses.extend(parts or [seg])
+
+    for sub in sub_clauses:
+        ref_hits = _find_refs_in_text(sub, known)
+        if not ref_hits:
+            continue
+
+        # 识别“除了 <位号> 以外”例外区段，避免把受豁免的修改对象误标为受保护对象
+        exception_ranges = [m.span() for m in _DESIGNATOR_EXCEPTION_SPAN_RE.finditer(sub)]
+        sub_without_exc = _DESIGNATOR_EXCEPTION_SPAN_RE.sub(" ", sub)
+        has_protect_cue = bool(_PROTECT_STRONG_RE.search(sub_without_exc))
+        # “保留 <位号> 原来的说明”是追加保留原文语境，不构成禁止修改该器件
+        if _PRESERVE_ORIG_FOR_APPEND_RE.search(sub_without_exc) and not re.search(
+            r"(?:不变|原样|不动|不要|不得|禁止|严禁|请勿|切勿|勿改|不改|保护|锁定)", sub_without_exc
+        ):
+            has_protect_cue = False
+
+        # “不要修改 <位号> 的阻值和封装”仅保护非 Description 硬件属性，不阻止修改其说明字段
+        protects_only_non_desc = bool(
+            has_protect_cue and _NON_DESC_FIELD_ONLY_RE.search(sub_without_exc) and not _DESCRIPTION_NOUN_RE.search(sub_without_exc)
+        )
+
+        # 检查是否带条件前缀（如“仅当 <位号> 的现有说明为...时才追加...”）
+        is_cond = bool(_ANY_COND_START_RE.search(sub))
+        cond_tail = ""
+        if is_cond:
+            tm = _COND_ACTION_TAIL_RE.search(sub)
+            if tm:
+                cond_tail = tm.group(1)
+        has_edit_cue = bool(
+            (not has_protect_cue)
+            and (
+                (_EDIT_DIRECTIVE_FOR_REF_RE.search(cond_tail) if is_cond and cond_tail else False)
+                or (not is_cond and _EDIT_DIRECTIVE_FOR_REF_RE.search(sub))
+                or _PRESERVE_ORIG_FOR_APPEND_RE.search(sub)
+            )
+            and not _COND_STOP_BRANCH_RE.search(cond_tail)
+        )
+        has_query_cue = bool(_QUERY_DIRECTIVE_FOR_REF_RE.search(sub))
+        has_ref_cue = bool(_REFERENCE_ONLY_FOR_REF_RE.search(sub))
+
+        for start, end, ref in ref_hits:
+            in_exception = any(es <= start and end <= ee for es, ee in exception_ranges)
+            if in_exception:
+                # 位于“除了 <位号> 以外”中的位号属于保护例外的候选目标，不标为受保护
+                continue
+            if has_protect_cue:
+                if not protects_only_non_desc:
+                    protected_set.add(ref)
+                continue
+            if is_cond:
+                condition_set.add(ref)
+                if has_edit_cue:
+                    editable_set.add(ref)
+                continue
+            if has_edit_cue:
+                editable_set.add(ref)
+                continue
+            if has_query_cue:
+                query_set.add(ref)
+                continue
+            if has_ref_cue:
+                reference_set.add(ref)
+                continue
+
+    # 若指令明确存在编辑动作，但编辑子句本身省略了位号（例如“如果 <位号> 的说明为空，请填写...”或“请检查 <位号>，在末尾追加...”），
+    # 仅在非保护位号集合中继承未受保护的查询/条件/中性提及位号，严禁继承受保护位号或纯参考对比位号。
+    if not editable_set and not req.readonly_query_only:
+        candidate_fallback = (
+            (condition_set - protected_set)
+            or (query_set - protected_set)
+            or (instr_refs - protected_set - reference_set)
+        )
+        if len(candidate_fallback) == 1:
+            editable_set.update(candidate_fallback)
+
+    conflicting = tuple(sorted(editable_set & protected_set))
+    return DesignatorScope(
+        editable_designators=tuple(sorted(editable_set)),
+        protected_designators=tuple(sorted(protected_set)),
+        query_designators=tuple(sorted(query_set)),
+        condition_designators=tuple(sorted(condition_set)),
+        reference_designators=tuple(sorted(reference_set)),
+        quoted_only_designators=quoted_only,
+        conflicting_designators=conflicting,
+        all_instruction_designators=tuple(sorted(instr_refs)),
+    )
+
+
+def evaluate_designator_access(requirement, requested_designator, project_designators):
+    """统一评估某器件位号是否允许「只读查询」与「生成修改计划」。"""
+    req = requirement if isinstance(requirement, UserRequirement) else parse_user_requirement(requirement, project_designators=project_designators)
+    scope = analyze_designator_roles(req, project_designators) if project_designators else req.designator_scope
+
+    if not isinstance(requested_designator, str) or not requested_designator.strip():
+        return {
+            "allowed_for_query": True,
+            "allowed_for_edit": True,
+            "reason": None,
+            "message": None,
+            "editable_designators": list(scope.editable_designators),
+            "protected_designators": list(scope.protected_designators),
+            "quoted_only_designators": list(scope.quoted_only_designators),
+            "scope": scope,
+        }
+
+    req_ref = requested_designator.strip()
+    req_cf = req_ref.casefold()
+    editable = list(scope.editable_designators)
+    protected = list(scope.protected_designators)
+    query_refs = list(scope.query_designators)
+    quoted_only = list(scope.quoted_only_designators)
+    all_instr = list(scope.all_instruction_designators)
+
+    in_editable = any(r.casefold() == req_cf for r in editable)
+    in_protected = any(r.casefold() == req_cf for r in protected)
+    in_query = any(r.casefold() == req_cf for r in query_refs)
+    in_quoted_only = any(r.casefold() == req_cf for r in quoted_only)
+    in_all_instr = any(r.casefold() == req_cf for r in all_instr)
+
+    # 1) 先判定修改计划权限（始终严格保护受保护器件、正文引用位号与未指定器件）
+    allowed_for_edit = True
+    edit_reason = None
+    edit_msg = None
+
+    if scope.conflicting_designators and any(r.casefold() == req_cf for r in scope.conflicting_designators):
+        allowed_for_edit = False
+        edit_reason = "conflicting_designator_constraint"
+        edit_msg = (
+            f"任务中同时要求修改器件 {req_ref} 又要求保持 {req_ref} 不变，约束互相矛盾；"
+            "已安全停止，未生成修改计划，也未修改工程。"
+        )
+    elif in_protected:
+        allowed_for_edit = False
+        edit_reason = "protected_designator_selected"
+        target_hint = f"用户任务明确指向修改器件 {', '.join(editable)}，" if editable else ""
+        edit_msg = (
+            f"{target_hint}器件 {req_ref} 已被用户明确列为受保护对象（保持不变/禁止修改），"
+            f"禁止为受保护器件 {req_ref} 生成修改计划；已拦截，当前未修改工程。"
+        )
+    elif editable and not in_editable:
+        allowed_for_edit = False
+        edit_reason = "quoted_only_designator_selected" if in_quoted_only else "non_target_designator_selected"
+        extra = "（该位号仅出现在说明正文或引用内容中，不具备修改权限）" if in_quoted_only else ""
+        edit_msg = (
+            f"用户任务明确指向修改器件 {', '.join(editable)}，但模型选择了非目标器件 {req_ref}{extra}，"
+            "已阻止错误目标规划；当前未生成修改计划，也未修改工程。"
+        )
+    elif not editable and all_instr and not in_all_instr:
+        allowed_for_edit = False
+        edit_reason = "quoted_only_designator_selected" if in_quoted_only else "unmentioned_designator_selected"
+        edit_msg = (
+            f"用户任务明确指向器件 {', '.join(all_instr)}，但模型请求了未指定的器件 {req_ref}，"
+            "已阻止错误目标规划；当前未生成修改计划，也未修改工程。"
+        )
+
+    # 2) 再判定 find_component 只读查询权限：允许必要的只读查询（纯只读任务或显式查询对象），
+    #    但对编辑任务中未要求查询的受保护/错目标位号在查询入口即刻拦截。
+    if req.readonly_query_only:
+        allowed_query_set = query_refs or all_instr
+        if allowed_query_set and not any(r.casefold() == req_cf for r in allowed_query_set):
+            allowed_for_query = False
+            query_reason = "readonly_unmentioned_designator"
+            query_msg = (
+                f"用户只读查询指向器件 {', '.join(allowed_query_set)}，但模型请求查找了未指定的器件 {req_ref}，已阻止错误查询。"
+            )
+        else:
+            allowed_for_query = True
+            query_reason = None
+            query_msg = None
+    else:
+        if in_query or (scope.conflicting_designators and any(r.casefold() == req_cf for r in scope.conflicting_designators)):
+            allowed_for_query = True
+            query_reason = None
+            query_msg = None
+        else:
+            allowed_for_query = allowed_for_edit
+            query_reason = edit_reason
+            query_msg = edit_msg
+
+    return {
+        "allowed_for_query": allowed_for_query,
+        "allowed_for_edit": allowed_for_edit,
+        "reason": edit_reason if not allowed_for_edit else query_reason,
+        "query_reason": query_reason,
+        "message": query_msg if not allowed_for_query else edit_msg,
+        "edit_message": edit_msg,
+        "editable_designators": editable,
+        "protected_designators": protected,
+        "quoted_only_designators": quoted_only,
+        "scope": scope,
+    }
+
+
+def parse_user_requirement(user_task, *, project_designators=None):
+    """阶段一：一次性结构化提取用户原始需求的约束、意图、条件、器件角色与目标文字规格。"""
     raw_text = (user_task or "").strip()
     block_text, block_start, block_end = _extract_standalone_block(raw_text)
     block_range = (block_start, block_end) if block_text is not None else None
     masked_ranges = (block_range,) if block_range is not None else ()
     spans = _extract_literal_spans(raw_text, masked_ranges=masked_ranges)
+
+    # 先构建占位文本并提取前提条件（会先将用于条件比较的字面量打标为 condition_value）
+    placeholder_text = _build_placeholder_text(raw_text, spans, block_range)
+    precondition_spec = _extract_precondition(
+        raw_text,
+        placeholder_text,
+        spans,
+        project_designators=project_designators,
+    )
 
     # 护栏匹配统一作用于“已屏蔽目标文字内容”的文本，避免目标文本内的“不要修改/确认/封装”误触发护栏
     stripped_text = _build_stripped_text(raw_text, spans, block_range, keep_short_designator=True)
@@ -854,28 +1578,36 @@ def parse_user_requirement(user_task):
         user_deferred_decision=user_deferred_decision,
     )
 
-    pause_kind, pause_detail = _detect_pause_cancel_or_contradiction(stripped_text)
-    out_of_scope, scope_detail = _detect_out_of_scope_hardware_edit(stripped_text)
+    # 仅在明确标注为 meta_ref（如“器件‘<位号>’”）时保留引号内位号；说明正文/条件/禁止/举例引号内的位号一律屏蔽
+    instruction_text = _build_stripped_text(raw_text, spans, block_range, meta_only_designator=True)
+
+    pause_kind, pause_detail = _detect_pause_cancel_or_contradiction(instruction_text)
+    out_of_scope, scope_detail = _detect_out_of_scope_hardware_edit(instruction_text)
     chat_approval, approval_detail = _detect_chat_approval_without_spec(
-        stripped_text,
+        instruction_text,
         has_target_text=(target_spec.status == "EXACT"),
     )
-    readonly_only = _detect_readonly_query_only(stripped_text)
+    readonly_only = _detect_readonly_query_only(instruction_text)
 
-    precondition = None
-    if _COND_REQUIRE_EMPTY_RE.search(stripped_text):
-        precondition = "require_empty"
-    elif _COND_REQUIRE_NONEMPTY_RE.search(stripped_text):
-        precondition = "require_nonempty"
+    # 若未提取到更精确前提，保留原有空值/非空兜底
+    if precondition_spec.kind == "none":
+        if _COND_REQUIRE_EMPTY_RE.search(instruction_text):
+            precondition_spec = PreconditionSpec(kind="require_empty", expected_value="", detail="fallback_require_empty")
+        elif _COND_REQUIRE_NONEMPTY_RE.search(instruction_text):
+            precondition_spec = PreconditionSpec(kind="require_nonempty", detail="fallback_require_nonempty")
 
-    requested_style = _detect_requested_edit_style(stripped_text)
-    has_vague = bool(_VAGUE_MODIFIER_RE.search(stripped_text))
+    precondition_compat = None if precondition_spec.kind == "none" else precondition_spec.kind
+    requested_style = _detect_requested_edit_style(instruction_text)
+    has_vague = bool(_VAGUE_MODIFIER_RE.search(instruction_text))
 
-    return UserRequirement(
+    req = UserRequirement(
         raw_text=raw_text,
         stripped_text=stripped_text,
+        instruction_text=instruction_text,
+        placeholder_text=placeholder_text,
         spans=spans,
         block_text=block_text,
+        block_range=block_range,
         pause_or_cancel=(pause_kind == "pause"),
         pause_detail=pause_detail if pause_kind == "pause" else None,
         contradiction=(pause_kind == "contradiction"),
@@ -885,24 +1617,243 @@ def parse_user_requirement(user_task):
         chat_approval_only=chat_approval,
         chat_approval_detail=approval_detail,
         readonly_query_only=readonly_only,
-        precondition=precondition,
+        precondition=precondition_compat,
+        precondition_spec=precondition_spec,
         requested_edit_style=requested_style,
         has_vague_modifier=has_vague,
         user_deferred_decision=user_deferred_decision,
         forbid_leading_space=forbid_leading_space,
         target_text_spec=target_spec,
     )
+    if project_designators:
+        req.designator_scope = analyze_designator_roles(req, project_designators)
+        if req.designator_scope.conflicting_designators:
+            req.contradiction = True
+            req.contradiction_detail = f"designator_both_editable_and_protected:{','.join(req.designator_scope.conflicting_designators)}"
+    return req
 
 
-def assess_planning_readiness(req, *, edit_mode="append", current_value=None, designator=None):
-    """阶段二：结合已提取需求、当前操作模式与真实工程原值，统一判定是否具备规划与自动纠正条件。
+def _format_value_for_display(val):
+    if val == "":
+        return '""（空字符串）'
+    if val is None:
+        return "（未提供）"
+    return f"「{val}」"
+
+
+def _evaluate_precondition(pre, *, current_value=None, designator=None):
+    """用工程实际读回值严格核对用户前提条件，不等时返回期望值、实际值与停止原因。"""
+    if pre is None or pre.kind == "none":
+        return None
+
+    # 1) 无法可靠理解或单器件范围无法核验的条件 -> 请求澄清
+    if pre.kind == "unverifiable":
+        detail_hint_map = {
+            "non_description_precondition_field": "前提条件涉及 Description 以外的硬件属性或规则状态，当前单步只读说明核对无法可靠验证该前提",
+            "multi_component_precondition": "前提条件同时涉及多个器件，当前单器件修改流程无法可靠联合验证",
+            "compound_or_multi_value_condition": "前提条件包含多个候选值或复合逻辑，当前无法可靠按单一精确条件自动判定",
+            "unsupported_condition_operator": "前提条件使用了当前不支持自动核验的比较方式",
+            "multiple_distinct_or_conflicting_preconditions": "任务中包含多条不同或冲突的前提条件，当前无法可靠合并判定",
+            "unquoted_or_ambiguous_precondition": "前提条件未用引号等界定符明确指定可精确比对的说明文字，或包含主观判断条件",
+        }
+        reason_desc = detail_hint_map.get(pre.detail, "当前前提条件表述不够明确，无法可靠自动核验")
+        return {
+            "ready": False,
+            "blocked": True,
+            "hard_block_proposal": True,
+            "status": STATUS_NEEDS_CLARIFICATION,
+            "stop_reason": STOP_REASON_UNVERIFIABLE_CONDITION,
+            "detail": pre.detail or "unverifiable_precondition",
+            "message": (
+                f"{reason_desc}；请使用引号明确写清期望的现有 Description 说明文字，或拆分为明确条件后重试。"
+                "当前未生成修改计划，也未修改工程。"
+            ),
+            "condition_check": {
+                "operator": pre.kind,
+                "expected_value": pre.expected_value,
+                "actual_value": current_value,
+                "designator": designator,
+                "subject_designator": pre.subject_designator,
+                "matched": None,
+                "detail": pre.detail,
+            },
+        }
+
+    # 2) 跨器件前提条件检查（例如条件针对 <位号A>，但正在修改 <位号B>）
+    if pre.subject_designator and designator and pre.subject_designator.casefold() != designator.casefold():
+        return {
+            "ready": False,
+            "blocked": True,
+            "hard_block_proposal": True,
+            "status": STATUS_NEEDS_CLARIFICATION,
+            "stop_reason": STOP_REASON_UNVERIFIABLE_CONDITION,
+            "detail": "cross_component_precondition_subject",
+            "message": (
+                f"前提条件指向器件 {pre.subject_designator}，但当前读取与规划对象为器件 {designator}；"
+                "现阶段单器件流程仅支持核对目标器件自身的说明前提，请澄清需求后重试。当前未生成计划，也未修改工程。"
+            ),
+            "condition_check": {
+                "operator": pre.kind,
+                "expected_value": pre.expected_value,
+                "actual_value": current_value,
+                "designator": designator,
+                "subject_designator": pre.subject_designator,
+                "matched": None,
+                "detail": "cross_component_precondition_subject",
+            },
+        }
+
+    if current_value is None:
+        return None
+
+    actual_disp = _format_value_for_display(current_value)
+    expected_disp = _format_value_for_display(pre.expected_value)
+    ref_hint = f"器件 {designator} 的" if designator else ""
+
+    if pre.kind == "require_empty" and current_value != "":
+        return {
+            "ready": False,
+            "blocked": True,
+            "hard_block_proposal": True,
+            "status": STATUS_CONDITION_NOT_MET,
+            "stop_reason": STOP_REASON_USER_CONDITION_NOT_MET,
+            "detail": "condition_requires_empty_description_but_current_is_nonempty",
+            "message": (
+                f"前提条件未满足（停止原因：{STOP_REASON_USER_CONDITION_NOT_MET}）："
+                f"期望{ref_hint}现有说明为 \"\"（空字符串），但工程实际读回值为 {actual_disp}。"
+                "已安全停止，未生成修改计划，未覆盖原值，也未修改工程。"
+            ),
+            "condition_check": {
+                "operator": "require_empty",
+                "expected_value": "",
+                "actual_value": current_value,
+                "designator": designator,
+                "matched": False,
+            },
+        }
+
+    if pre.kind == "require_nonempty" and current_value == "":
+        return {
+            "ready": False,
+            "blocked": True,
+            "hard_block_proposal": True,
+            "status": STATUS_CONDITION_NOT_MET,
+            "stop_reason": STOP_REASON_USER_CONDITION_NOT_MET,
+            "detail": "condition_requires_nonempty_description_but_current_is_empty",
+            "message": (
+                f"前提条件未满足（停止原因：{STOP_REASON_USER_CONDITION_NOT_MET}）："
+                f"期望{ref_hint}现有说明非空，但工程实际读回值为 \"\"（空字符串）。"
+                "已安全停止，未生成修改计划，也未修改工程。"
+            ),
+            "condition_check": {
+                "operator": "require_nonempty",
+                "expected_value": "<非空字符串>",
+                "actual_value": current_value,
+                "designator": designator,
+                "matched": False,
+            },
+        }
+
+    if pre.kind == "require_equals" and current_value != pre.expected_value:
+        return {
+            "ready": False,
+            "blocked": True,
+            "hard_block_proposal": True,
+            "status": STATUS_CONDITION_NOT_MET,
+            "stop_reason": STOP_REASON_USER_CONDITION_NOT_MET,
+            "detail": "condition_requires_exact_old_value_mismatch",
+            "message": (
+                f"前提条件未满足（停止原因：{STOP_REASON_USER_CONDITION_NOT_MET}）："
+                f"期望{ref_hint}现有说明等于 {expected_disp}，但工程实际读回值为 {actual_disp}。"
+                "已安全停止，未生成修改计划，也未修改工程。"
+            ),
+            "condition_check": {
+                "operator": "require_equals",
+                "expected_value": pre.expected_value,
+                "actual_value": current_value,
+                "designator": designator,
+                "matched": False,
+            },
+        }
+
+    if pre.kind == "require_not_equals" and current_value == pre.expected_value:
+        return {
+            "ready": False,
+            "blocked": True,
+            "hard_block_proposal": True,
+            "status": STATUS_CONDITION_NOT_MET,
+            "stop_reason": STOP_REASON_USER_CONDITION_NOT_MET,
+            "detail": "condition_requires_not_equals_old_value_matched",
+            "message": (
+                f"前提条件未满足（停止原因：{STOP_REASON_USER_CONDITION_NOT_MET}）："
+                f"期望{ref_hint}现有说明不等于 {expected_disp}，但工程实际读回值为 {actual_disp}。"
+                "已安全停止，未生成修改计划，也未修改工程。"
+            ),
+            "condition_check": {
+                "operator": "require_not_equals",
+                "expected_value": f"不等于 {expected_disp}",
+                "actual_value": current_value,
+                "designator": designator,
+                "matched": False,
+            },
+        }
+
+    if pre.kind == "require_contains" and (pre.expected_value is None or pre.expected_value not in current_value):
+        return {
+            "ready": False,
+            "blocked": True,
+            "hard_block_proposal": True,
+            "status": STATUS_CONDITION_NOT_MET,
+            "stop_reason": STOP_REASON_USER_CONDITION_NOT_MET,
+            "detail": "condition_requires_contains_old_value_missing",
+            "message": (
+                f"前提条件未满足（停止原因：{STOP_REASON_USER_CONDITION_NOT_MET}）："
+                f"期望{ref_hint}现有说明包含 {expected_disp}，但工程实际读回值为 {actual_disp}。"
+                "已安全停止，未生成修改计划，也未修改工程。"
+            ),
+            "condition_check": {
+                "operator": "require_contains",
+                "expected_value": f"包含 {expected_disp}",
+                "actual_value": current_value,
+                "designator": designator,
+                "matched": False,
+            },
+        }
+
+    if pre.kind == "require_not_contains" and (pre.expected_value is not None and pre.expected_value in current_value):
+        return {
+            "ready": False,
+            "blocked": True,
+            "hard_block_proposal": True,
+            "status": STATUS_CONDITION_NOT_MET,
+            "stop_reason": STOP_REASON_USER_CONDITION_NOT_MET,
+            "detail": "condition_requires_not_contains_old_value_present",
+            "message": (
+                f"前提条件未满足（停止原因：{STOP_REASON_USER_CONDITION_NOT_MET}）："
+                f"期望{ref_hint}现有说明不包含 {expected_disp}，但工程实际读回值为 {actual_disp}。"
+                "已安全停止，未生成修改计划，也未修改工程。"
+            ),
+            "condition_check": {
+                "operator": "require_not_contains",
+                "expected_value": f"不包含 {expected_disp}",
+                "actual_value": current_value,
+                "designator": designator,
+                "matched": False,
+            },
+        }
+
+    return None
+
+
+def assess_planning_readiness(req, *, edit_mode="append", current_value=None, designator=None, project_designators=None):
+    """阶段二：结合已提取需求、器件角色、当前操作模式与真实工程原值，统一判定是否具备规划与自动纠正条件。
 
     凡返回 `ready=False` 的阻断条件，对自动纠正、直接工具提议和纠正后工具提议均具有一致阻断效力。
     """
     if isinstance(req, str):
-        req = parse_user_requirement(req)
+        req = parse_user_requirement(req, project_designators=project_designators)
 
-    # 1. 约束矛盾
+    # 1. 约束矛盾（含同一器件同时被要求修改与保持不变）
     if req.contradiction:
         return {
             "ready": False,
@@ -962,28 +1913,56 @@ def assess_planning_readiness(req, *, edit_mode="append", current_value=None, de
             "message": default_stop_summary(STOP_REASON_READONLY_QUERY_ONLY),
         }
 
-    # 6. 工程前提条件未满足（依赖真实读取到的 current_value）
-    if current_value is not None:
-        if req.precondition == "require_empty" and current_value != "":
+    # 5b. 器件角色与单器件修改范围校验（防止将受保护器件、引用位号或非目标器件带入正式计划）
+    if project_designators:
+        scope = analyze_designator_roles(req, project_designators)
+        if scope.conflicting_designators:
             return {
                 "ready": False,
                 "blocked": True,
                 "hard_block_proposal": True,
-                "status": STATUS_CONDITION_NOT_MET,
-                "stop_reason": STOP_REASON_USER_CONDITION_NOT_MET,
-                "detail": "condition_requires_empty_description_but_current_is_nonempty",
-                "message": default_stop_summary(STOP_REASON_USER_CONDITION_NOT_MET),
+                "status": STATUS_NEEDS_CLARIFICATION,
+                "stop_reason": STOP_REASON_CONTRADICTORY_CONSTRAINTS,
+                "detail": f"designator_both_editable_and_protected:{','.join(scope.conflicting_designators)}",
+                "message": (
+                    f"任务中对器件 {', '.join(scope.conflicting_designators)} 同时提出了修改与保持不变的矛盾要求；"
+                    "已安全停止，未生成修改计划，也未修改工程。"
+                ),
             }
-        if req.precondition == "require_nonempty" and current_value == "":
+        if len(scope.editable_designators) > 1:
             return {
                 "ready": False,
                 "blocked": True,
                 "hard_block_proposal": True,
-                "status": STATUS_CONDITION_NOT_MET,
-                "stop_reason": STOP_REASON_USER_CONDITION_NOT_MET,
-                "detail": "condition_requires_nonempty_description_but_current_is_empty",
-                "message": default_stop_summary(STOP_REASON_USER_CONDITION_NOT_MET),
+                "status": STATUS_OUT_OF_SCOPE,
+                "stop_reason": STOP_REASON_UNSUPPORTED_HARDWARE_TASK,
+                "detail": f"multiple_editable_designators:{','.join(scope.editable_designators)}",
+                "message": (
+                    f"任务同时要求修改多个器件（{', '.join(scope.editable_designators)}），"
+                    "当前仅支持单板单页原理图单个器件的 Description 说明修改；请一次指定一个目标器件，当前未修改工程。"
+                ),
             }
+        if designator:
+            access = evaluate_designator_access(req, designator, project_designators)
+            if not access["allowed_for_edit"]:
+                return {
+                    "ready": False,
+                    "blocked": True,
+                    "hard_block_proposal": True,
+                    "status": STATUS_PLAN_NOT_GENERATED,
+                    "stop_reason": STOP_REASON_TARGET_DESIGNATOR_MISMATCH,
+                    "detail": access["reason"] or "target_designator_not_editable",
+                    "message": access["edit_message"] or default_stop_summary(STOP_REASON_TARGET_DESIGNATOR_MISMATCH),
+                }
+
+    # 6. 工程前提条件校验（包含不可靠条件澄清、跨器件前提澄清，以及依赖真实 current_value 的精确旧值/空值比对）
+    pre_result = _evaluate_precondition(
+        req.precondition_spec,
+        current_value=current_value,
+        designator=designator,
+    )
+    if pre_result is not None:
+        return pre_result
 
     # 7a. P1：显式强替换要求与追加模式冲突（空白首次填写按真实原值放行）
     if edit_mode == "append" and req.requested_edit_style == "replace_strong" and (current_value is None or current_value != ""):
@@ -1071,10 +2050,16 @@ def assess_planning_readiness(req, *, edit_mode="append", current_value=None, de
     }
 
 
-def analyze_user_task_guards(user_task, *, current_value=None, edit_mode="append"):
-    """兼容接口：返回用户任务在给定模式与原值下的护栏判定结果。"""
-    req = parse_user_requirement(user_task)
-    return assess_planning_readiness(req, edit_mode=edit_mode, current_value=current_value)
+def analyze_user_task_guards(user_task, *, current_value=None, edit_mode="append", designator=None, project_designators=None):
+    """兼容接口：返回用户任务在给定模式、器件与原值下的护栏判定结果。"""
+    req = parse_user_requirement(user_task, project_designators=project_designators)
+    return assess_planning_readiness(
+        req,
+        edit_mode=edit_mode,
+        current_value=current_value,
+        designator=designator,
+        project_designators=project_designators,
+    )
 
 
 def detect_false_completion_claim(assistant_content):
@@ -1100,40 +2085,32 @@ def detect_false_completion_claim(assistant_content):
     return False, None
 
 
-def extract_mentioned_project_designators(user_task, project_designators):
-    """从用户原始任务中提取明确提及的、存在于当前工程中的器件位号（排除长引号及正文段内部）。"""
+def extract_mentioned_project_designators(user_task, project_designators, *, editable_only=False):
+    """从用户原始任务中提取存在于当前工程中的器件位号（排除引号正文与独立正文段）。
+
+    当 `editable_only=True` 时仅返回具备修改权限的目标位号（排除明确受保护或仅引用的位号）。
+    """
     if not isinstance(user_task, str) or not user_task.strip() or not project_designators:
         return []
-    known = [str(ref).strip() for ref in project_designators if isinstance(ref, str) and str(ref).strip()]
-    if not known:
-        return []
-
-    def _scan(text):
-        found = []
-        for ref in known:
-            pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(ref)}(?![A-Za-z0-9_])", re.IGNORECASE)
-            if pat.search(text):
-                found.append(ref)
-        return sorted(set(found))
-
-    req = parse_user_requirement(user_task)
-    mentioned = _scan(req.stripped_text)
-    if mentioned:
-        return mentioned
-    return _scan(user_task)
+    req = parse_user_requirement(user_task, project_designators=project_designators)
+    scope = req.designator_scope
+    if editable_only:
+        return list(scope.editable_designators)
+    if scope.editable_designators:
+        return list(scope.editable_designators)
+    if scope.all_instruction_designators:
+        return [ref for ref in scope.all_instruction_designators if ref not in scope.protected_designators]
+    return []
 
 
-def check_target_designator_alignment(user_task, requested_designator, project_designators):
-    """当用户任务明确指定了当前工程内的器件位号时，校验模型请求的位号是否落在明确指定范围内。"""
+def check_target_designator_alignment(user_task, requested_designator, project_designators, *, requirement=None):
+    """校验模型请求的器件位号是否符合用户明确指定的修改/查询范围，防止受保护或引用位号获得修改权限。"""
     if not isinstance(requested_designator, str) or not requested_designator.strip():
         return True, []
-    mentioned = extract_mentioned_project_designators(user_task, project_designators)
-    if not mentioned:
-        return True, []
-    req_cf = requested_designator.strip().casefold()
-    if any(ref.casefold() == req_cf for ref in mentioned):
-        return True, mentioned
-    return False, mentioned
+    req = requirement if isinstance(requirement, UserRequirement) else parse_user_requirement(user_task, project_designators=project_designators)
+    access = evaluate_designator_access(req, requested_designator, project_designators)
+    expected = access["editable_designators"] or list(access["scope"].all_instruction_designators)
+    return bool(access["allowed_for_query"]), expected
 
 
 def build_planning_correction_prompt(edit_mode):
@@ -1157,6 +2134,7 @@ def evaluate_text_only_reply(
     edit_mode,
     current_value=None,
     designator=None,
+    project_designators=None,
     requirement=None,
     correction_count=0,
     max_corrections=1,
@@ -1164,11 +2142,21 @@ def evaluate_text_only_reply(
     queries_verified=False,
 ):
     """阶段三 A：综合评估模型纯文本回复，坚持「需求充分性 & 真实歧义 > 提前确认纠正」优先级。"""
-    req = requirement if isinstance(requirement, UserRequirement) else parse_user_requirement(user_task)
+    req = (
+        requirement
+        if isinstance(requirement, UserRequirement)
+        else parse_user_requirement(user_task, project_designators=project_designators)
+    )
     reply = (assistant_content or "").strip()
-    readiness = assess_planning_readiness(req, edit_mode=edit_mode, current_value=current_value, designator=designator)
+    readiness = assess_planning_readiness(
+        req,
+        edit_mode=edit_mode,
+        current_value=current_value,
+        designator=designator,
+        project_designators=project_designators,
+    )
 
-    # 1. 第一层需求充分性与安全护栏不通过时，任何阶段严禁触发自动纠正（统一覆盖 P1/P2/P3/P4 及暂停/只读/条件/越界）。
+    # 1. 第一层需求充分性与安全护栏不通过时，任何阶段严禁触发自动纠正（统一覆盖对象保护/前提条件/模式冲突/缺文案/歧义及暂停/只读/越界）。
     if not readiness["ready"]:
         return {
             "action": "stop",
@@ -1177,6 +2165,7 @@ def evaluate_text_only_reply(
             "trigger_reason": None,
             "skipped_reason": f"readiness_blocked:{readiness['detail']}",
             "stop_summary": readiness["message"] or default_stop_summary(readiness["stop_reason"]),
+            "condition_check": readiness.get("condition_check"),
         }
 
     # 2. 尚未完成两步只读查询（find_component + get_attribute）时，绝不允许自动纠正。
@@ -1266,18 +2255,29 @@ def validate_proposal_against_requirement(
     edit_mode,
     current_value,
     designator=None,
+    project_designators=None,
     proposed_suffix=None,
     proposed_new_value=None,
 ):
     """阶段三 B：统一校验模型实际提议（直接提议与纠正后提议共用同一入口）。
 
     校验顺序：
-    1. 第一层需求充分性与阻断护栏（模式冲突、暂停、只读、条件未满足、越界、缺目标文字、选项歧义）；
+    1. 第一层需求充分性与阻断护栏（受保护/错目标器件、精确前提条件、模式冲突、暂停、只读、越界、缺目标文字、选项歧义）；
     2. 替换模式下若用户明确要求保留原文并追加，核验模型未删改原文；
     3. 核验模型提议文本与用户明确指定的目标文字逐字一致（禁止静默 strip/大小写折叠/标点替换）。
     """
-    req = requirement if isinstance(requirement, UserRequirement) else parse_user_requirement(requirement)
-    readiness = assess_planning_readiness(req, edit_mode=edit_mode, current_value=current_value, designator=designator)
+    req = (
+        requirement
+        if isinstance(requirement, UserRequirement)
+        else parse_user_requirement(requirement, project_designators=project_designators)
+    )
+    readiness = assess_planning_readiness(
+        req,
+        edit_mode=edit_mode,
+        current_value=current_value,
+        designator=designator,
+        project_designators=project_designators,
+    )
     if not readiness["ready"]:
         return {
             "ok": False,
@@ -1287,6 +2287,7 @@ def validate_proposal_against_requirement(
             "message": readiness["message"] or default_stop_summary(readiness["stop_reason"]),
             "expected_text": None,
             "actual_text": proposed_suffix if edit_mode == "append" else proposed_new_value,
+            "condition_check": readiness.get("condition_check"),
         }
 
     # P1-5：替换模式下，用户明确要求保留原文并追加内容时，模型不得删改原有说明。
@@ -1350,6 +2351,8 @@ def default_stop_summary(stop_reason):
         STOP_REASON_AMBIGUOUS_USER_CHOICE: "当前任务存在尚未确定的候选选项，需要你先明确选择最终写入内容；已暂停规划，未修改工程。",
         STOP_REASON_AMBIGUOUS_TARGET_TEXT: "任务中包含多段引用文字，当前无法可靠确定唯一目标内容；请明确指定最终需要写入的完整文字，当前未修改工程。",
         STOP_REASON_TARGET_TEXT_MISMATCH: "模型提交的文字与用户明确指定的目标内容不一致，已拒绝该提议；本次未生成计划，也未修改工程。",
+        STOP_REASON_TARGET_DESIGNATOR_MISMATCH: "模型选择的目标器件与用户明确指定的修改对象不一致或命中受保护器件，已拦截该提议；本次未生成计划，也未修改工程。",
+        STOP_REASON_UNVERIFIABLE_CONDITION: "当前任务中的前提条件无法可靠自动核验，请用引号明确指定期望的现有 Description 说明文字或简化条件后重试；当前未生成计划，也未修改工程。",
         STOP_REASON_CONTRADICTORY_CONSTRAINTS: "任务要求中存在互相矛盾的约束，已安全停止；请明确唯一意图后重试，当前未修改工程。",
         STOP_REASON_CHAT_APPROVAL_NOT_EXECUTABLE: "普通文本中的确认/批准不构成工程写入授权；请在生成正式计划后通过桌面「确认执行」按钮审批。当前未修改工程。",
         STOP_REASON_READONLY_QUERY_ONLY: "本次任务为只读信息查询，未生成修改计划，也未修改工程。",
