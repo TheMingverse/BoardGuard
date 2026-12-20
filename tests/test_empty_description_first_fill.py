@@ -355,7 +355,7 @@ class EmptyDescriptionFirstFillTests(unittest.TestCase):
                 app = BoardGuardDesktopApp(
                     root,
                     initial_project=str(project / "demo.eprj3"),
-                    initial_task="首次填写 R2 说明",
+                    initial_task=f"请首次填写 R2 说明为“{fill_text}”。",
                     planner_fn=_fake_planner,
                     env={},
                 )

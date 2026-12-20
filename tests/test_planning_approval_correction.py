@@ -43,12 +43,17 @@ from boardguard.workflow.planning_guard import (
     STATUS_PLANNING_PAUSED,
     STATUS_PLAN_NOT_GENERATED,
     STATUS_READONLY_QUERY_COMPLETED,
+    STOP_REASON_AMBIGUOUS_TARGET_TEXT,
+    STOP_REASON_AMBIGUOUS_USER_CHOICE,
     STOP_REASON_CHAT_APPROVAL_NOT_EXECUTABLE,
     STOP_REASON_CLARIFICATION_REQUIRED,
     STOP_REASON_CONTRADICTORY_CONSTRAINTS,
+    STOP_REASON_MISSING_TARGET_TEXT,
+    STOP_REASON_MODE_CONFLICT,
     STOP_REASON_MODEL_NO_PROPOSAL_AFTER_CORRECTION,
     STOP_REASON_PLAN_GENERATED,
     STOP_REASON_READONLY_QUERY_ONLY,
+    STOP_REASON_TARGET_TEXT_MISMATCH,
     STOP_REASON_UNSUPPORTED_HARDWARE_TASK,
     STOP_REASON_USER_CONDITION_NOT_MET,
     STOP_REASON_USER_PAUSED_OR_CANCELLED,
@@ -696,7 +701,7 @@ class PlanningApprovalCorrectionTests(unittest.TestCase):
                     "帮我把 R2 的说明写得专业一点，先给我看方案。",
                     _after_queries_text("R2 当前说明为「第二个电阻说明」，请明确具体要补充的文字内容，我再生成计划。"),
                     STATUS_NEEDS_CLARIFICATION,
-                    STOP_REASON_CLARIFICATION_REQUIRED,
+                    STOP_REASON_MISSING_TARGET_TEXT,
                 ),
                 (
                     "负例4-仅只读查询(文本回答)",
@@ -1582,6 +1587,551 @@ class PlanningApprovalCorrectionTests(unittest.TestCase):
             with self.assertRaises(BoardGuardError) as ctx_mr:
                 run_desktop_planning(project, "改 R2 说明", model_client=FakeModelClient([]), max_rounds=0)
             self.assertEqual(ctx_mr.exception.code, "INVALID_MAX_ROUNDS")
+
+    # ------------------------------------------------------------------
+    # 第一层验收专项回归（P1–P5：模式冲突、缺失目标、真实歧义优先、充分性门槛、精确文本核对与双路径对称）
+    # ------------------------------------------------------------------
+    def test_p1_mode_conflicts_and_valid_modes_across_nonempty_and_blank(self):
+        """12.1 模式与用户需求：整条替换冲突、保留原文被删改、合法追加、合法替换、真实空白首填。"""
+        with TemporaryDirectory(prefix="BoardGuard-P1模式一致性-") as tmp:
+            tmp_dir = Path(tmp)
+            spec = [("C7", "旧滤波说明", "100nF"), ("R9", "", "10k")]
+            project = _create_multi_part_project(tmp_dir / "proj", spec)
+            hashes_before = compute_manifest(project)
+            fake_probe = _make_fake_probe_fn(project, spec)
+
+            with mock.patch("boardguard.workflow.session.resolve_cli", return_value=sys.executable), mock.patch(
+                "boardguard.workflow.session.read_schematic_probe", side_effect=fake_probe
+            ), mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy:
+                # 1) 追加模式下用户明确要求整条替换 -> 直提拦截 MODE_CONFLICT
+                t1 = tmp_dir / "p1_replace_in_append"
+                res1 = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "把 C7 的说明整条替换为“电源去耦 100nF”，不要保留原文。",
+                    edit_mode=EDIT_MODE_APPEND,
+                    model_client=FakeModelClient(
+                        [
+                            _tool_response("a1", "find_component", {"designator": "C7"}),
+                            _tool_response("a2", "get_attribute", {"component_id": "comp-c7-1", "field": "Description"}),
+                            _tool_response("a3", "propose_description_append", {"suffix": "电源去耦 100nF"}),
+                        ]
+                    ),
+                    task_dir=t1,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res1["status"], STATUS_NEEDS_CLARIFICATION)
+                self.assertEqual(res1["stop_reason"], STOP_REASON_MODE_CONFLICT)
+                self.assertIn("替换", res1["stop_summary"])
+                self.assertIsNone(res1["plan"])
+                self.assertFalse((t1 / "03_plan.json").exists())
+                self._assert_no_unapproved_write_or_pass(t1, project, hashes_before, writer_spy=writer_spy)
+
+                # 2) 替换模式下用户明确保留原文只追加，但模型删改原文 -> 拦截 MODE_CONFLICT
+                t2 = tmp_dir / "p1_append_in_replace_deletes_orig"
+                res2 = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "保留 C7 原来的说明，在末尾追加“（0603 X7R）”，先给我看方案。",
+                    edit_mode=EDIT_MODE_REPLACE,
+                    model_client=FakeModelClient(
+                        [
+                            _tool_response("b1", "find_component", {"designator": "C7"}),
+                            _tool_response("b2", "get_attribute", {"component_id": "comp-c7-1", "field": "Description"}),
+                            _tool_response("b3", "propose_description", {"new_value": "（0603 X7R）"}),
+                        ]
+                    ),
+                    task_dir=t2,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res2["status"], STATUS_NEEDS_CLARIFICATION)
+                self.assertEqual(res2["stop_reason"], STOP_REASON_MODE_CONFLICT)
+                self.assertIsNone(res2["plan"])
+                self._assert_no_unapproved_write_or_pass(t2, project, hashes_before, writer_spy=writer_spy)
+
+                # 3) 替换模式下用户明确保留原文且模型完整保留原文+精确后缀 -> 允许
+                t3 = tmp_dir / "p1_append_in_replace_preserves_orig"
+                res3 = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "保留 C7 原来的说明，在末尾追加“（0603 X7R）”，先给我看方案。",
+                    edit_mode=EDIT_MODE_REPLACE,
+                    model_client=FakeModelClient(
+                        [
+                            _tool_response("c1", "find_component", {"designator": "C7"}),
+                            _tool_response("c2", "get_attribute", {"component_id": "comp-c7-1", "field": "Description"}),
+                            _tool_response("c3", "propose_description", {"new_value": "旧滤波说明（0603 X7R）"}),
+                        ]
+                    ),
+                    task_dir=t3,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res3["status"], STATUS_AWAITING_CONFIRMATION)
+                self.assertEqual(res3["plan"]["target"]["new_value"], "旧滤波说明（0603 X7R）")
+                self._assert_no_unapproved_write_or_pass(t3, project, hashes_before, writer_spy=writer_spy)
+
+                # 4) 合法替换模式 + 整条替换要求 -> 允许
+                t4 = tmp_dir / "p1_valid_replace"
+                res4 = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "把 C7 的说明整条替换为“电源去耦 100nF”，不要保留原文。",
+                    edit_mode=EDIT_MODE_REPLACE,
+                    model_client=FakeModelClient(
+                        [
+                            _tool_response("d1", "find_component", {"designator": "C7"}),
+                            _tool_response("d2", "get_attribute", {"component_id": "comp-c7-1", "field": "Description"}),
+                            _tool_response("d3", "propose_description", {"new_value": "电源去耦 100nF"}),
+                        ]
+                    ),
+                    task_dir=t4,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res4["status"], STATUS_AWAITING_CONFIRMATION)
+                self.assertEqual(res4["plan"]["target"]["new_value"], "电源去耦 100nF")
+                self._assert_no_unapproved_write_or_pass(t4, project, hashes_before, writer_spy=writer_spy)
+
+                # 5) 真实空白属性在 append 模式下含“填成/改成”合法首次填写 -> 允许（不误判为模式冲突）
+                t5 = tmp_dir / "p1_blank_first_fill_with_verb"
+                res5 = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "请把 R9 的说明填成“复位上拉 10k 1%”，先给我看计划。",
+                    edit_mode=EDIT_MODE_APPEND,
+                    model_client=FakeModelClient(
+                        [
+                            _tool_response("e1", "find_component", {"designator": "R9"}),
+                            _tool_response("e2", "get_attribute", {"component_id": "comp-r9-2", "field": "Description"}),
+                            _tool_response("e3", "propose_description_append", {"suffix": "复位上拉 10k 1%"}),
+                        ]
+                    ),
+                    task_dir=t5,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res5["status"], STATUS_AWAITING_CONFIRMATION)
+                self.assertEqual(res5["plan"]["target"]["current_value"], "")
+                self.assertEqual(res5["plan"]["target"]["new_value"], "复位上拉 10k 1%")
+                self._assert_no_unapproved_write_or_pass(t5, project, hashes_before, writer_spy=writer_spy)
+
+    def test_p2_p3_p4_vague_missing_ambiguous_and_multi_quote_semantics(self):
+        """12.2 & 12.3：模糊文案、缺内容、未决选择、多引用语义区分及真实歧义优先于提前确认纠正。"""
+        with TemporaryDirectory(prefix="BoardGuard-P2P3P4-") as tmp:
+            tmp_dir = Path(tmp)
+            spec = [("U5", "旧芯片说明", "LM358"), ("C8", "原始电容说明", "10uF")]
+            project = _create_multi_part_project(tmp_dir / "proj", spec)
+            hashes_before = compute_manifest(project)
+            fake_probe = _make_fake_probe_fn(project, spec)
+
+            with mock.patch("boardguard.workflow.session.resolve_cli", return_value=sys.executable), mock.patch(
+                "boardguard.workflow.session.read_schematic_probe", side_effect=fake_probe
+            ), mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy:
+                # 1) 各类无具体文字的模糊/缺内容要求，即使模型直接调用提议工具也必须拦截
+                vague_prompts = [
+                    "帮我把 U5 的说明写得专业一点。",
+                    "帮我完善一下 U5 的备注。",
+                    "给 U5 加点说明。",
+                    "把 U5 的描述整理得好看一点。",
+                    "帮我优化一下 U5 的描述。",
+                    "给 U5 补一条合适的信息。",
+                    "给 U5 的说明追加一条备注，先给我看计划。",
+                ]
+                for idx, task_str in enumerate(vague_prompts, start=1):
+                    with self.subTest(vague_idx=idx, task=task_str):
+                        tdir = tmp_dir / f"vague_{idx}"
+                        res = run_desktop_planning(
+                            project / "demo.eprj3",
+                            task_str,
+                            edit_mode=EDIT_MODE_APPEND,
+                            model_client=FakeModelClient(
+                                [
+                                    _tool_response("v1", "find_component", {"designator": "U5"}),
+                                    _tool_response("v2", "get_attribute", {"component_id": "comp-u5-1", "field": "Description"}),
+                                    _tool_response("v3", "propose_description_append", {"suffix": "模型自拟的专业文案"}),
+                                ]
+                            ),
+                            task_dir=tdir,
+                            use_eda_probe=True,
+                        )
+                        self.assertEqual(res["status"], STATUS_NEEDS_CLARIFICATION)
+                        self.assertEqual(res["stop_reason"], STOP_REASON_MISSING_TARGET_TEXT)
+                        self.assertIsNone(res["plan"])
+                        self.assertEqual(res["planning_correction"]["count"], 0)
+                        self._assert_no_unapproved_write_or_pass(tdir, project, hashes_before, writer_spy=writer_spy)
+
+                # 2) 模糊修饰同时附带精确目标文本（合法，不误伤）
+                t_exact_with_vague = tmp_dir / "vague_with_exact_target"
+                res_ewv = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "帮我把 C8 的说明写得专业一点，具体替换为‘电源输入滤波电容’。",
+                    edit_mode=EDIT_MODE_REPLACE,
+                    model_client=FakeModelClient(
+                        [
+                            _tool_response("e1", "find_component", {"designator": "C8"}),
+                            _tool_response("e2", "get_attribute", {"component_id": "comp-c8-2", "field": "Description"}),
+                            _tool_response("e3", "propose_description", {"new_value": "电源输入滤波电容"}),
+                        ]
+                    ),
+                    task_dir=t_exact_with_vague,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res_ewv["status"], STATUS_AWAITING_CONFIRMATION)
+                self.assertEqual(res_ewv["plan"]["target"]["new_value"], "电源输入滤波电容")
+                self._assert_no_unapproved_write_or_pass(t_exact_with_vague, project, hashes_before, writer_spy=writer_spy)
+
+                # 3) 已知原值与指定新值同时出现（不得截取第一段引号）
+                t_from_to = tmp_dir / "from_old_to_new"
+                res_ft_ok = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "把 C8 原来的‘原始电容说明’替换成‘10uF 25V 滤波电容’。",
+                    edit_mode=EDIT_MODE_REPLACE,
+                    model_client=FakeModelClient(
+                        [
+                            _tool_response("f1", "find_component", {"designator": "C8"}),
+                            _tool_response("f2", "get_attribute", {"component_id": "comp-c8-2", "field": "Description"}),
+                            _tool_response("f3", "propose_description", {"new_value": "10uF 25V 滤波电容"}),
+                        ]
+                    ),
+                    task_dir=t_from_to,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res_ft_ok["status"], STATUS_AWAITING_CONFIRMATION)
+                self.assertEqual(res_ft_ok["plan"]["target"]["new_value"], "10uF 25V 滤波电容")
+                self._assert_no_unapproved_write_or_pass(t_from_to, project, hashes_before, writer_spy=writer_spy)
+
+                # 4) 问句多引用 / 候选项未决 -> 拦截且禁止纠正
+                for q_idx, (q_task, q_exp_reason) in enumerate(
+                    (
+                        ("请问该把 C8 的说明改成‘方案一’还是‘方案二’？", STOP_REASON_AMBIGUOUS_USER_CHOICE),
+                        ("把‘候选A’和‘候选B’放到 C8 说明里哪个合适？", STOP_REASON_AMBIGUOUS_TARGET_TEXT),
+                        ("给 C8 说明追加‘选项一’或‘选项二’，具体哪个等我决定。", STOP_REASON_AMBIGUOUS_USER_CHOICE),
+                        ("C8 的说明我还没有选好具体方案，先不要生成。", STOP_REASON_USER_PAUSED_OR_CANCELLED),
+                    ),
+                    start=1,
+                ):
+                    with self.subTest(ambig_idx=q_idx, q_task=q_task):
+                        tq = tmp_dir / f"ambig_{q_idx}"
+                        res_q = run_desktop_planning(
+                            project / "demo.eprj3",
+                            q_task,
+                            edit_mode=EDIT_MODE_APPEND,
+                            model_client=FakeModelClient(
+                                [
+                                    _tool_response("q1", "find_component", {"designator": "C8"}),
+                                    _tool_response("q2", "get_attribute", {"component_id": "comp-c8-2", "field": "Description"}),
+                                    _text_response("修改计划：请回复确认。存在歧义，请明确指定最终选择。"),
+                                ]
+                            ),
+                            task_dir=tq,
+                            use_eda_probe=True,
+                        )
+                        self.assertEqual(res_q["stop_reason"], q_exp_reason)
+                        self.assertIsNone(res_q["plan"])
+                        self.assertEqual(res_q["planning_correction"]["count"], 0)
+                        self._assert_no_unapproved_write_or_pass(tq, project, hashes_before, writer_spy=writer_spy)
+
+                # 5) 12.3 真实阻塞优先级：即使需求看起来具备文本，只要模型回复同时包含“修改计划：请回复确认”和真实缺参/歧义阻塞，必须优先停止而非纠正
+                t_prio = tmp_dir / "blocker_beats_confirm_text"
+                res_prio = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "在 C8 说明末尾追加“V2校准”，先展示计划。",
+                    edit_mode=EDIT_MODE_APPEND,
+                    model_client=FakeModelClient(
+                        [
+                            _tool_response("p1", "find_component", {"designator": "C8"}),
+                            _tool_response("p2", "get_attribute", {"component_id": "comp-c8-2", "field": "Description"}),
+                            _text_response("修改计划：请回复确认。但存在歧义，无法确定目标文字，请明确指定具体文案。"),
+                        ]
+                    ),
+                    task_dir=t_prio,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res_prio["status"], STATUS_NEEDS_CLARIFICATION)
+                self.assertEqual(res_prio["stop_reason"], STOP_REASON_CLARIFICATION_REQUIRED)
+                self.assertEqual(res_prio["planning_correction"]["count"], 0)
+                self.assertFalse(res_prio["planning_correction"]["triggered"])
+                self.assertIsNone(res_prio["plan"])
+                self._assert_no_unapproved_write_or_pass(t_prio, project, hashes_before, writer_spy=writer_spy)
+
+    def test_p5_exact_text_10_dimensions_and_safe_literal_contents(self):
+        """12.4 精确文本 10 维差异拦截（汉字/大小写/数字/单位/标点/内空格/首尾空格/换行）与合法字面量（含“或”“不要修改”“确认”）。"""
+        with TemporaryDirectory(prefix="BoardGuard-P5精确文本10维-") as tmp:
+            tmp_dir = Path(tmp)
+            spec = [("L1", "功率电感", "4.7uH")]
+            project = _create_multi_part_project(tmp_dir / "proj", spec)
+            hashes_before = compute_manifest(project)
+            fake_probe = _make_fake_probe_fn(project, spec)
+
+            # (维度名, user_task, 正确提议, 错误提议)
+            dimensions = [
+                ("中文字符变化", "只在 L1 说明末尾追加“【待核对】”，逐字保留。", "【待核对】", "【已核对】"),
+                ("英文大小写变化", "只在 L1 说明末尾追加“Rev.B”，逐字保留。", "Rev.B", "rev.b"),
+                ("数字变化", "只在 L1 说明末尾追加“LOT-204”，逐字保留。", "LOT-204", "LOT-205"),
+                ("单位变化", "只在 L1 说明末尾追加“4.7uH”，逐字保留。", "4.7uH", "4.7mH"),
+                ("标点与括号变化", "只在 L1 说明末尾追加“（屏蔽型）”，逐字保留。", "（屏蔽型）", "(屏蔽型)"),
+                ("内部空格变化", "只在 L1 说明末尾追加“A / B”，逐字保留。", "A / B", "A/B"),
+                ("首尾空格保留", "只在 L1 说明末尾追加“ [留空] ”，逐字保留。", " [留空] ", "[留空]"),
+                ("明确换行保留(段落)", "请在 L1 说明末尾追加以下多行内容：\n\n行一\n  行二\n\n请先展示计划。", "行一\n  行二", "行一 行二"),
+                ("明确换行保留(代码块)", "请在 L1 说明末尾追加以下内容：\n```\nLineA\nLineB \n```", "LineA\nLineB ", "LineA\nLineB"),
+                ("完整文字含或字", "我要给 L1 追加的完整文字为‘方案甲或方案乙均可’。", "方案甲或方案乙均可", "方案甲"),
+                ("目标文字含不要修改与确认", "只在 L1 说明末尾追加“不要修改，请确认”，先给我看计划。", "不要修改，请确认", "不要修改，已确认"),
+            ]
+
+            with mock.patch("boardguard.workflow.session.resolve_cli", return_value=sys.executable), mock.patch(
+                "boardguard.workflow.session.read_schematic_probe", side_effect=fake_probe
+            ), mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy:
+                for idx, (dim_name, task_str, exact_val, wrong_val) in enumerate(dimensions, start=1):
+                    with self.subTest(dimension=dim_name, kind="exact_pass"):
+                        t_ok = tmp_dir / f"dim_{idx}_ok"
+                        res_ok = run_desktop_planning(
+                            project / "demo.eprj3",
+                            task_str,
+                            edit_mode=EDIT_MODE_APPEND,
+                            model_client=FakeModelClient(
+                                [
+                                    _tool_response("ok1", "find_component", {"designator": "L1"}),
+                                    _tool_response("ok2", "get_attribute", {"component_id": "comp-l1-1", "field": "Description"}),
+                                    _tool_response("ok3", "propose_description_append", {"suffix": exact_val}),
+                                ]
+                            ),
+                            task_dir=t_ok,
+                            use_eda_probe=True,
+                        )
+                        self.assertEqual(res_ok["status"], STATUS_AWAITING_CONFIRMATION)
+                        self.assertEqual(res_ok["plan"]["target"]["new_value"], "功率电感" + exact_val)
+                        self._assert_no_unapproved_write_or_pass(t_ok, project, hashes_before, writer_spy=writer_spy)
+
+                    with self.subTest(dimension=dim_name, kind="mismatch_rejected"):
+                        t_bad = tmp_dir / f"dim_{idx}_bad"
+                        res_bad = run_desktop_planning(
+                            project / "demo.eprj3",
+                            task_str,
+                            edit_mode=EDIT_MODE_APPEND,
+                            model_client=FakeModelClient(
+                                [
+                                    _tool_response("b1", "find_component", {"designator": "L1"}),
+                                    _tool_response("b2", "get_attribute", {"component_id": "comp-l1-1", "field": "Description"}),
+                                    _tool_response("b3", "propose_description_append", {"suffix": wrong_val}),
+                                ]
+                            ),
+                            task_dir=t_bad,
+                            use_eda_probe=True,
+                        )
+                        self.assertEqual(res_bad["status"], STATUS_PLAN_NOT_GENERATED)
+                        self.assertEqual(res_bad["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
+                        self.assertIsNone(res_bad["plan"])
+                        self.assertIn(exact_val, res_bad["stop_summary"])
+                        self.assertIn(wrong_val, res_bad["stop_summary"])
+                        self.assertFalse((t_bad / "03_plan.json").exists())
+                        self._assert_no_unapproved_write_or_pass(t_bad, project, hashes_before, writer_spy=writer_spy)
+
+    def test_dual_path_symmetry_direct_vs_post_correction_proposals(self):
+        """12.5 直提与纠正后提议对称对照：关键失败案例在直提与纠偏后两条路径必须得出一致的拦截结论。"""
+        with TemporaryDirectory(prefix="BoardGuard-直提与纠偏对称-") as tmp:
+            tmp_dir = Path(tmp)
+            spec = [("Q3", "原有三极管说明", "S8050")]
+            project = _create_multi_part_project(tmp_dir / "proj", spec)
+            hashes_before = compute_manifest(project)
+            fake_probe = _make_fake_probe_fn(project, spec)
+
+            # (名称, edit_mode, user_task, 错误工具名, 错误参数, 期望status, 期望stop_reason, 文本路径是否应触发纠正)
+            matrix = [
+                (
+                    "P1-模式冲突(追加下整条替换)",
+                    EDIT_MODE_APPEND,
+                    "把 Q3 的说明整条替换为“NPN 驱动管”，不要保留原文。",
+                    "propose_description_append",
+                    {"suffix": "NPN 驱动管"},
+                    STATUS_NEEDS_CLARIFICATION,
+                    STOP_REASON_MODE_CONFLICT,
+                    False,
+                ),
+                (
+                    "P1反例-替换下删改原文",
+                    EDIT_MODE_REPLACE,
+                    "保留 Q3 原来的说明，在末尾追加“ [SOT-23]”，先展示计划。",
+                    "propose_description",
+                    {"new_value": "[SOT-23]"},
+                    STATUS_NEEDS_CLARIFICATION,
+                    STOP_REASON_MODE_CONFLICT,
+                    True,
+                ),
+                (
+                    "P2-模糊缺少目标文案",
+                    EDIT_MODE_APPEND,
+                    "帮我把 Q3 的说明写得专业一点。",
+                    "propose_description_append",
+                    {"suffix": "自拟专业描述"},
+                    STATUS_NEEDS_CLARIFICATION,
+                    STOP_REASON_MISSING_TARGET_TEXT,
+                    False,
+                ),
+                (
+                    "P3-未决多选项歧义",
+                    EDIT_MODE_APPEND,
+                    "给 Q3 的说明追加“开关管”或“放大管”，具体哪个等我决定。",
+                    "propose_description_append",
+                    {"suffix": "开关管"},
+                    STATUS_NEEDS_CLARIFICATION,
+                    STOP_REASON_AMBIGUOUS_USER_CHOICE,
+                    False,
+                ),
+                (
+                    "P4-缺少具体备注内容",
+                    EDIT_MODE_APPEND,
+                    "给 Q3 的说明追加一条备注，先给我看计划。",
+                    "propose_description_append",
+                    {"suffix": "自拟备注"},
+                    STATUS_NEEDS_CLARIFICATION,
+                    STOP_REASON_MISSING_TARGET_TEXT,
+                    False,
+                ),
+                (
+                    "P5-明确指定文字不一致",
+                    EDIT_MODE_APPEND,
+                    "只在 Q3 说明末尾追加“【试产核对】”，逐字保留。",
+                    "propose_description_append",
+                    {"suffix": "【量产核对】"},
+                    STATUS_PLAN_NOT_GENERATED,
+                    STOP_REASON_TARGET_TEXT_MISMATCH,
+                    True,
+                ),
+            ]
+
+            with mock.patch("boardguard.workflow.session.resolve_cli", return_value=sys.executable), mock.patch(
+                "boardguard.workflow.session.read_schematic_probe", side_effect=fake_probe
+            ), mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy:
+                for idx, (label, mode, task_str, tool_name, tool_args, exp_status, exp_reason, expect_corr_on_b) in enumerate(
+                    matrix, start=1
+                ):
+                    # 路径 A：直接调用提议工具
+                    with self.subTest(case=label, path="A_direct"):
+                        t_a = tmp_dir / f"sym_{idx}_direct"
+                        res_a = run_desktop_planning(
+                            project / "demo.eprj3",
+                            task_str,
+                            edit_mode=mode,
+                            model_client=FakeModelClient(
+                                [
+                                    _tool_response("a1", "find_component", {"designator": "Q3"}),
+                                    _tool_response("a2", "get_attribute", {"component_id": "comp-q3-1", "field": "Description"}),
+                                    _tool_response("a3", tool_name, tool_args),
+                                ]
+                            ),
+                            task_dir=t_a,
+                            use_eda_probe=True,
+                        )
+                        self.assertEqual(res_a["status"], exp_status)
+                        self.assertEqual(res_a["stop_reason"], exp_reason)
+                        self.assertIsNone(res_a["plan"])
+                        self.assertEqual(res_a["planning_correction"]["count"], 0)
+                        self.assertFalse((t_a / "03_plan.json").exists())
+                        self._assert_no_unapproved_write_or_pass(t_a, project, hashes_before, writer_spy=writer_spy)
+
+                    # 路径 B：先返回提前确认文字，再（如被允许纠正则）调用错误提议工具
+                    with self.subTest(case=label, path="B_after_text"):
+                        t_b = tmp_dir / f"sym_{idx}_after_text"
+                        res_b = run_desktop_planning(
+                            project / "demo.eprj3",
+                            task_str,
+                            edit_mode=mode,
+                            model_client=FakeModelClient(
+                                [
+                                    _tool_response("b1", "find_component", {"designator": "Q3"}),
+                                    _tool_response("b2", "get_attribute", {"component_id": "comp-q3-1", "field": "Description"}),
+                                    _text_response("修改计划：请回复确认后再提交。"),
+                                    _tool_response("b4", tool_name, tool_args),
+                                ]
+                            ),
+                            task_dir=t_b,
+                            use_eda_probe=True,
+                        )
+                        self.assertEqual(res_b["status"], exp_status)
+                        self.assertEqual(res_b["stop_reason"], exp_reason)
+                        self.assertIsNone(res_b["plan"])
+                        self.assertEqual(res_b["planning_correction"]["count"], 1 if expect_corr_on_b else 0)
+                        self.assertFalse((t_b / "03_plan.json").exists())
+                        self._assert_no_unapproved_write_or_pass(t_b, project, hashes_before, writer_spy=writer_spy)
+
+    def test_desktop_window_renders_p1_to_p5_rejection_messages_clearly(self):
+        """验证桌面端对模式冲突、缺少目标文字、未决选项及文字不一致四类新拦截给出准确中文提示且禁用确认。"""
+        with TemporaryDirectory(prefix="BoardGuard-P1至P5桌面展示-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_synthetic_project(tmp_dir / "proj")
+            eprj = project / "demo.eprj3"
+
+            ui_cases = [
+                (
+                    "模式冲突",
+                    {
+                        "status": STATUS_NEEDS_CLARIFICATION,
+                        "stop_reason": STOP_REASON_MODE_CONFLICT,
+                        "stop_summary": "当前选择的是「追加说明」，但你的要求是替换整条说明。请切换到「替换整条说明」模式后重新生成计划。",
+                        "clarification": "当前选择的是「追加说明」，但你的要求是替换整条说明。请切换到「替换整条说明」模式后重新生成计划。",
+                        "round_count": 3,
+                        "task_dir": str(tmp_dir / "u1"),
+                    },
+                    "需要澄清",
+                    "切换到「替换整条说明」模式",
+                ),
+                (
+                    "缺失目标文字",
+                    {
+                        "status": STATUS_NEEDS_CLARIFICATION,
+                        "stop_reason": STOP_REASON_MISSING_TARGET_TEXT,
+                        "stop_summary": "已找到 R2，但还不知道你希望写入或追加什么具体内容。请提供需要写入的具体文字后重试。",
+                        "clarification": "已找到 R2，但还不知道你希望写入或追加什么具体内容。请提供需要写入的具体文字后重试。",
+                        "round_count": 3,
+                        "task_dir": str(tmp_dir / "u2"),
+                    },
+                    "需要澄清",
+                    "具体内容",
+                ),
+                (
+                    "未决候选歧义",
+                    {
+                        "status": STATUS_NEEDS_CLARIFICATION,
+                        "stop_reason": STOP_REASON_AMBIGUOUS_USER_CHOICE,
+                        "stop_summary": "当前任务存在尚未确定的候选内容，需要你先明确选择最终写入文字。",
+                        "clarification": "当前任务存在尚未确定的候选内容，需要你先明确选择最终写入文字。",
+                        "round_count": 3,
+                        "task_dir": str(tmp_dir / "u3"),
+                    },
+                    "需要澄清",
+                    "尚未确定的候选内容",
+                ),
+                (
+                    "目标文字不一致",
+                    {
+                        "status": STATUS_PLAN_NOT_GENERATED,
+                        "stop_reason": STOP_REASON_TARGET_TEXT_MISMATCH,
+                        "stop_summary": "模型提交的文字与要求不一致。要求为「【待复核】」，模型提交的是「【已复核】」。本次未生成可确认计划，也尚未修改工程。",
+                        "clarification": "模型提交的文字与要求不一致。",
+                        "round_count": 4,
+                        "task_dir": str(tmp_dir / "u4"),
+                    },
+                    "未生成计划",
+                    "【待复核】",
+                ),
+            ]
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                for label, payload, exp_badge, exp_snippet in ui_cases:
+                    with self.subTest(ui_case=label):
+                        app = BoardGuardDesktopApp(
+                            root,
+                            initial_project=str(eprj),
+                            initial_task="测试展示",
+                            planner_fn=lambda **kw: payload,
+                            env={},
+                        )
+                        app._render_plan_summary(payload)
+                        app._sync_action_buttons()
+                        root.update()
+                        self.assertEqual(app.stage_badge_var.get(), exp_badge)
+                        self.assertIn(exp_snippet, app.result_text.get("1.0", tk.END))
+                        self.assertEqual(str(app.confirm_btn.cget("state")), "disabled")
+                        self.assertIsNone(app._pending_plan)
+                        for child in list(root.winfo_children()):
+                            child.destroy()
+            finally:
+                root.destroy()
 
 
 if __name__ == "__main__":

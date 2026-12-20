@@ -39,12 +39,13 @@ from boardguard.workflow.planning_guard import (
     STATUS_PLAN_NOT_GENERATED,
     STATUS_READONLY_QUERY_COMPLETED,
     STOP_REASON_PLAN_GENERATED,
-    analyze_user_task_guards,
     build_planning_correction_prompt,
     check_target_designator_alignment,
     default_stop_summary,
     detect_false_completion_claim,
     evaluate_text_only_reply,
+    parse_user_requirement,
+    validate_proposal_against_requirement,
 )
 from boardguard.workflow.session import (
     DEFAULT_ARCHIVE_ROOT,
@@ -484,6 +485,8 @@ def run_desktop_planning(
     original_hashes_before = task_meta["original_hashes_before"]
     # 仅留在本地用于校验模型未偏离用户明确指定的工程器件位号，绝不发送给模型。
     project_designators = list_component_designators(project_dir)
+    # 第一层需求结构化提取：全流程（文本澄清、自动纠正判定、直提与纠偏后提议校验）共用同一解析结果。
+    user_requirement = parse_user_requirement(task_text)
 
     active_tools = get_planner_tools(mode)
     allowed_tool_names = ALLOWED_APPEND_TOOL_NAMES if mode == EDIT_MODE_APPEND else ALLOWED_REPLACE_TOOL_NAMES
@@ -599,6 +602,12 @@ def run_desktop_planning(
                     assistant_content=assistant_content,
                     edit_mode=mode,
                     current_value=last_attr["current_value"] if queries_verified else None,
+                    designator=(
+                        last_attr.get("designator")
+                        if isinstance(last_attr, dict)
+                        else (last_found.get("designator") if isinstance(last_found, dict) else None)
+                    ),
+                    requirement=user_requirement,
                     correction_count=correction_state["count"],
                     max_corrections=max_corrections,
                     has_budget_for_followup=(round_index < max_rounds),
@@ -842,136 +851,65 @@ def run_desktop_planning(
                 stage = "NEED_PROPOSE"
                 continue
 
-            if tool_name == "propose_description_append":
-                extra_keys = sorted(set(parsed_args) - {"suffix"})
-                suffix = parsed_args.get("suffix")
-                if extra_keys:
-                    raise BoardGuardError(
-                        "INVALID_TOOL_ARGUMENTS",
-                        f"propose_description_append 仅允许传入 suffix 参数，禁止夹带其他参数：{', '.join(extra_keys)}",
-                        details={"arguments": parsed_args, "extra_keys": extra_keys, "edit_mode": mode},
-                    )
-                if not isinstance(suffix, str) or not suffix.strip():
-                    raise BoardGuardError(
-                        "INVALID_TOOL_ARGUMENTS",
-                        "propose_description_append 必须传入包含有效字符的非空白字符串参数 suffix",
-                        details={"arguments": parsed_args, "edit_mode": mode},
-                    )
-                if stage == "NEED_PROPOSE":
-                    guard = analyze_user_task_guards(
-                        task_text,
-                        current_value=last_attr["current_value"] if isinstance(last_attr, dict) else None,
-                        edit_mode=mode,
-                    )
-                    if guard["hard_block_proposal"]:
-                        stop_status = guard["status"]
-                        stop_reason = guard["stop_reason"]
-                        stop_summary = default_stop_summary(stop_reason)
-                        round_record["executed_tool"] = {
-                            "name": tool_name,
-                            "arguments": {"suffix": suffix},
-                            "ok": False,
-                            "blocked_by_guard": stop_reason,
-                            "detail": guard["detail"],
-                        }
-                        if correction_state["triggered"]:
-                            correction_state["followup_outcome"] = f"BLOCKED:{stop_reason}"
-                        else:
-                            correction_state["skipped_reason"] = f"proposal_blocked_by_guard:{guard['detail']}"
-                        correction_state["final_status"] = stop_status
-                        correction_state["plan_generated"] = False
-                        prog_stage, prog_label = _STATUS_TO_PROGRESS_STAGE.get(stop_status, ("needs_clarification", "需要澄清"))
-                        _notify(on_progress, prog_stage, prog_label)
-                        return _persist_exchange_and_summary(
-                            task_root=task_root,
-                            project_dir=project_dir,
-                            user_task=task_text,
-                            edit_mode=mode,
-                            original_hashes_before=original_hashes_before,
-                            client=client,
-                            rounds=rounds,
-                            status=stop_status,
-                            stop_reason=stop_reason,
-                            stop_summary=stop_summary,
-                            clarification=stop_summary,
-                            planning_correction=correction_state,
-                            max_rounds=max_rounds,
+            if tool_name in ("propose_description_append", "propose_description"):
+                is_append_tool = tool_name == "propose_description_append"
+                if is_append_tool:
+                    extra_keys = sorted(set(parsed_args) - {"suffix"})
+                    suffix = parsed_args.get("suffix")
+                    if extra_keys:
+                        raise BoardGuardError(
+                            "INVALID_TOOL_ARGUMENTS",
+                            f"propose_description_append 仅允许传入 suffix 参数，禁止夹带其他参数：{', '.join(extra_keys)}",
+                            details={"arguments": parsed_args, "extra_keys": extra_keys, "edit_mode": mode},
                         )
-                # 若未完成前两步查询，create_plan_step 会以 MISSING_PREREQUISITE 拒绝并记入调用日志。
-                _notify(on_progress, "creating_plan", "正在按追加模式生成待确认计划...")
-                plan_out = create_plan_step(
-                    task_root,
-                    operation="update_schematic_description",
-                    append_text=suffix,
-                )
-                plan = plan_out["plan"]
-                local_result = {
-                    "ok": True,
-                    "status": "PENDING_CONFIRMATION",
-                    "plan_sha256": plan["plan_sha256"],
-                    "designator": plan["target"]["designator"],
-                    "field": plan["target"]["field"],
-                    "edit_mode": EDIT_MODE_APPEND,
-                    "append_text": suffix,
-                }
-                round_record["executed_tool"] = {
-                    "name": tool_name,
-                    "arguments": {"suffix": suffix},
-                    "ok": True,
-                    "local_result": local_result,
-                }
-                if correction_state["triggered"]:
-                    correction_state["followup_outcome"] = STOP_REASON_PLAN_GENERATED
-                correction_state["final_status"] = STATUS_AWAITING_CONFIRMATION
-                correction_state["reached_max_rounds"] = False
-                correction_state["plan_generated"] = True
-                _notify(on_progress, "awaiting_confirmation", "等待确认")
-                return _persist_exchange_and_summary(
-                    task_root=task_root,
-                    project_dir=project_dir,
-                    user_task=task_text,
-                    edit_mode=mode,
-                    original_hashes_before=original_hashes_before,
-                    client=client,
-                    rounds=rounds,
-                    status=STATUS_AWAITING_CONFIRMATION,
-                    stop_reason=STOP_REASON_PLAN_GENERATED,
-                    stop_summary=default_stop_summary(STOP_REASON_PLAN_GENERATED),
-                    plan=plan,
-                    planning_correction=correction_state,
-                    max_rounds=max_rounds,
-                )
+                    if not isinstance(suffix, str) or not suffix.strip():
+                        raise BoardGuardError(
+                            "INVALID_TOOL_ARGUMENTS",
+                            "propose_description_append 必须传入包含有效字符的非空白字符串参数 suffix",
+                            details={"arguments": parsed_args, "edit_mode": mode},
+                        )
+                    new_value = None
+                    logged_args = {"suffix": suffix}
+                else:
+                    extra_keys = sorted(set(parsed_args) - {"new_value"})
+                    new_value = parsed_args.get("new_value")
+                    if extra_keys or not isinstance(new_value, str) or not new_value.strip():
+                        raise BoardGuardError(
+                            "INVALID_TOOL_ARGUMENTS",
+                            "propose_description 必须且仅需传入非空字符串参数 new_value",
+                            details={"arguments": parsed_args, "edit_mode": mode},
+                        )
+                    suffix = None
+                    logged_args = {"new_value": new_value}
 
-            if tool_name == "propose_description":
-                extra_keys = sorted(set(parsed_args) - {"new_value"})
-                new_value = parsed_args.get("new_value")
-                if extra_keys or not isinstance(new_value, str) or not new_value.strip():
-                    raise BoardGuardError(
-                        "INVALID_TOOL_ARGUMENTS",
-                        "propose_description 必须且仅需传入非空字符串参数 new_value",
-                        details={"arguments": parsed_args, "edit_mode": mode},
-                    )
+                # 第一层统一校验（直接提议与纠正后提议共用同一入口）：
+                # 若尚未完成前两步查询，跳过此处交由 create_plan_step 以 MISSING_PREREQUISITE 拒绝并记入调用日志。
                 if stage == "NEED_PROPOSE":
-                    guard = analyze_user_task_guards(
-                        task_text,
-                        current_value=last_attr["current_value"] if isinstance(last_attr, dict) else None,
+                    proposal_check = validate_proposal_against_requirement(
+                        requirement=user_requirement,
                         edit_mode=mode,
+                        current_value=last_attr["current_value"] if isinstance(last_attr, dict) else None,
+                        designator=last_attr.get("designator") if isinstance(last_attr, dict) else None,
+                        proposed_suffix=suffix,
+                        proposed_new_value=new_value,
                     )
-                    if guard["hard_block_proposal"]:
-                        stop_status = guard["status"]
-                        stop_reason = guard["stop_reason"]
-                        stop_summary = default_stop_summary(stop_reason)
+                    if not proposal_check["ok"]:
+                        stop_status = proposal_check["status"]
+                        stop_reason = proposal_check["stop_reason"]
+                        stop_summary = proposal_check["message"] or default_stop_summary(stop_reason)
                         round_record["executed_tool"] = {
                             "name": tool_name,
-                            "arguments": {"new_value": new_value},
+                            "arguments": logged_args,
                             "ok": False,
                             "blocked_by_guard": stop_reason,
-                            "detail": guard["detail"],
+                            "detail": proposal_check["detail"],
+                            "expected_text": proposal_check.get("expected_text"),
+                            "actual_text": proposal_check.get("actual_text"),
                         }
                         if correction_state["triggered"]:
                             correction_state["followup_outcome"] = f"BLOCKED:{stop_reason}"
                         else:
-                            correction_state["skipped_reason"] = f"proposal_blocked_by_guard:{guard['detail']}"
+                            correction_state["skipped_reason"] = f"proposal_blocked_by_guard:{proposal_check['detail']}"
                         correction_state["final_status"] = stop_status
                         correction_state["plan_generated"] = False
                         prog_stage, prog_label = _STATUS_TO_PROGRESS_STAGE.get(stop_status, ("needs_clarification", "需要澄清"))
@@ -991,24 +929,42 @@ def run_desktop_planning(
                             planning_correction=correction_state,
                             max_rounds=max_rounds,
                         )
-                # 若未完成前两步查询，create_plan_step 会以 MISSING_PREREQUISITE 拒绝并记入调用日志。
-                _notify(on_progress, "creating_plan", "正在生成待确认计划...")
-                plan_out = create_plan_step(
-                    task_root,
-                    new_value=new_value,
-                    operation="update_schematic_description",
-                )
-                plan = plan_out["plan"]
-                local_result = {
-                    "ok": True,
-                    "status": "PENDING_CONFIRMATION",
-                    "plan_sha256": plan["plan_sha256"],
-                    "designator": plan["target"]["designator"],
-                    "field": plan["target"]["field"],
-                }
+
+                if is_append_tool:
+                    _notify(on_progress, "creating_plan", "正在按追加模式生成待确认计划...")
+                    plan_out = create_plan_step(
+                        task_root,
+                        operation="update_schematic_description",
+                        append_text=suffix,
+                    )
+                    plan = plan_out["plan"]
+                    local_result = {
+                        "ok": True,
+                        "status": "PENDING_CONFIRMATION",
+                        "plan_sha256": plan["plan_sha256"],
+                        "designator": plan["target"]["designator"],
+                        "field": plan["target"]["field"],
+                        "edit_mode": EDIT_MODE_APPEND,
+                        "append_text": suffix,
+                    }
+                else:
+                    _notify(on_progress, "creating_plan", "正在生成待确认计划...")
+                    plan_out = create_plan_step(
+                        task_root,
+                        new_value=new_value,
+                        operation="update_schematic_description",
+                    )
+                    plan = plan_out["plan"]
+                    local_result = {
+                        "ok": True,
+                        "status": "PENDING_CONFIRMATION",
+                        "plan_sha256": plan["plan_sha256"],
+                        "designator": plan["target"]["designator"],
+                        "field": plan["target"]["field"],
+                    }
                 round_record["executed_tool"] = {
                     "name": tool_name,
-                    "arguments": {"new_value": new_value},
+                    "arguments": logged_args,
                     "ok": True,
                     "local_result": local_result,
                 }

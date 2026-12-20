@@ -1781,18 +1781,31 @@ class BoardGuardDesktopApp:
             return
 
         if status == "PLAN_NOT_GENERATED":
-            detail = (
-                stop_summary
-                or "模型已完成工程查询，但经 1 次只读规划提醒后仍未提交正式计划工具，尚未生成可执行修改计划；当前未修改工程。"
-            )
-            self._set_stage("plan_not_generated", f"未生成可执行计划：{detail}")
-            self._clear_plan_view(status_text="未生成可执行计划")
-            self._set_text(
-                self.result_text,
-                f"{detail}\n"
-                "处理说明：当前未修改工程，未创建可交付候选；可重新点击「生成计划」重试或更换支持工具调用的模型。\n"
-                f"模型回复：{clarification}",
-            )
+            if stop_reason == "TARGET_TEXT_MISMATCH":
+                detail = (
+                    stop_summary
+                    or "模型提交的文字与用户明确指定的目标内容不一致，已拒绝该提议；本次尚未修改工程。"
+                )
+                self._set_stage("plan_not_generated", f"提议文字不一致：{detail}")
+                self._clear_plan_view(status_text="文字不一致（未生成计划）")
+                self._set_text(
+                    self.result_text,
+                    f"{detail}\n"
+                    "处理说明：未生成可确认计划，未修改工程，也未悄悄改写模型结果；请重新点击「生成计划」重试。",
+                )
+            else:
+                detail = (
+                    stop_summary
+                    or "模型已完成工程查询，但经 1 次只读规划提醒后仍未提交正式计划工具，尚未生成可执行修改计划；当前未修改工程。"
+                )
+                self._set_stage("plan_not_generated", f"未生成可执行计划：{detail}")
+                self._clear_plan_view(status_text="未生成可执行计划")
+                self._set_text(
+                    self.result_text,
+                    f"{detail}\n"
+                    "处理说明：当前未修改工程，未创建可交付候选；可重新点击「生成计划」重试或更换支持工具调用的模型。\n"
+                    f"模型回复：{clarification}",
+                )
             if task_dir:
                 self._current_task_dir = task_dir
                 self.evidence_dir_var.set(task_dir)
@@ -1833,6 +1846,10 @@ class BoardGuardDesktopApp:
                 lead_lines = [
                     stop_summary or "当前编辑模式与任务要求存在冲突，未生成可确认计划，也未修改工程。",
                 ]
+            elif stop_reason in ("MISSING_TARGET_TEXT", "AMBIGUOUS_USER_CHOICE", "AMBIGUOUS_TARGET_TEXT"):
+                lead_lines = [
+                    stop_summary or "当前缺少唯一、明确可核验的目标说明文字，未生成可确认计划，也未修改工程。",
+                ]
             elif int(summary.get("round_count") or 0) <= 1 and stop_reason in ("", "MODEL_NO_TOOL_CALL", "CLARIFICATION_REQUIRED"):
                 lead_lines = [
                     "模型仅返回文字回复，未发起器件查询工具调用，未生成可确认计划（当前未修改工程）。",
@@ -1842,7 +1859,8 @@ class BoardGuardDesktopApp:
                 lead_lines = [
                     stop_summary or "当前缺少明确可核验的信息或需要进一步澄清，未生成可确认计划，也未修改工程。",
                 ]
-            lead_lines.append(f"模型回复：{clarification}")
+            if clarification and clarification != stop_summary:
+                lead_lines.append(f"模型回复：{clarification}")
             self._set_text(self.result_text, "\n".join(lead_lines))
             if task_dir:
                 self._current_task_dir = task_dir

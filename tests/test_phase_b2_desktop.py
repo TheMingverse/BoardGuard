@@ -923,7 +923,7 @@ class PhaseB2DesktopTests(unittest.TestCase):
                 app = BoardGuardDesktopApp(
                     root,
                     initial_project=str(eprj),
-                    initial_task="在原理图 R2 说明末尾追加保护备注",
+                    initial_task="在原理图 R2 说明末尾追加以下内容（逐字保留前导空格与换行）：\n```\n [新增保护]\n追加第二行\n```",
                     planner_fn=_planner,
                     confirm_execute_fn=_confirm_exec,
                     env={},
@@ -954,7 +954,10 @@ class PhaseB2DesktopTests(unittest.TestCase):
                 self.assertEqual(str(app.confirm_btn.cget("state")), "disabled")
                 self.assertFalse(app.confirm_and_execute())
 
-                # 4. 在明确选择替换模式下重新规划并确认执行：原有整段编辑流程可用，且不显示追加高亮。
+                # 4. 在明确选择替换模式下同步明确替换目标并重新规划执行：原有整段编辑流程可用，且不显示追加高亮。
+                app.task_text.delete("1.0", tk.END)
+                app.task_text.insert("1.0", "请把原理图 R2 的说明整条替换为“用户明确替换的新说明”，不要保留原文。")
+                root.update()
                 self.assertTrue(app.start_planning())
                 _wait_until_idle(root, app)
                 self.assertEqual(seen_modes[-1], "replace")

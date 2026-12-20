@@ -994,8 +994,8 @@ class CustomOpenAICompatibleTests(unittest.TestCase):
 
             try:
                 with (
-                    LocalMockOpenAIServer(expected_api_key=key_a, expected_model="model-a", designator="R2") as server_a,
-                    LocalMockOpenAIServer(expected_api_key=key_b, expected_model="model-b", designator="R2") as server_b,
+                    LocalMockOpenAIServer(expected_api_key=key_a, expected_model="model-a", designator="R2", suffix=" [测试]") as server_a,
+                    LocalMockOpenAIServer(expected_api_key=key_b, expected_model="model-b", designator="R2", suffix=" [测试]") as server_b,
                 ):
                     plan_idx = {"n": 0}
 

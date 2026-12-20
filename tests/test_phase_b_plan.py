@@ -612,7 +612,7 @@ class PhaseBPlannerFakeModelTests(unittest.TestCase):
                 app = BoardGuardDesktopApp(
                     root,
                     initial_project=str(eprj),
-                    initial_task="只在原理图 R2 说明末尾追加多行中文备注。",
+                    initial_task=f"只在原理图 R2 说明末尾追加以下多行中文备注：\n\n{multiline_suffix}",
                     planner_fn=_mock_planner,
                     env={},
                 )
@@ -720,10 +720,10 @@ class PhaseBPlannerFakeModelTests(unittest.TestCase):
                 ]
             )
 
-            # 不传 edit_mode，验证默认即为追加模式。
+            # 不传 edit_mode，验证默认即为追加模式（通过代码块提供明确含首尾空格与换行的目标后缀）。
             summary = run_desktop_planning(
                 project_input=eprj_file,
-                user_task="只在 R2 原说明末尾追加备注",
+                user_task=f"只在 R2 原说明末尾追加以下内容（逐字保留首尾空格与换行）：\n```\n{suffix}\n```",
                 model_client=fake,
                 task_dir=task_dir,
                 use_eda_probe=False,
