@@ -314,6 +314,7 @@ def _persist_exchange_and_summary(
     stop_reason=None,
     stop_summary=None,
     condition_check=None,
+    designator_check=None,
     planning_correction=None,
     error=None,
     max_rounds=MAX_MODEL_ROUNDS,
@@ -373,6 +374,7 @@ def _persist_exchange_and_summary(
         "stop_reason": stop_reason,
         "stop_summary": stop_summary,
         "condition_check": condition_check,
+        "designator_check": designator_check,
         "recorded_at": _utc_now(),
         "task_dir": str(task_root),
         "project_path": str(project_dir),
@@ -685,6 +687,7 @@ def run_desktop_planning(
                     stop_reason=stop_reason,
                     stop_summary=stop_summary,
                     condition_check=decision.get("condition_check"),
+                    designator_check=decision.get("designator_check"),
                     clarification=clarification,
                     planning_correction=correction_state,
                     max_rounds=max_rounds,
@@ -754,8 +757,10 @@ def run_desktop_planning(
                         or f"用户任务明确指向器件 {', '.join(expected_refs)}，但模型请求查找了未指定的器件 {requested_ref}，已阻止错误目标规划。",
                         details={
                             "expected_designators": expected_refs,
+                            "missing_target_designators": access["missing_target_designators"],
                             "protected_designators": access["protected_designators"],
                             "quoted_only_designators": access["quoted_only_designators"],
+                            "suggested_project_designators": access["suggested_project_designators"],
                             "requested_designator": requested_ref,
                             "reason": access["query_reason"],
                         },
@@ -917,6 +922,7 @@ def run_desktop_planning(
                             "expected_text": proposal_check.get("expected_text"),
                             "actual_text": proposal_check.get("actual_text"),
                             "condition_check": proposal_check.get("condition_check"),
+                            "designator_check": proposal_check.get("designator_check"),
                         }
                         if correction_state["triggered"]:
                             correction_state["followup_outcome"] = f"BLOCKED:{stop_reason}"
@@ -938,6 +944,7 @@ def run_desktop_planning(
                             stop_reason=stop_reason,
                             stop_summary=stop_summary,
                             condition_check=proposal_check.get("condition_check"),
+                            designator_check=proposal_check.get("designator_check"),
                             clarification=stop_summary,
                             planning_correction=correction_state,
                             max_rounds=max_rounds,

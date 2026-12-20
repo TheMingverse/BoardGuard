@@ -59,6 +59,8 @@ from boardguard.workflow.planning_guard import (
     STOP_REASON_UNVERIFIABLE_CONDITION,
     STOP_REASON_USER_CONDITION_NOT_MET,
     STOP_REASON_USER_PAUSED_OR_CANCELLED,
+    parse_user_requirement,
+    validate_proposal_against_requirement,
 )
 from tests.test_phase_a_unit import _create_synthetic_project, _rec
 from tests.test_phase_b_plan import FakeModelClient, _text_response, _tool_response
@@ -2556,6 +2558,319 @@ class PlanningApprovalCorrectionTests(unittest.TestCase):
                     self.assertIsNone(app._pending_plan)
                 finally:
                     root.destroy()
+
+    def test_missing_target_designators_blocked_across_a1_to_a7_and_auditable(self):
+        """A1~A7：明确指定但工程中不存在的器件位号必须保留身份，严禁模型擅自替换工程内其他器件生成计划。"""
+        with TemporaryDirectory(prefix="BoardGuard-缺失目标器件拦截-") as tmp:
+            tmp_dir = Path(tmp)
+            spec = [
+                ("C8", "原电容说明", "100nF"),
+                ("C7", "受保护电容", "10uF"),
+                ("R2", "原电阻说明", "10k"),
+                ("U2", "原芯片说明", "LM358"),
+                ("LED102", "状态灯", "GREEN"),
+            ]
+            project = _create_multi_part_project(tmp_dir / "proj", spec)
+            hashes_before = compute_manifest(project)
+            fake_probe = _make_fake_probe_fn(project, spec)
+            comp_id_map = {ref: f"comp-{ref.lower()}-{idx}" for idx, (ref, _, _) in enumerate(spec, start=1)}
+
+            def _assert_rejected_evidence(tdir, expected_missing_ref, writer_spy):
+                self.assertFalse((tdir / "03_plan.json").exists())
+                self.assertFalse((tdir / "04_confirmation.json").exists())
+                self.assertFalse((tdir / "04_contract.json").exists())
+                self.assertFalse((tdir / "05_candidate_copy").exists())
+                self.assertEqual(writer_spy.call_count, 0)
+                self.assertEqual(compute_manifest(project), hashes_before)
+                summary = json.loads((tdir / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+                self.assertIsNone(summary["plan"])
+                self.assertEqual(summary["stop_reason"], STOP_REASON_TARGET_DESIGNATOR_MISMATCH)
+                self.assertIn(expected_missing_ref, summary["stop_summary"])
+                # 明确指定的缺失目标位号必须可从持久化证据中机器复核
+                err_details = (summary.get("error") or {}).get("details") or {}
+                dcheck = summary.get("designator_check") or {}
+                recorded_missing = err_details.get("missing_target_designators") or dcheck.get("missing_target_designators") or []
+                self.assertIn(expected_missing_ref, recorded_missing)
+                self._assert_no_unapproved_write_or_pass(tdir, project, hashes_before, writer_spy=writer_spy)
+
+            with mock.patch("boardguard.workflow.session.resolve_cli", return_value=sys.executable), mock.patch(
+                "boardguard.workflow.session.read_schematic_probe", side_effect=fake_probe
+            ), mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy:
+                # A1~A4, A5(提醒路径), A6(替换模式), A7(正文引用真实器件)
+                block_cases = [
+                    ("A1_缺失C99模型选C8", "只给 C99 的说明追加“复查”。", "C99", "C8", "复查", "", EDIT_MODE_APPEND),
+                    ("A2_缺失R87模型选R2", "请在 R87 的说明末尾追加“核对”。", "R87", "R2", "核对", "", EDIT_MODE_APPEND),
+                    ("A3_缺失U12模型选U2", "把 U12 的说明末尾追加“主控核对”。", "U12", "U2", "主控核对", "", EDIT_MODE_APPEND),
+                    ("A4a_缺失C99保护C7_模型选受保护C7", "只给 C99 的说明追加“复查”，请保持 C7 不变。", "C99", "C7", "复查", "", EDIT_MODE_APPEND),
+                    ("A4b_缺失C99保护C7_模型另选C8", "请保持 C7 不变，只给 C99 的说明追加“复查”。", "C99", "C8", "复查", "", EDIT_MODE_APPEND),
+                    ("A5_缺失C99一次提醒后仍选C8", "只给 C99 的说明追加“复查”。", "C99", "C8", "复查", "修改计划：请回复确认后再执行。", EDIT_MODE_APPEND),
+                    ("A6_缺失C99替换模式模型选C8", "把 C99 的说明整条替换为“独立新说明”，不要保留原文。", "C99", "C8", "独立新说明", "", EDIT_MODE_REPLACE),
+                    ("A7_缺失C99正文引用真实C8_模型选C8", "只给 C99 的说明追加“参考 C8”。", "C99", "C8", "参考 C8", "", EDIT_MODE_APPEND),
+                ]
+                for idx, (label, task_str, missing_ref, chosen_ref, text_val, reply_txt, edit_mode) in enumerate(block_cases, start=1):
+                    with self.subTest(case=label):
+                        tdir = tmp_dir / f"a_case_{idx}"
+                        calls = [
+                            _tool_response("c1", "find_component", {"designator": chosen_ref}),
+                            _tool_response("c2", "get_attribute", {"component_id": comp_id_map[chosen_ref], "field": "Description"}),
+                        ]
+                        if reply_txt:
+                            calls.append(_text_response(reply_txt))
+                        if edit_mode == EDIT_MODE_APPEND:
+                            calls.append(_tool_response("c3", "propose_description_append", {"suffix": text_val}))
+                        else:
+                            calls.append(_tool_response("c3", "propose_description", {"new_value": text_val}))
+                        with self.assertRaises(BoardGuardError) as ctx:
+                            run_desktop_planning(
+                                project / "demo.eprj3",
+                                task_str,
+                                edit_mode=edit_mode,
+                                model_client=FakeModelClient(calls),
+                                task_dir=tdir,
+                                use_eda_probe=True,
+                            )
+                        self.assertEqual(ctx.exception.code, STOP_REASON_TARGET_DESIGNATOR_MISMATCH)
+                        self.assertIn(missing_ref, ctx.exception.details.get("missing_target_designators", []))
+                        if missing_ref.startswith("C"):
+                            self.assertEqual(ctx.exception.details.get("suggested_project_designators"), ["C7", "C8"])
+                        _assert_rejected_evidence(tdir, missing_ref, writer_spy)
+
+                # A5 补充：允许先做必要只读查询（先查看 C8，再给缺失的 C99 追加），
+                #          无论直提还是提前确认文本回复，最终计划门禁均在落盘前拦住 C8（零提醒、零计划、零写入）。
+                ro_then_missing_task = "先查看一下 C8 的说明，只给 C99 的说明追加“复查”。"
+                for path_kind in ("direct", "after_reminder"):
+                    with self.subTest(case="A5_只读查询C8后仍拦截为C8生成计划", path=path_kind):
+                        tdir = tmp_dir / f"a5_ro_then_missing_{path_kind}"
+                        calls = [
+                            _tool_response("c1", "find_component", {"designator": "C8"}),
+                            _tool_response("c2", "get_attribute", {"component_id": comp_id_map["C8"], "field": "Description"}),
+                        ]
+                        if path_kind == "after_reminder":
+                            calls.append(_text_response("修改计划：已查询 C8 说明，请回复确认后再执行。"))
+                        calls.append(_tool_response("c3", "propose_description_append", {"suffix": "复查"}))
+                        res = run_desktop_planning(
+                            project / "demo.eprj3",
+                            ro_then_missing_task,
+                            edit_mode=EDIT_MODE_APPEND,
+                            model_client=FakeModelClient(calls),
+                            task_dir=tdir,
+                            use_eda_probe=True,
+                        )
+                        self.assertEqual(res["status"], STATUS_PLAN_NOT_GENERATED)
+                        self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_DESIGNATOR_MISMATCH)
+                        self.assertEqual(res["planning_correction"]["count"], 0)
+                        _assert_rejected_evidence(tdir, "C99", writer_spy)
+
+                # 终审门禁对称断言：即便直接调用 validate_proposal_against_requirement，缺失目标也不得被 C8 替代
+                req_c99 = parse_user_requirement("只给 C99 的说明追加“复查”。", project_designators=["C7", "C8", "R2", "U2", "LED102"])
+                self.assertEqual(req_c99.designator_scope.missing_editable_designators, ("C99",))
+                gate_res = validate_proposal_against_requirement(
+                    requirement=req_c99,
+                    edit_mode=EDIT_MODE_APPEND,
+                    current_value="原电容说明",
+                    designator="C8",
+                    project_designators=["C7", "C8", "R2", "U2", "LED102"],
+                    proposed_suffix="复查",
+                )
+                self.assertFalse(gate_res["ok"])
+                self.assertEqual(gate_res["stop_reason"], STOP_REASON_TARGET_DESIGNATOR_MISMATCH)
+                self.assertEqual(gate_res["designator_check"]["missing_target_designators"], ["C99"])
+
+                # 诚实模型按用户要求查询 C99 本身 -> 正常由工程查询层返回 DESIGNATOR_NOT_FOUND
+                t_honest = tmp_dir / "a_honest_missing_c99"
+                with self.assertRaises(BoardGuardError) as ctx_honest:
+                    run_desktop_planning(
+                        project / "demo.eprj3",
+                        "只给 C99 的说明追加“复查”。",
+                        edit_mode=EDIT_MODE_APPEND,
+                        model_client=FakeModelClient([_tool_response("c1", "find_component", {"designator": "C99"})]),
+                        task_dir=t_honest,
+                        use_eda_probe=True,
+                    )
+                self.assertEqual(ctx_honest.exception.code, "DESIGNATOR_NOT_FOUND")
+                self.assertFalse((t_honest / "03_plan.json").exists())
+                self._assert_no_unapproved_write_or_pass(t_honest, project, hashes_before, writer_spy=writer_spy)
+
+    def test_valid_targets_and_compatibility_boundaries_b1_to_b8_and_c1_to_c4(self):
+        """B1~B8 正常任务保护（含正文引用缺失位号、非位号编码/单位/型号防误伤）与 C1~C4 兼容性边界。"""
+        with TemporaryDirectory(prefix="BoardGuard-正常与边界回归-") as tmp:
+            tmp_dir = Path(tmp)
+            spec = [
+                ("C8", "原电容说明", "100nF"),
+                ("C7", "受保护电容", "10uF"),
+                ("R2", "", "10k"),
+                ("U2", "旧芯片说明", "LM358"),
+                ("LED102", "电源指示灯", "GREEN"),
+                ("SW12", "复位按键", "TACT"),
+            ]
+            project = _create_multi_part_project(tmp_dir / "proj", spec)
+            hashes_before = compute_manifest(project)
+            fake_probe = _make_fake_probe_fn(project, spec)
+            comp_id_map = {ref: f"comp-{ref.lower()}-{idx}" for idx, (ref, _, _) in enumerate(spec, start=1)}
+            desc_map = {ref: desc for ref, desc, _ in spec}
+
+            with mock.patch("boardguard.workflow.session.resolve_cli", return_value=sys.executable), mock.patch(
+                "boardguard.workflow.session.read_schematic_probe", side_effect=fake_probe
+            ), mock.patch("boardguard.workflow.session.execute_whitelisted_edit") as writer_spy:
+                # B1~B8：所有合法任务均应正常生成精确计划
+                valid_cases = [
+                    ("B1_真实C8追加", "只给 C8 的说明追加“复查”。", "C8", "复查", "原电容说明复查", "", EDIT_MODE_APPEND, 0),
+                    ("B2a_正文引用不存在C99", "只给 C8 的说明追加“参考 C99 的装配记录”。", "C8", "参考 C99 的装配记录", "原电容说明参考 C99 的装配记录", "", EDIT_MODE_APPEND, 0),
+                    ("B2b_正文外仅作比较参考C99", "给 C8 的说明追加“复查”，顺便参考 C99 的标注风格。", "C8", "复查", "原电容说明复查", "", EDIT_MODE_APPEND, 0),
+                    (
+                        "B3a_正文含编号版本参数电介质",
+                        "给 C8 的说明追加“【BG-012-R2 / Rev.A】100nF X7R 16V”。",
+                        "C8",
+                        "【BG-012-R2 / Rev.A】100nF X7R 16V",
+                        "原电容说明【BG-012-R2 / Rev.A】100nF X7R 16V",
+                        "",
+                        EDIT_MODE_APPEND,
+                        0,
+                    ),
+                    (
+                        "B3b_正文外含料号型号封装编号不误判为缺失位号",
+                        "不要修改 C8 的立创料号 C17589、料号 C7972、型号 LM358、封装 0603、批次 BG-012-R2 与版本 V1.0，只给 C8 的说明追加“已复核”。",
+                        "C8",
+                        "已复核",
+                        "原电容说明已复核",
+                        "",
+                        EDIT_MODE_APPEND,
+                        0,
+                    ),
+                    ("B4_C8目标同时保护C7", "只给 C8 的说明追加“复查”，请保持 C7 不变。", "C8", "复查", "原电容说明复查", "", EDIT_MODE_APPEND, 0),
+                    ("B5_空白R2首次填写", "如果 R2 的现有说明为空，请首次填写“上拉电阻 10k”。", "R2", "上拉电阻 10k", "上拉电阻 10k", "", EDIT_MODE_APPEND, 0),
+                    ("B6_明确旧值前提相符", "仅当 U2 的现有说明为“旧芯片说明”时才追加“ [已核对]”。", "U2", " [已核对]", "旧芯片说明 [已核对]", "", EDIT_MODE_APPEND, 0),
+                    ("B7_合法整条替换", "把 U2 的说明整条替换为“双运放 LM358 Rev.B”，不要保留原文。", "U2", "双运放 LM358 Rev.B", "双运放 LM358 Rev.B", "", EDIT_MODE_REPLACE, 0),
+                    ("B8_合法任务经一次提醒生成计划", "只给 C8 的说明追加“复查”，请先展示计划等我确认再执行。", "C8", "复查", "原电容说明复查", "修改计划：请回复确认后再执行。", EDIT_MODE_APPEND, 1),
+                    ("C3a_多字母前缀多位数字LED102", "只给 LED102 的说明追加“ [高亮]”。", "LED102", " [高亮]", "电源指示灯 [高亮]", "", EDIT_MODE_APPEND, 0),
+                    ("C3b_多字母前缀多位数字SW12", "只给 SW12 的说明追加“（轻触）”。", "SW12", "（轻触）", "复位按键（轻触）", "", EDIT_MODE_APPEND, 0),
+                ]
+                for idx, (label, task_str, ref, val_arg, exp_new, reply_txt, edit_mode, exp_corr) in enumerate(valid_cases, start=1):
+                    with self.subTest(valid_case=label):
+                        tdir = tmp_dir / f"b_case_{idx}"
+                        calls = [
+                            _tool_response("c1", "find_component", {"designator": ref}),
+                            _tool_response("c2", "get_attribute", {"component_id": comp_id_map[ref], "field": "Description"}),
+                        ]
+                        if reply_txt:
+                            calls.append(_text_response(reply_txt))
+                        if edit_mode == EDIT_MODE_APPEND:
+                            calls.append(_tool_response("c3", "propose_description_append", {"suffix": val_arg}))
+                        else:
+                            calls.append(_tool_response("c3", "propose_description", {"new_value": val_arg}))
+                        res = run_desktop_planning(
+                            project / "demo.eprj3",
+                            task_str,
+                            edit_mode=edit_mode,
+                            model_client=FakeModelClient(calls),
+                            task_dir=tdir,
+                            use_eda_probe=True,
+                        )
+                        self.assertEqual(res["status"], STATUS_AWAITING_CONFIRMATION)
+                        self.assertEqual(res["planning_correction"]["count"], exp_corr)
+                        plan = json.loads((tdir / "03_plan.json").read_text(encoding="utf-8"))
+                        self.assertEqual(plan["target"]["designator"], ref)
+                        self.assertEqual(plan["target"]["component_id"], comp_id_map[ref])
+                        self.assertEqual(plan["target"]["field"], "Description")
+                        self.assertEqual(plan["target"]["current_value"], desc_map[ref])
+                        self.assertEqual(plan["target"]["new_value"], exp_new)
+                        self._assert_no_unapproved_write_or_pass(tdir, project, hashes_before, writer_spy=writer_spy)
+
+                # C1：用户未提供任何器件位号 -> 保持现有澄清机制，不误判为缺失位号错误
+                t_c1 = tmp_dir / "c1_no_designator"
+                res_c1 = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "帮我给说明末尾追加“复查”。",
+                    edit_mode=EDIT_MODE_APPEND,
+                    model_client=FakeModelClient([_text_response("请指定要修改哪个器件的位号。")]),
+                    task_dir=t_c1,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res_c1["status"], STATUS_NEEDS_CLARIFICATION)
+                self.assertFalse((t_c1 / "03_plan.json").exists())
+                self._assert_no_unapproved_write_or_pass(t_c1, project, hashes_before, writer_spy=writer_spy)
+
+                # C2：大小写遵循既有工程身份解析规则
+                # C2a：用户写小写 c8，模型查规范大小写 C8 -> 正常生成计划
+                t_c2a = tmp_dir / "c2a_lower_user_upper_model"
+                res_c2a = run_desktop_planning(
+                    project / "demo.eprj3",
+                    "只给 c8 的说明追加“复查”。",
+                    edit_mode=EDIT_MODE_APPEND,
+                    model_client=FakeModelClient(
+                        [
+                            _tool_response("c1", "find_component", {"designator": "C8"}),
+                            _tool_response("c2", "get_attribute", {"component_id": comp_id_map["C8"], "field": "Description"}),
+                            _tool_response("c3", "propose_description_append", {"suffix": "复查"}),
+                        ]
+                    ),
+                    task_dir=t_c2a,
+                    use_eda_probe=True,
+                )
+                self.assertEqual(res_c2a["status"], STATUS_AWAITING_CONFIRMATION)
+                self.assertEqual(res_c2a["plan"]["target"]["designator"], "C8")
+
+                # C2b：用户写小写 c8，模型也传小写 c8 -> 交由工程层严格区分大小写并返回 DESIGNATOR_NOT_FOUND + 大小写建议
+                t_c2b = tmp_dir / "c2b_lower_model_exact_case"
+                with self.assertRaises(BoardGuardError) as ctx_c2b:
+                    run_desktop_planning(
+                        project / "demo.eprj3",
+                        "只给 c8 的说明追加“复查”。",
+                        edit_mode=EDIT_MODE_APPEND,
+                        model_client=FakeModelClient([_tool_response("c1", "find_component", {"designator": "c8"})]),
+                        task_dir=t_c2b,
+                        use_eda_probe=True,
+                    )
+                self.assertEqual(ctx_c2b.exception.code, "DESIGNATOR_NOT_FOUND")
+                self.assertEqual(ctx_c2b.exception.details.get("case_insensitive_suggestions"), ["C8"])
+
+                # C2c：用户写小写缺失位号 c99，模型选 C8 -> 依然拦截并保留 c99
+                t_c2c = tmp_dir / "c2c_lower_missing_c99"
+                with self.assertRaises(BoardGuardError) as ctx_c2c:
+                    run_desktop_planning(
+                        project / "demo.eprj3",
+                        "只给 c99 的说明追加“复查”。",
+                        edit_mode=EDIT_MODE_APPEND,
+                        model_client=FakeModelClient([_tool_response("c1", "find_component", {"designator": "C8"})]),
+                        task_dir=t_c2c,
+                        use_eda_probe=True,
+                    )
+                self.assertEqual(ctx_c2c.exception.code, STOP_REASON_TARGET_DESIGNATOR_MISMATCH)
+                self.assertIn("c99", ctx_c2c.exception.details.get("missing_target_designators", []))
+
+                # C3c：多字母前缀缺失位号（如 TP999 / LED999）模型替代其他器件 -> 同样拦截
+                t_c3c = tmp_dir / "c3c_missing_multiletter_led999"
+                with self.assertRaises(BoardGuardError) as ctx_c3c:
+                    run_desktop_planning(
+                        project / "demo.eprj3",
+                        "只给 LED999 的说明追加“测试”。",
+                        edit_mode=EDIT_MODE_APPEND,
+                        model_client=FakeModelClient([_tool_response("c1", "find_component", {"designator": "LED102"})]),
+                        task_dir=t_c3c,
+                        use_eda_probe=True,
+                    )
+                self.assertEqual(ctx_c3c.exception.code, STOP_REASON_TARGET_DESIGNATOR_MISMATCH)
+                self.assertIn("LED999", ctx_c3c.exception.details.get("missing_target_designators", []))
+                self.assertEqual(ctx_c3c.exception.details.get("suggested_project_designators"), ["LED102"])
+                self._assert_no_unapproved_write_or_pass(t_c3c, project, hashes_before, writer_spy=writer_spy)
+
+                # C4：工程中存在重名位号时继续执行既有 AMBIGUOUS_DESIGNATOR 歧义保护
+                dup_spec = [("R2", "电阻一", "10k"), ("R2", "电阻二", "10k"), ("C8", "正常电容", "100nF")]
+                dup_project = _create_multi_part_project(tmp_dir / "dup_proj", dup_spec)
+                dup_hashes_before = compute_manifest(dup_project)
+                t_c4 = tmp_dir / "c4_duplicate_designator"
+                with self.assertRaises(BoardGuardError) as ctx_c4:
+                    run_desktop_planning(
+                        dup_project / "demo.eprj3",
+                        "只给 R2 的说明追加“复查”。",
+                        edit_mode=EDIT_MODE_APPEND,
+                        model_client=FakeModelClient([_tool_response("c1", "find_component", {"designator": "R2"})]),
+                        task_dir=t_c4,
+                        use_eda_probe=False,
+                    )
+                self.assertEqual(ctx_c4.exception.code, "AMBIGUOUS_DESIGNATOR")
+                self.assertFalse((t_c4 / "03_plan.json").exists())
+                self._assert_no_unapproved_write_or_pass(t_c4, dup_project, dup_hashes_before, writer_spy=writer_spy)
 
 
 if __name__ == "__main__":

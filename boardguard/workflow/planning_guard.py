@@ -245,6 +245,29 @@ _REFERENCE_ONLY_FOR_REF_RE = re.compile(
 _GENERIC_REF_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:(?:R|C|U|L|Q|D|J|F|K|Y|T|P|SW|TP|FB|CN|LED|CON)\d{1,5}[A-Za-z]?)(?![A-Za-z0-9_])"
 )
+# 显式标明“位号/器件/元件”的缺失目标位号（允许任意 1~4 字母前缀 + 1~5 位数字）
+_EXPLICIT_LABELLED_REF_RE = re.compile(
+    r"(?:位号|器件位号|元件位号|器件|元件)(?:为|是|[：:])?\s*([A-Za-z]{1,4}\d{1,5}[A-Za-z]?)(?![A-Za-z0-9_.-])"
+)
+# 指令正文（引号外）中裸写的常见 EDA 器件位号：排除型号、料号、版本号、电介质代码（X7R/C0G）、电气单位与记录编号
+_STANDARD_REF_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?:"
+    r"(?:IC|SW|TP|FB|CN|JP|RN|RV|VR|ZD|CR|BT|BZ|LS|MK|SP|NT|MH|FD|"
+    r"LED|CON|BAT|ANT|TVS|ESD|OSC|PWR|REG|KEY|BTN|USB|XTAL|FUSE|CONN|TEST)"
+    r"(?:0|[1-9]\d{0,3})"
+    r"|(?:U|Q|D)(?:0|[1-9]\d{0,3})[A-Da-d]?"
+    r"|(?:R|C|L|J|F|K|Y|T|S|X|Z|B|H|M)(?:0|[1-9]\d{0,3})"
+    r")"
+    r"(?![A-Za-z0-9_.-])",
+    re.IGNORECASE,
+)
+_NON_DESIGNATOR_LEFT_RE = re.compile(
+    r"(?:型号|料号|采购号|采购料号|立创编号|立创料号|商品编号|供应商编号|"
+    r"物料编码|编码|记录编号|编号|批次号?|版本号?|版本|封装|MPN|BOM|LCSC|SKU|P/N|PN)\s*(?:为|是|[：:=])?\s*$",
+    re.IGNORECASE,
+)
+_REF_PREFIX_SPLIT_RE = re.compile(r"^([A-Za-z]+)(\d+)([A-Za-z]*)$")
 
 # 6) 用户编辑方式显式要求（用于 P1 双向模式冲突校验）
 _EXPLICIT_REPLACE_STRONG_RE = re.compile(
@@ -411,11 +434,14 @@ class PreconditionSpec:
 @dataclass
 class DesignatorScope:
     editable_designators: tuple[str, ...] = ()
+    existing_editable_designators: tuple[str, ...] = ()
+    missing_editable_designators: tuple[str, ...] = ()
     protected_designators: tuple[str, ...] = ()
     query_designators: tuple[str, ...] = ()
     condition_designators: tuple[str, ...] = ()
     reference_designators: tuple[str, ...] = ()
     quoted_only_designators: tuple[str, ...] = ()
+    missing_instruction_designators: tuple[str, ...] = ()
     conflicting_designators: tuple[str, ...] = ()
     all_instruction_designators: tuple[str, ...] = ()
 
@@ -623,7 +649,8 @@ def _find_refs_in_text(text, project_designators=None):
         known = [str(ref).strip() for ref in project_designators if isinstance(ref, str) and str(ref).strip()]
         hits = []
         for ref in known:
-            pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(ref)}(?![A-Za-z0-9_])", re.IGNORECASE)
+            bound = r"[A-Za-z0-9_]" if ("-" in ref or "." in ref) else r"[A-Za-z0-9_.-]"
+            pat = re.compile(rf"(?<!{bound}){re.escape(ref)}(?!{bound})", re.IGNORECASE)
             for m in pat.finditer(text):
                 hits.append((m.start(), m.end(), ref))
         hits.sort(key=lambda item: (item[0], -(item[1] - item[0])))
@@ -632,6 +659,96 @@ def _find_refs_in_text(text, project_designators=None):
     for m in _GENERIC_REF_TOKEN_RE.finditer(text):
         hits.append((m.start(), m.end(), m.group(0)))
     return hits
+
+
+def _find_all_refs_in_text(text, project_designators=None):
+    """同时提取工程中实际存在的位号与用户明确写出但工程中不存在的位号。
+
+    返回非重叠的 `(start, end, ref_text, exists_in_project)` 列表：
+    - 工程内实际存在的位号按工程原大小写规范化；
+    - 工程中不存在的位号保留用户书写原样，且排除型号/料号/编号/版本/封装/电气参数误判。
+    """
+    if not text:
+        return []
+    known = [str(ref).strip() for ref in (project_designators or []) if isinstance(ref, str) and str(ref).strip()]
+    known_by_cf = {ref.casefold(): ref for ref in known}
+
+    hits = []
+    occupied = []
+
+    def _overlaps(s, e):
+        return any(not (e <= os_ or s >= oe_) for os_, oe_ in occupied)
+
+    # 1) 优先匹配工程中实际存在的位号（按长度降序避免前缀截断）
+    for ref in sorted(known, key=len, reverse=True):
+        bound = r"[A-Za-z0-9_]" if ("-" in ref or "." in ref) else r"[A-Za-z0-9_.-]"
+        pat = re.compile(rf"(?<!{bound}){re.escape(ref)}(?!{bound})", re.IGNORECASE)
+        for m in pat.finditer(text):
+            s, e = m.span()
+            if _overlaps(s, e):
+                continue
+            occupied.append((s, e))
+            hits.append((s, e, ref, True))
+
+    # 2) 匹配带“位号/器件/元件”显式前缀的缺失位号
+    for m in _EXPLICIT_LABELLED_REF_RE.finditer(text):
+        token = m.group(1)
+        s, e = m.span(1)
+        if _overlaps(s, e):
+            continue
+        if token.casefold() in known_by_cf:
+            occupied.append((s, e))
+            hits.append((s, e, known_by_cf[token.casefold()], True))
+            continue
+        occupied.append((s, e))
+        hits.append((s, e, token, False))
+
+    # 3) 匹配指令文本中裸写的标准 EDA 器件位号，跳过非位号元标签前缀（料号/型号/编号/版本/封装等）
+    for m in _STANDARD_REF_TOKEN_RE.finditer(text):
+        token = m.group(0)
+        s, e = m.span()
+        if _overlaps(s, e):
+            continue
+        left_ctx = text[max(0, s - 16) : s]
+        if _NON_DESIGNATOR_LEFT_RE.search(left_ctx):
+            continue
+        if token.casefold() in known_by_cf:
+            occupied.append((s, e))
+            hits.append((s, e, known_by_cf[token.casefold()], True))
+            continue
+        occupied.append((s, e))
+        hits.append((s, e, token, False))
+
+    hits.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    return hits
+
+
+def _suggest_project_designators(missing_refs, project_designators, *, limit=6):
+    """从当前工程真实位号清单中筛选与缺失目标同前缀的候选器件，仅供提示参考，绝不自动替换。"""
+    known = [str(ref).strip() for ref in (project_designators or []) if isinstance(ref, str) and str(ref).strip()]
+    if not known or not missing_refs:
+        return []
+    prefixes = set()
+    for ref in missing_refs:
+        m = _REF_PREFIX_SPLIT_RE.match(str(ref).strip())
+        if m:
+            prefixes.add(m.group(1).casefold())
+    if not prefixes:
+        return []
+
+    def _nat_key(ref_str):
+        m = _REF_PREFIX_SPLIT_RE.match(ref_str)
+        if m:
+            return (m.group(1).casefold(), int(m.group(2)), m.group(3).casefold())
+        return (ref_str.casefold(), 0, "")
+
+    matched = []
+    for ref in known:
+        m = _REF_PREFIX_SPLIT_RE.match(ref)
+        if m and m.group(1).casefold() in prefixes:
+            matched.append(ref)
+    matched.sort(key=_nat_key)
+    return matched[:limit]
 
 
 def _invert_precondition_kind(kind):
@@ -740,9 +857,9 @@ def _extract_precondition(raw_text, placeholder_text, spans, project_designators
             )
             continue
 
-        # 提取条件子句中提到的器件位号（用于后续核对是否跨器件前提）
+        # 提取条件子句中提到的器件位号（保留工程内及工程外明确位号，用于核对跨器件或缺失器件前提）
         cond_refs = []
-        for _, _, ref in _find_refs_in_text(cond_body, project_designators):
+        for _, _, ref, _ in _find_all_refs_in_text(cond_body, project_designators):
             if not any(existing.casefold() == ref.casefold() for existing in cond_refs):
                 cond_refs.append(ref)
         subj_ref = cond_refs[0] if len(cond_refs) == 1 else None
@@ -1319,11 +1436,12 @@ def _detect_requested_edit_style(stripped_text):
 
 
 def analyze_designator_roles(requirement, project_designators):
-    """区分用户指令中的修改对象、受保护对象、只读查询对象、条件主语与仅出现在引用正文中的位号。"""
+    """区分用户指令中的修改对象（含工程内/缺失）、受保护对象、只读查询对象、条件主语与仅出现在引用正文中的位号。"""
     req = requirement if isinstance(requirement, UserRequirement) else parse_user_requirement(requirement)
-    known = [str(ref).strip() for ref in (project_designators or []) if isinstance(ref, str) and str(ref).strip()]
-    if not known:
+    if project_designators is None:
         return DesignatorScope()
+    known = [str(ref).strip() for ref in project_designators if isinstance(ref, str) and str(ref).strip()]
+    known_cf = {ref.casefold() for ref in known}
 
     instruction_text = req.instruction_text or _build_stripped_text(
         req.raw_text,
@@ -1332,15 +1450,25 @@ def analyze_designator_roles(requirement, project_designators):
         meta_only_designator=True,
     )
 
-    raw_refs = {ref for _, _, ref in _find_refs_in_text(req.raw_text, known)}
-    instr_refs = {ref for _, _, ref in _find_refs_in_text(instruction_text, known)}
-    quoted_only = tuple(sorted(raw_refs - instr_refs))
+    raw_refs_map = {}
+    for _, _, ref, _ in _find_all_refs_in_text(req.raw_text, known):
+        raw_refs_map.setdefault(ref.casefold(), ref)
+
+    instr_refs_map = {}
+    for _, _, ref, _ in _find_all_refs_in_text(instruction_text, known):
+        instr_refs_map.setdefault(ref.casefold(), ref)
+
+    instr_refs = set(instr_refs_map.values())
+    quoted_only = tuple(sorted(ref for cf, ref in raw_refs_map.items() if cf not in instr_refs_map))
 
     if not instr_refs:
         return DesignatorScope(
             quoted_only_designators=quoted_only,
             all_instruction_designators=(),
         )
+
+    def _canon(ref_str):
+        return instr_refs_map.get(ref_str.casefold(), ref_str)
 
     editable_set = set()
     protected_set = set()
@@ -1356,7 +1484,7 @@ def analyze_designator_roles(requirement, project_designators):
         sub_clauses.extend(parts or [seg])
 
     for sub in sub_clauses:
-        ref_hits = _find_refs_in_text(sub, known)
+        ref_hits = _find_all_refs_in_text(sub, known)
         if not ref_hits:
             continue
 
@@ -1394,7 +1522,8 @@ def analyze_designator_roles(requirement, project_designators):
         has_query_cue = bool(_QUERY_DIRECTIVE_FOR_REF_RE.search(sub))
         has_ref_cue = bool(_REFERENCE_ONLY_FOR_REF_RE.search(sub))
 
-        for start, end, ref in ref_hits:
+        for start, end, raw_ref, _exists in ref_hits:
+            ref = _canon(raw_ref)
             in_exception = any(es <= start and end <= ee for es, ee in exception_ranges)
             if in_exception:
                 # 位于“除了 <位号> 以外”中的位号属于保护例外的候选目标，不标为受保护
@@ -1429,33 +1558,46 @@ def analyze_designator_roles(requirement, project_designators):
         if len(candidate_fallback) == 1:
             editable_set.update(candidate_fallback)
 
+    existing_editable = tuple(sorted(r for r in editable_set if r.casefold() in known_cf))
+    missing_editable = tuple(sorted(r for r in editable_set if r.casefold() not in known_cf))
+    missing_instruction = tuple(sorted(r for r in instr_refs if r.casefold() not in known_cf))
     conflicting = tuple(sorted(editable_set & protected_set))
     return DesignatorScope(
         editable_designators=tuple(sorted(editable_set)),
+        existing_editable_designators=existing_editable,
+        missing_editable_designators=missing_editable,
         protected_designators=tuple(sorted(protected_set)),
         query_designators=tuple(sorted(query_set)),
         condition_designators=tuple(sorted(condition_set)),
         reference_designators=tuple(sorted(reference_set)),
         quoted_only_designators=quoted_only,
+        missing_instruction_designators=missing_instruction,
         conflicting_designators=conflicting,
         all_instruction_designators=tuple(sorted(instr_refs)),
     )
 
 
 def evaluate_designator_access(requirement, requested_designator, project_designators):
-    """统一评估某器件位号是否允许「只读查询」与「生成修改计划」。"""
+    """统一评估某器件位号是否允许「只读查询」与「生成修改计划」（严格保留工程中不存在的明确目标身份）。"""
     req = requirement if isinstance(requirement, UserRequirement) else parse_user_requirement(requirement, project_designators=project_designators)
-    scope = analyze_designator_roles(req, project_designators) if project_designators else req.designator_scope
+    scope = analyze_designator_roles(req, project_designators) if project_designators is not None else req.designator_scope
+    missing_targets = list(scope.missing_editable_designators)
+    suggestions = _suggest_project_designators(missing_targets or list(scope.missing_instruction_designators), project_designators)
 
     if not isinstance(requested_designator, str) or not requested_designator.strip():
         return {
             "allowed_for_query": True,
             "allowed_for_edit": True,
             "reason": None,
+            "query_reason": None,
             "message": None,
+            "edit_message": None,
             "editable_designators": list(scope.editable_designators),
+            "existing_editable_designators": list(scope.existing_editable_designators),
+            "missing_target_designators": missing_targets,
             "protected_designators": list(scope.protected_designators),
             "quoted_only_designators": list(scope.quoted_only_designators),
+            "suggested_project_designators": suggestions,
             "scope": scope,
         }
 
@@ -1473,7 +1615,13 @@ def evaluate_designator_access(requirement, requested_designator, project_design
     in_quoted_only = any(r.casefold() == req_cf for r in quoted_only)
     in_all_instr = any(r.casefold() == req_cf for r in all_instr)
 
-    # 1) 先判定修改计划权限（始终严格保护受保护器件、正文引用位号与未指定器件）
+    suggestion_hint = (
+        f"（当前工程中存在的同前缀候选器件：{'、'.join(suggestions)}；未经用户明确重新指定，禁止自动替换目标）"
+        if suggestions
+        else "（未经用户明确重新指定，禁止自动替换目标）"
+    )
+
+    # 1) 先判定修改计划权限（始终严格拦截：自相矛盾、缺失目标被替代、受保护器件、正文引用位号与未指定器件）
     allowed_for_edit = True
     edit_reason = None
     edit_msg = None
@@ -1485,6 +1633,30 @@ def evaluate_designator_access(requirement, requested_designator, project_design
             f"任务中同时要求修改器件 {req_ref} 又要求保持 {req_ref} 不变，约束互相矛盾；"
             "已安全停止，未生成修改计划，也未修改工程。"
         )
+    elif missing_targets and not in_editable:
+        allowed_for_edit = False
+        missing_text = ", ".join(missing_targets)
+        if in_protected:
+            edit_reason = "missing_target_and_protected_designator_selected"
+            edit_msg = (
+                f"用户任务明确指向器件 {missing_text}，但当前工程中不存在 {missing_text}；"
+                f"模型却选择了用户明确保护的器件 {req_ref}（保持不变/禁止修改），已阻止错误目标规划{suggestion_hint}。"
+                "当前未生成修改计划，也未修改工程。"
+            )
+        elif in_quoted_only:
+            edit_reason = "missing_target_and_quoted_designator_selected"
+            edit_msg = (
+                f"用户任务明确指向器件 {missing_text}，但当前工程中不存在 {missing_text}；"
+                f"模型却选择了仅出现在说明正文中的器件 {req_ref}（正文引用不具备修改权限），已阻止错误目标规划{suggestion_hint}。"
+                "当前未生成修改计划，也未修改工程。"
+            )
+        else:
+            edit_reason = "missing_target_designator_substituted"
+            edit_msg = (
+                f"用户任务明确指向器件 {missing_text}，但当前工程中不存在器件 {missing_text}；"
+                f"模型擅自选择了其他器件 {req_ref}，已阻止错误目标规划{suggestion_hint}。"
+                "当前未生成修改计划，也未修改工程。"
+            )
     elif in_protected:
         allowed_for_edit = False
         edit_reason = "protected_designator_selected"
@@ -1504,13 +1676,18 @@ def evaluate_designator_access(requirement, requested_designator, project_design
     elif not editable and all_instr and not in_all_instr:
         allowed_for_edit = False
         edit_reason = "quoted_only_designator_selected" if in_quoted_only else "unmentioned_designator_selected"
+        missing_hint = (
+            f"（其中 {', '.join(scope.missing_instruction_designators)} 在当前工程中不存在）"
+            if scope.missing_instruction_designators
+            else ""
+        )
         edit_msg = (
-            f"用户任务明确指向器件 {', '.join(all_instr)}，但模型请求了未指定的器件 {req_ref}，"
+            f"用户任务明确指向器件 {', '.join(all_instr)}{missing_hint}，但模型请求了未指定的器件 {req_ref}，"
             "已阻止错误目标规划；当前未生成修改计划，也未修改工程。"
         )
 
     # 2) 再判定 find_component 只读查询权限：允许必要的只读查询（纯只读任务或显式查询对象），
-    #    但对编辑任务中未要求查询的受保护/错目标位号在查询入口即刻拦截。
+    #    但对编辑任务中未要求查询的替代/受保护/错目标位号在查询入口即刻拦截。
     if req.readonly_query_only:
         allowed_query_set = query_refs or all_instr
         if allowed_query_set and not any(r.casefold() == req_cf for r in allowed_query_set):
@@ -1541,8 +1718,11 @@ def evaluate_designator_access(requirement, requested_designator, project_design
         "message": query_msg if not allowed_for_query else edit_msg,
         "edit_message": edit_msg,
         "editable_designators": editable,
+        "existing_editable_designators": list(scope.existing_editable_designators),
+        "missing_target_designators": missing_targets,
         "protected_designators": protected,
         "quoted_only_designators": quoted_only,
+        "suggested_project_designators": suggestions,
         "scope": scope,
     }
 
@@ -1625,7 +1805,7 @@ def parse_user_requirement(user_task, *, project_designators=None):
         forbid_leading_space=forbid_leading_space,
         target_text_spec=target_spec,
     )
-    if project_designators:
+    if project_designators is not None:
         req.designator_scope = analyze_designator_roles(req, project_designators)
         if req.designator_scope.conflicting_designators:
             req.contradiction = True
@@ -1913,8 +2093,8 @@ def assess_planning_readiness(req, *, edit_mode="append", current_value=None, de
             "message": default_stop_summary(STOP_REASON_READONLY_QUERY_ONLY),
         }
 
-    # 5b. 器件角色与单器件修改范围校验（防止将受保护器件、引用位号或非目标器件带入正式计划）
-    if project_designators:
+    # 5b. 器件角色与单器件修改范围校验（防止将缺失目标替代件、受保护器件、引用位号或非目标器件带入正式计划）
+    if project_designators is not None:
         scope = analyze_designator_roles(req, project_designators)
         if scope.conflicting_designators:
             return {
@@ -1953,6 +2133,15 @@ def assess_planning_readiness(req, *, edit_mode="append", current_value=None, de
                     "stop_reason": STOP_REASON_TARGET_DESIGNATOR_MISMATCH,
                     "detail": access["reason"] or "target_designator_not_editable",
                     "message": access["edit_message"] or default_stop_summary(STOP_REASON_TARGET_DESIGNATOR_MISMATCH),
+                    "designator_check": {
+                        "requested_designator": designator,
+                        "expected_designators": access["editable_designators"],
+                        "missing_target_designators": access["missing_target_designators"],
+                        "protected_designators": access["protected_designators"],
+                        "quoted_only_designators": access["quoted_only_designators"],
+                        "suggested_project_designators": access["suggested_project_designators"],
+                        "reason": access["reason"],
+                    },
                 }
 
     # 6. 工程前提条件校验（包含不可靠条件澄清、跨器件前提澄清，以及依赖真实 current_value 的精确旧值/空值比对）
@@ -2166,6 +2355,7 @@ def evaluate_text_only_reply(
             "skipped_reason": f"readiness_blocked:{readiness['detail']}",
             "stop_summary": readiness["message"] or default_stop_summary(readiness["stop_reason"]),
             "condition_check": readiness.get("condition_check"),
+            "designator_check": readiness.get("designator_check"),
         }
 
     # 2. 尚未完成两步只读查询（find_component + get_attribute）时，绝不允许自动纠正。
@@ -2288,6 +2478,7 @@ def validate_proposal_against_requirement(
             "expected_text": None,
             "actual_text": proposed_suffix if edit_mode == "append" else proposed_new_value,
             "condition_check": readiness.get("condition_check"),
+            "designator_check": readiness.get("designator_check"),
         }
 
     # P1-5：替换模式下，用户明确要求保留原文并追加内容时，模型不得删改原有说明。
