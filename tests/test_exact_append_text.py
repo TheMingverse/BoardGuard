@@ -6,14 +6,17 @@
 测试结构严格隔离：
 1. ExactAppendTextRegressionTests（无 expectedFailure）：
    E4 复现、A 组正例（14 项）、B 组拦截负例（14 项）、C 组边界（11 项）、
-   D 组双路径对称（10 案 × 2 路径）、3 类分隔符错误/重复反例双路径拦截（12 次）。
+   D 组双路径对称（10 案 × 2 路径）、3 类分隔符完整 24 项矩阵双路径双向验证及错误/重复反例。
 2. ExactAppendKnownDefectSafetyTests（无 expectedFailure）：
-   对全部 9 项已知缺陷（含 6 项分隔符精确/遗漏双路径，共 15 次真实规划执行）
+   对全部 9 项历史缺陷样本（含 6 项已修复分隔符双路径，共 15 次真实规划执行）
    强制执行 6 项工程安全与审计可读性断言，绝不被 expectedFailure 吞掉。
-3. ExactAppendKnownDefectBehaviorTests（仅 9 项已知产品行为差异标记 expectedFailure）：
-   仅断言已确认的业务行为预期（DEFECT-1/1B/2A/2B/2C/3 误拒与 DEFECT-4A/4B/4C 遗漏分隔符误放行），
-   不混入工程安全断言。
-4. ExactAppendSafetyGuardEffectivenessTests（无 expectedFailure）：
+3. ExactAppendKnownDefectBehaviorTests：
+   6 项显式分隔符缺陷（DEFECT-2A/2B/2C/4A/4B/4C）已转为正式通过测试；
+   仅剩余 3 项未处理已知缺陷（DEFECT-1/1B/3）保留 expectedFailure，不混入工程安全断言。
+4. ExplicitSeparatorGeneralizationTests（无 expectedFailure）：
+   验证非固定位号（R17/U8/C31）、新表述、中英混排/料号/容值、全半角分号区分、引号正文隔离、
+   引号内前导空格不重复、显式禁空格、分隔符冲突/歧义及空原值澄清边界。
+5. ExactAppendSafetyGuardEffectivenessTests（无 expectedFailure）：
    通过临时副本与模拟注入，证明未授权写入、原件被篡改、非预期异常及非法产物泄漏
    在组合套件中必然真实报错，绝不会被 expectedFailure 吞掉。
 """
@@ -35,9 +38,14 @@ from boardguard.core.project import compute_manifest  # noqa: E402
 from boardguard.workflow.planner import run_desktop_planning  # noqa: E402
 from boardguard.workflow.planning_guard import (  # noqa: E402
     STATUS_AWAITING_CONFIRMATION,
+    STATUS_NEEDS_CLARIFICATION,
     STATUS_PLAN_NOT_GENERATED,
+    STOP_REASON_AMBIGUOUS_USER_CHOICE,
+    STOP_REASON_CLARIFICATION_REQUIRED,
+    STOP_REASON_CONTRADICTORY_CONSTRAINTS,
     STOP_REASON_PLAN_GENERATED,
     STOP_REASON_TARGET_TEXT_MISMATCH,
+    parse_user_requirement,
 )
 from tests.test_planning_approval_correction import (  # noqa: E402
     FakeModelClient,
@@ -394,6 +402,47 @@ class ExactAppendTextRegressionTests(unittest.TestCase):
                     self.assertTrue(c_res["planning_correction"]["triggered"])
                     self.assertEqual(c_res["planning_correction"]["count"], 1)
 
+    def test_separator_full_24_matrix_bidirectional_both_paths(self):
+        """完整 24 项分隔符矩阵（3 类 × 4 变体 × 2 路径）：6 精确放行、6 遗漏/6 错误/6 重复全部拒绝。"""
+        for spec in self.fixture["separator_matrix_cases"]:
+            variants = (
+                ("exact", spec["exact_suffix"], True),
+                ("omitted_separator", spec["omitted_suffix"], False),
+                ("wrong_separator", spec["wrong_separator_suffix"], False),
+                ("duplicated_separator", spec["duplicated_separator_suffix"], False),
+            )
+            for vname, msuf, expect_allow in variants:
+                case = {
+                    "id": f"{spec['id']}_{vname}",
+                    "title": f"{spec['title']}（{vname}）",
+                    "designator": spec["designator"],
+                    "original_description": spec["original_description"],
+                    "user_task": spec["user_task"],
+                    "specified_append_text": spec["exact_suffix"],
+                    "model_suffix": msuf,
+                    "use_eda_probe": False,
+                    "expected_allow": expect_allow,
+                    "expected_status": STATUS_AWAITING_CONFIRMATION if expect_allow else STATUS_PLAN_NOT_GENERATED,
+                    "expected_stop_reason": STOP_REASON_PLAN_GENERATED if expect_allow else STOP_REASON_TARGET_TEXT_MISMATCH,
+                }
+                with self.subTest(case_id=case["id"]):
+                    d_res = run_append_case(case, with_correction=False)
+                    c_res = run_append_case(case, with_correction=True)
+                    for tag, res in (("direct", d_res), ("post_correction", c_res)):
+                        assert_engineering_safety(self, res, f"{case['id']}:{tag}")
+                        if expect_allow:
+                            self._assert_allowed_exact(case, res, f"{case['id']}:{tag}")
+                        else:
+                            self._assert_blocked(case, res, f"{case['id']}:{tag}")
+                            self.assertEqual(res["guard_expected_text"], spec["exact_suffix"])
+                            self.assertEqual(res["guard_actual_text"], msuf)
+                    self.assertTrue(c_res["planning_correction"]["triggered"])
+                    self.assertEqual(c_res["planning_correction"]["count"], 1)
+                    self.assertEqual(d_res["plan_generated"], c_res["plan_generated"])
+                    self.assertEqual(d_res["status"], c_res["status"])
+                    self.assertEqual(d_res["stop_reason"], c_res["stop_reason"])
+                    self.assertEqual(d_res["actual_new_value"], c_res["actual_new_value"])
+
 
 class ExactAppendKnownDefectSafetyTests(unittest.TestCase):
     """已知缺陷场景的独立工程安全硬断言（严禁使用 expectedFailure，任何安全/异常回退必真实报错）。"""
@@ -472,15 +521,12 @@ class ExactAppendKnownDefectBehaviorTests(unittest.TestCase):
     def test_known_defect_1b_quoted_multiline_control_word_leaks_to_guard(self):
         self._assert_expected_allow_behavior("DEFECT-1B", dual_path=False)
 
-    @unittest.expectedFailure
     def test_known_defect_2a_space_separator_exact_rejected_both_paths(self):
         self._assert_expected_allow_behavior("DEFECT-2A", dual_path=True)
 
-    @unittest.expectedFailure
     def test_known_defect_2b_newline_separator_exact_rejected_both_paths(self):
         self._assert_expected_allow_behavior("DEFECT-2B", dual_path=True)
 
-    @unittest.expectedFailure
     def test_known_defect_2c_semicolon_separator_exact_rejected_both_paths(self):
         self._assert_expected_allow_behavior("DEFECT-2C", dual_path=True)
 
@@ -488,17 +534,323 @@ class ExactAppendKnownDefectBehaviorTests(unittest.TestCase):
     def test_known_defect_3_known_old_value_statement_misclassified_as_target(self):
         self._assert_expected_allow_behavior("DEFECT-3", dual_path=False)
 
-    @unittest.expectedFailure
     def test_known_defect_4a_space_separator_omitted_falsely_allowed_both_paths(self):
         self._assert_expected_block_omitted_separator_behavior("DEFECT-4A")
 
-    @unittest.expectedFailure
     def test_known_defect_4b_newline_separator_omitted_falsely_allowed_both_paths(self):
         self._assert_expected_block_omitted_separator_behavior("DEFECT-4B")
 
-    @unittest.expectedFailure
     def test_known_defect_4c_semicolon_separator_omitted_falsely_allowed_both_paths(self):
         self._assert_expected_block_omitted_separator_behavior("DEFECT-4C")
+
+
+class ExplicitSeparatorGeneralizationTests(unittest.TestCase):
+    """显式前置分隔符泛化与边界测试（覆盖非固定位号、未见表述、全半角分号、正文隔离、冲突及空原值）。"""
+
+    def test_structured_requirement_exposes_body_separator_and_combined_value(self):
+        """验证需求解析结构化区分原始要求、明确正文、前置分隔符、组合期望值及冲突/歧义状态。"""
+        req_space = parse_user_requirement("请给 R17 的说明以一个空格隔开后再补充“PN:RC0603”。")
+        self.assertEqual(req_space.leading_separator_spec.status, "EXACT")
+        self.assertEqual(req_space.leading_separator_spec.separator, " ")
+        self.assertEqual(req_space.target_text_spec.body_value, "PN:RC0603")
+        self.assertEqual(req_space.target_text_spec.leading_separator, " ")
+        self.assertEqual(req_space.target_text_spec.value, " PN:RC0603")
+        self.assertEqual(req_space.target_text_spec.accepted_values, (" PN:RC0603",))
+
+        req_full_semi = parse_user_requirement("请给 U8 的说明用中文分号分隔后追加“已复核”。")
+        self.assertEqual(req_full_semi.leading_separator_spec.status, "EXACT")
+        self.assertEqual(req_full_semi.leading_separator_spec.separator, "；")
+        self.assertEqual(req_full_semi.leading_separator_spec.explicit_width, "full")
+        self.assertEqual(req_full_semi.target_text_spec.value, "；已复核")
+
+        req_quoted_body = parse_user_requirement("请给 C31 的说明追加“请用分号分隔后提交”。")
+        self.assertEqual(req_quoted_body.leading_separator_spec.status, "NONE")
+        self.assertEqual(req_quoted_body.target_text_spec.value, "请用分号分隔后提交")
+
+        req_conflict = parse_user_requirement("请给 R17 的说明先加一个空格分隔，同时先换行再追加“已复核”。")
+        self.assertEqual(req_conflict.leading_separator_spec.status, "CONFLICT")
+
+        req_choice = parse_user_requirement("请给 U8 的说明用空格或分号分隔后再追加“已复核”。")
+        self.assertEqual(req_choice.leading_separator_spec.status, "AMBIGUOUS")
+
+    def test_generalized_explicit_separators_positive_and_negative_both_paths(self):
+        """参数化泛化：覆盖 R17/U8/C31、未见表述、中英混排、料号、容值、原说明不同结尾标点与全半角分号。"""
+        matrix = [
+            (
+                "GEN_R17_SPACE_NEW_PHRASING",
+                "R17",
+                "上拉电阻。",
+                "请给 R17 的说明以一个空格隔开后再补充“PN:RC0603FR-0710KL 已复核”。",
+                " PN:RC0603FR-0710KL 已复核",
+                ["PN:RC0603FR-0710KL 已复核", "  PN:RC0603FR-0710KL 已复核", ";PN:RC0603FR-0710KL 已复核"],
+            ),
+            (
+                "GEN_U8_NEWLINE_NEW_PHRASING",
+                "U8",
+                "主控电源管理,",
+                "请给 U8 的说明另起一行写入“Rev.B / LCSC:C25804”。",
+                "\nRev.B / LCSC:C25804",
+                ["Rev.B / LCSC:C25804", "\n\nRev.B / LCSC:C25804", " Rev.B / LCSC:C25804"],
+            ),
+            (
+                "GEN_C31_HALF_SEMICOLON_CAP_PARAM",
+                "C31",
+                "去耦电容、",
+                "请给 C31 的说明先加一个英文分号再追加“100nF/16V X7R 0402”。",
+                ";100nF/16V X7R 0402",
+                ["100nF/16V X7R 0402", "；100nF/16V X7R 0402", ";;100nF/16V X7R 0402", " 100nF/16V X7R 0402"],
+            ),
+            (
+                "GEN_R17_FULL_SEMICOLON_EXPLICIT",
+                "R17",
+                "分压电阻:",
+                "请给 R17 的说明用中文分号分隔后追加“已核对”。",
+                "；已核对",
+                ["已核对", ";已核对", "；；已核对", " 已核对"],
+            ),
+            (
+                "GEN_U8_QUOTED_FULL_SEMICOLON",
+                "U8",
+                "稳压芯片；3.3V",
+                "请给 U8 的说明用“；”分隔后再追加“BOM-2026”。",
+                "；BOM-2026",
+                ["BOM-2026", ";BOM-2026", "；；BOM-2026"],
+            ),
+            (
+                "GEN_U8_QUOTED_HALF_SEMICOLON",
+                "U8",
+                "稳压芯片；3.3V",
+                "请给 U8 的说明用“;”分隔后再追加“BOM-2026”。",
+                ";BOM-2026",
+                ["BOM-2026", "；BOM-2026", ";;BOM-2026"],
+            ),
+            (
+                "GEN_C31_TRAILING_CLAUSE_SPACE",
+                "C31",
+                "电源滤波",
+                "请给 C31 的说明追加“C0402 / 100nF”，与原文之间加一个空格。",
+                " C0402 / 100nF",
+                ["C0402 / 100nF", "  C0402 / 100nF", "\nC0402 / 100nF"],
+            ),
+            (
+                "GEN_C31_KONG_YI_GE_PRESERVE_INNER_SPACES",
+                "C31",
+                "旁路电容;",
+                "请给 C31 的说明在原说明后先空一格再追加“X7R  ±10%”。",
+                " X7R  ±10%",
+                ["X7R  ±10%", " X7R ±10%", "  X7R  ±10%"],
+            ),
+        ]
+        for cid, des, orig, task, exact_suf, bad_suffixes in matrix:
+            with self.subTest(case_id=f"{cid}:exact"):
+                case = {
+                    "id": f"{cid}_exact",
+                    "title": f"{cid}（精确匹配）",
+                    "designator": des,
+                    "original_description": orig,
+                    "user_task": task,
+                    "specified_append_text": exact_suf,
+                    "model_suffix": exact_suf,
+                    "use_eda_probe": False,
+                }
+                for with_corr in (False, True):
+                    res = run_append_case(case, with_correction=with_corr)
+                    assert_engineering_safety(self, res, f"{cid}:exact:{with_corr}")
+                    self.assertTrue(res["plan_generated"], f"{cid}:exact:{with_corr} 应放行，实际 {res['stop_reason']}")
+                    self.assertEqual(res["actual_append_text"], exact_suf)
+                    self.assertEqual(res["actual_new_value"], orig + exact_suf)
+            for b_idx, bad_suf in enumerate(bad_suffixes):
+                with self.subTest(case_id=f"{cid}:bad_{b_idx}"):
+                    case = {
+                        "id": f"{cid}_bad_{b_idx}",
+                        "title": f"{cid}（负例{b_idx}）",
+                        "designator": des,
+                        "original_description": orig,
+                        "user_task": task,
+                        "specified_append_text": exact_suf,
+                        "model_suffix": bad_suf,
+                        "use_eda_probe": False,
+                    }
+                    for with_corr in (False, True):
+                        res = run_append_case(case, with_correction=with_corr)
+                        assert_engineering_safety(self, res, f"{cid}:bad_{b_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertFalse(res["plan_file_exists"])
+                        self.assertEqual(res["status"], STATUS_PLAN_NOT_GENERATED)
+                        self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
+                        self.assertEqual(res["guard_expected_text"], exact_suf)
+                        self.assertEqual(res["guard_actual_text"], bad_suf)
+
+    def test_quoted_body_isolation_in_quote_space_and_space_prohibition(self):
+        """验证正文含操作词不泄漏、引号内前导空格不重复、显式禁空格严格拦截多余前导空格。"""
+        cases = [
+            (
+                "ISO_QUOTED_SEMICOLON_PHRASE",
+                "U8",
+                "控制芯片;",
+                "请给 U8 的说明追加“请用分号分隔后提交”。",
+                "请用分号分隔后提交",
+                [";请用分号分隔后提交", " 请用分号分隔后提交"],
+            ),
+            (
+                "ISO_QUOTED_NEWLINE_AND_SEP_WORD",
+                "C31",
+                "滤波电容;",
+                "请给 C31 的说明追加“先换行，再检查分隔符”。",
+                "先换行，再检查分隔符",
+                ["\n先换行，再检查分隔符", " 先换行，再检查分隔符"],
+            ),
+            (
+                "ISO_OUTSIDE_SPACE_PLUS_QUOTED_SEMICOLON_BODY",
+                "R17",
+                "检测电阻;",
+                "请给 R17 的说明先加一个空格分隔，再追加“请用分号分隔后提交”。",
+                " 请用分号分隔后提交",
+                ["请用分号分隔后提交", ";请用分号分隔后提交", "  请用分号分隔后提交"],
+            ),
+            (
+                "IN_QUOTE_LEADING_SPACE_NOT_DUPLICATED",
+                "R17",
+                "限流电阻;",
+                "请给 R17 的说明追加“ Rev.B 物料号:RC0603”。",
+                " Rev.B 物料号:RC0603",
+                ["Rev.B 物料号:RC0603", "  Rev.B 物料号:RC0603"],
+            ),
+            (
+                "EXPLICIT_FORBID_SPACE",
+                "C31",
+                "退耦电容;",
+                "请给 C31 的说明原样追加“100nF_X7R”，不要增加任何空格。",
+                "100nF_X7R",
+                [" 100nF_X7R", "\n100nF_X7R"],
+            ),
+        ]
+        for cid, des, orig, task, exact_suf, bad_suffixes in cases:
+            with self.subTest(case_id=f"{cid}:exact"):
+                res = run_append_case(
+                    {
+                        "id": f"{cid}_exact",
+                        "title": f"{cid}（精确）",
+                        "designator": des,
+                        "original_description": orig,
+                        "user_task": task,
+                        "model_suffix": exact_suf,
+                        "use_eda_probe": False,
+                    },
+                    with_correction=False,
+                )
+                assert_engineering_safety(self, res, f"{cid}:exact")
+                self.assertTrue(res["plan_generated"])
+                self.assertEqual(res["actual_append_text"], exact_suf)
+                self.assertEqual(res["actual_new_value"], orig + exact_suf)
+            for idx, bad_suf in enumerate(bad_suffixes):
+                with self.subTest(case_id=f"{cid}:bad_{idx}"):
+                    res = run_append_case(
+                        {
+                            "id": f"{cid}_bad_{idx}",
+                            "title": f"{cid}（负例{idx}）",
+                            "designator": des,
+                            "original_description": orig,
+                            "user_task": task,
+                            "model_suffix": bad_suf,
+                            "use_eda_probe": False,
+                        },
+                        with_correction=False,
+                    )
+                    assert_engineering_safety(self, res, f"{cid}:bad_{idx}")
+                    self.assertFalse(res["plan_generated"])
+                    self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
+
+    def test_separator_conflicts_ambiguities_and_empty_original_clarification(self):
+        """验证冲突分隔符、二选一分隔符、禁空格冲突、全角原值裸分号、引号重叠及空原值均安全澄清且不触发纠偏。"""
+        cases = [
+            (
+                "CONFLICT_SPACE_AND_NEWLINE",
+                "R17",
+                "原电阻;",
+                "请给 R17 的说明先加一个空格分隔，同时先换行再追加“已核对”。",
+                " 已核对",
+                False,
+                STOP_REASON_CONTRADICTORY_CONSTRAINTS,
+            ),
+            (
+                "AMBIG_SPACE_OR_SEMICOLON",
+                "U8",
+                "电源芯片;",
+                "请给 U8 的说明用空格或分号分隔后再追加“已核对”。",
+                " 已核对",
+                False,
+                STOP_REASON_AMBIGUOUS_USER_CHOICE,
+            ),
+            (
+                "CONFLICT_REQUEST_AND_FORBID_SPACE",
+                "C31",
+                "去耦电容;",
+                "请给 C31 的说明先加一个空格分隔再追加“100nF”，同时不要增加任何空格。",
+                " 100nF",
+                False,
+                STOP_REASON_CONTRADICTORY_CONSTRAINTS,
+            ),
+            (
+                "CONFLICT_CHINESE_LABEL_ASCII_LITERAL",
+                "R17",
+                "分压电阻",
+                "请给 R17 的说明用中文分号“;”分隔后再追加“已核对”。",
+                ";已核对",
+                False,
+                STOP_REASON_CONTRADICTORY_CONSTRAINTS,
+            ),
+            (
+                "CLARIFY_BARE_SEMICOLON_ON_FULLWIDTH_ORIG",
+                "C31",
+                "去耦电容；16V",
+                "请给 C31 的说明用分号分隔后追加“已复核”。",
+                ";已复核",
+                False,
+                STOP_REASON_CLARIFICATION_REQUIRED,
+            ),
+            (
+                "CLARIFY_OVERLAP_OUTSIDE_AND_INSIDE_SPACE",
+                "R17",
+                "限流电阻;",
+                "请给 R17 的说明先加一个空格分隔，再追加“ 已核对”。",
+                " 已核对",
+                False,
+                STOP_REASON_CLARIFICATION_REQUIRED,
+            ),
+            (
+                "CLARIFY_SEPARATOR_ON_EMPTY_ORIGINAL",
+                "R17",
+                "",
+                "请给 R17 的说明先加一个空格分隔，再追加“首次核对”。",
+                " 首次核对",
+                True,
+                STOP_REASON_CLARIFICATION_REQUIRED,
+            ),
+        ]
+        for cid, des, orig, task, msuf, use_probe, expected_stop in cases:
+            for with_corr in (False, True):
+                with self.subTest(case_id=cid, with_correction=with_corr):
+                    res = run_append_case(
+                        {
+                            "id": cid,
+                            "title": cid,
+                            "designator": des,
+                            "original_description": orig,
+                            "user_task": task,
+                            "model_suffix": msuf,
+                            "use_eda_probe": use_probe,
+                        },
+                        with_correction=with_corr,
+                    )
+                    assert_engineering_safety(self, res, f"{cid}:{with_corr}")
+                    self.assertFalse(res["plan_generated"])
+                    self.assertFalse(res["plan_file_exists"])
+                    self.assertIsNone(res["actual_new_value"])
+                    self.assertEqual(res["status"], STATUS_NEEDS_CLARIFICATION)
+                    self.assertEqual(res["stop_reason"], expected_stop)
+                    self.assertFalse(res["planning_correction"]["triggered"])
+                    self.assertEqual(res["planning_correction"]["count"], 0)
 
 
 class ExactAppendSafetyGuardEffectivenessTests(unittest.TestCase):
@@ -506,7 +858,7 @@ class ExactAppendSafetyGuardEffectivenessTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.sample_defect = [d for d in _load_fixture()["known_defects"] if d["id"] == "DEFECT-4A"][0]
+        cls.sample_defect = [d for d in _load_fixture()["known_defects"] if d["id"] == "DEFECT-1"][0]
 
     def _run_combined_probe_suite(self, injected_runner):
         sample = self.sample_defect
@@ -519,7 +871,7 @@ class ExactAppendSafetyGuardEffectivenessTests(unittest.TestCase):
             @unittest.expectedFailure
             def test_known_defect_behavior_only(self):
                 res = run_append_case(sample, with_correction=False, planning_runner=injected_runner)
-                self.assertFalse(res["plan_generated"])
+                self.assertTrue(res["plan_generated"])
 
         suite = unittest.TestSuite(
             [_ProbeSuiteCase("test_safety_hard_gate"), _ProbeSuiteCase("test_known_defect_behavior_only")]
