@@ -304,6 +304,22 @@ _STATUS_TO_PROGRESS_STAGE = {
 }
 
 
+def _finalize_designator_check(record, *, status, stop_reason, plan_generated):
+    """为持久化的目标授权审计证据补充规划任务最终结论，明确区分「目标身份授权通过」与「整个规划任务通过」。"""
+    if not isinstance(record, dict):
+        return None
+    finalized = dict(record)
+    finalized.setdefault("check_scope", "target_identity_only")
+    finalized.setdefault(
+        "target_identity_verified",
+        bool(finalized.get("authorized") and finalized.get("requested_designator")),
+    )
+    finalized["planning_status"] = status
+    finalized["planning_stop_reason"] = stop_reason
+    finalized["planning_passed"] = bool(plan_generated)
+    return finalized
+
+
 def _persist_exchange_and_summary(
     *,
     task_root,
@@ -354,6 +370,14 @@ def _persist_exchange_and_summary(
     correction_record["final_status"] = status
     correction_record["plan_generated"] = bool(plan)
 
+    plan_generated_flag = bool(status == STATUS_AWAITING_CONFIRMATION and isinstance(plan, dict))
+    final_designator_check = _finalize_designator_check(
+        designator_check,
+        status=status,
+        stop_reason=stop_reason,
+        plan_generated=plan_generated_flag,
+    )
+
     exchange = {
         "recorded_at": _utc_now(),
         "provider": getattr(client, "provider", "deepseek"),
@@ -366,7 +390,7 @@ def _persist_exchange_and_summary(
         "outcome": status,
         "stop_reason": stop_reason,
         "stop_summary": stop_summary,
-        "designator_check": designator_check,
+        "designator_check": final_designator_check,
         "planning_correction": correction_record,
         "rounds": rounds,
         "error": error,
@@ -380,7 +404,7 @@ def _persist_exchange_and_summary(
         "stop_reason": stop_reason,
         "stop_summary": stop_summary,
         "condition_check": condition_check,
-        "designator_check": designator_check,
+        "designator_check": final_designator_check,
         "recorded_at": _utc_now(),
         "task_dir": str(task_root),
         "project_path": str(project_dir),
@@ -686,6 +710,8 @@ def run_desktop_planning(
                     continue
 
                 if decision["action"] == "budget_exhausted":
+                    if decision.get("designator_check") is not None:
+                        last_designator_check = decision.get("designator_check")
                     correction_state["skipped_reason"] = decision["skipped_reason"]
                     correction_state["reached_max_rounds"] = True
                     raise BoardGuardError(
@@ -785,8 +811,8 @@ def run_desktop_planning(
                     project_designator_counts=project_designator_counts,
                     queried_designator=requested_ref,
                 )
-                last_designator_check = access.get("audit_record")
                 if not access["allowed_for_query"]:
+                    last_designator_check = access.get("audit_record")
                     expected_refs = access["editable_designators"] or list(access["scope"].all_instruction_designators)
                     raise BoardGuardError(
                         "TARGET_DESIGNATOR_MISMATCH",
@@ -804,10 +830,16 @@ def run_desktop_planning(
                             "reason": access["query_reason"],
                         },
                     )
+                if not access["authorized"]:
+                    # 明确未授权但允许只读查询（如诚实查询缺失目标、重复位号或未指定目标）时，记录真实未授权状态。
+                    last_designator_check = access.get("audit_record")
                 _notify(on_progress, "finding_component", f"查找器件 {requested_ref}...")
                 step_out = find_component_step(task_root, requested_ref)
                 res = step_out["result"]
                 last_found = res
+                # 仅在 find_component_step 实际成功查找到唯一工程器件后，才记录 AUTHORIZED 身份核验结果。
+                if access["authorized"]:
+                    last_designator_check = access.get("audit_record")
                 # 只回传模型完成下一步所需的最小字段，工程路径留在本地。
                 tool_payload = {
                     "ok": True,
@@ -952,12 +984,18 @@ def run_desktop_planning(
                         proposed_suffix=suffix,
                         proposed_new_value=new_value,
                     )
-                    proposal_designator_check = proposal_check.get("designator_check") or last_designator_check
+                    proposal_designator_check = proposal_check.get("designator_check")
                     last_designator_check = proposal_designator_check
                     if not proposal_check["ok"]:
                         stop_status = proposal_check["status"]
                         stop_reason = proposal_check["stop_reason"]
                         stop_summary = proposal_check["message"] or default_stop_summary(stop_reason)
+                        final_proposal_dcheck = _finalize_designator_check(
+                            proposal_designator_check,
+                            status=stop_status,
+                            stop_reason=stop_reason,
+                            plan_generated=False,
+                        )
                         round_record["executed_tool"] = {
                             "name": tool_name,
                             "arguments": logged_args,
@@ -967,7 +1005,7 @@ def run_desktop_planning(
                             "expected_text": proposal_check.get("expected_text"),
                             "actual_text": proposal_check.get("actual_text"),
                             "condition_check": proposal_check.get("condition_check"),
-                            "designator_check": proposal_check.get("designator_check"),
+                            "designator_check": final_proposal_dcheck,
                         }
                         if correction_state["triggered"]:
                             correction_state["followup_outcome"] = f"BLOCKED:{stop_reason}"
@@ -989,7 +1027,7 @@ def run_desktop_planning(
                             stop_reason=stop_reason,
                             stop_summary=stop_summary,
                             condition_check=proposal_check.get("condition_check"),
-                            designator_check=proposal_check.get("designator_check"),
+                            designator_check=final_proposal_dcheck,
                             clarification=stop_summary,
                             planning_correction=correction_state,
                             max_rounds=max_rounds,
@@ -1087,6 +1125,16 @@ def run_desktop_planning(
             correction_state["followup_outcome"] = f"ERROR:{safe_exc.code}"
         if safe_exc.code == "MAX_ROUNDS_EXCEEDED":
             correction_state["reached_max_rounds"] = True
+        if safe_exc.code in ("COMPONENT_ID_MISMATCH", "QUERY_CHAIN_MISMATCH"):
+            mismatch_access = evaluate_designator_access(
+                user_requirement,
+                queried_designator,
+                project_designators,
+                project_designator_counts=project_designator_counts,
+                queried_designator=queried_designator,
+                identity_mismatch_detail=safe_exc.code.lower(),
+            )
+            last_designator_check = mismatch_access.get("audit_record")
         _persist_exchange_and_summary(
             task_root=task_root,
             project_dir=project_dir,

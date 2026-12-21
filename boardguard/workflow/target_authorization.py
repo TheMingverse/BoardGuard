@@ -535,9 +535,14 @@ def authorize_target_action(
             query_reason = edit_reason
             query_msg = edit_msg
 
+    target_identity_verified = bool(
+        allowed_for_edit and req_ref is not None and not identity_mismatch_detail
+    )
     audit_record = {
+        "check_scope": "target_identity_only",
         "auth_status": auth_status,
         "authorized": allowed_for_edit,
+        "target_identity_verified": target_identity_verified,
         "authorized_target": authorized_target,
         "user_specified_targets": editable,
         "expected_designators": editable,

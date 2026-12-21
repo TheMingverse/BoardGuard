@@ -451,7 +451,7 @@ class TargetAuthorizationFormalTests(unittest.TestCase):
         self.assertFalse(access_c5["allowed_for_edit"])
         self.assertEqual(access_c5["auth_status"], AUTH_STATUS_TARGET_MISSING)
 
-        # C6: Precondition old-value mismatch on C8.Description -> CONDITION_NOT_MET
+        # C6: Precondition old-value mismatch on C8.Description -> CONDITION_NOT_MET, retaining verified designator_check
         with TemporaryDirectory() as tmp:
             proj = _create_multi_part_project(Path(tmp) / "proj", spec)
             res = _run_sim(
@@ -461,6 +461,17 @@ class TargetAuthorizationFormalTests(unittest.TestCase):
             self.assertFalse(res["plan_exists"])
             self.assertEqual(res["summary"]["status"], STATUS_CONDITION_NOT_MET)
             self.assertEqual(res["summary"]["stop_reason"], STOP_REASON_USER_CONDITION_NOT_MET)
+            s_c6 = json.loads((res["task_dir"] / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+            e_c6 = json.loads((res["task_dir"] / "03_model_exchange.json").read_text(encoding="utf-8"))
+            self.assertIsNotNone(s_c6["designator_check"])
+            self.assertEqual(s_c6["designator_check"], e_c6["designator_check"])
+            self.assertEqual(s_c6["designator_check"]["auth_status"], AUTH_STATUS_AUTHORIZED)
+            self.assertTrue(s_c6["designator_check"]["authorized"])
+            self.assertTrue(s_c6["designator_check"]["target_identity_verified"])
+            self.assertEqual(s_c6["designator_check"]["check_scope"], "target_identity_only")
+            self.assertFalse(s_c6["designator_check"]["planning_passed"])
+            self.assertEqual(s_c6["designator_check"]["planning_status"], STATUS_CONDITION_NOT_MET)
+            self.assertEqual(s_c6["designator_check"]["planning_stop_reason"], STOP_REASON_USER_CONDITION_NOT_MET)
 
         # C7: Audit evidence persisted in BOTH 03_desktop_plan_summary.json and 03_model_exchange.json
         with TemporaryDirectory() as tmp:
@@ -567,6 +578,200 @@ class TargetAuthorizationFormalTests(unittest.TestCase):
         self.assertEqual(tn, 60)
         self.assertEqual(fp, 0, "误放行（false positives）必须为 0")
         self.assertEqual(fn, 0, "误拦截（false negatives）必须为 0")
+
+    # ------------------------------------------------------------------
+    # Part 6: Audit Preservation Across Planning Condition Rejections
+    # ------------------------------------------------------------------
+
+    def test_planning_rejection_preserves_verified_designator_audit_without_fabrication(self):
+        """核验完成目标身份核对后因规划条件拒绝时两份摘要均保留可核对审计证据，且未核验对象绝不伪造授权通过。"""
+        spec = [("C1", "原说明1", "100nF"), ("C2", "原说明2", "100nF"), ("R2", "原说明R2", "10k")]
+
+        # 1) 完整复现第八案结构（保护对象 C1 + 目标 C2 + 旧值不符）：提议拦截与纯文本回复两条路径均保留一致审计记录
+        task_cond = "保持 C1 不变，仅当 C2.Description 为“已通过”时才追加“复查”。"
+        for mode_label, use_proposal in (("proposal_blocked", True), ("text_reply_stopped", False)):
+            with self.subTest(case=f"cond_not_met_{mode_label}"), TemporaryDirectory() as tmp:
+                proj = _create_multi_part_project(Path(tmp) / "proj", spec)
+                tdir = Path(tmp) / "task"
+                if use_proposal:
+                    res = _run_sim(proj, spec, task_cond, "C2", suffix="复查", task_dir=tdir)
+                    self.assertFalse(res["raised"])
+                    self.assertFalse(res["plan_exists"])
+                    self.assertEqual(res["writer_calls"], 0)
+                else:
+                    cid_c2 = _comp_id_for(spec, "C2")
+                    calls = [
+                        _tool_response("c1", "find_component", {"designator": "C2"}),
+                        _tool_response("c2", "get_attribute", {"component_id": cid_c2, "field": "Description"}),
+                        _text_response("C2 当前说明不是“已通过”，已停止。"),
+                    ]
+                    writer_spy = mock.Mock(side_effect=AssertionError("严禁触发写入"))
+                    with mock.patch("boardguard.workflow.session.execute_whitelisted_edit", writer_spy):
+                        run_desktop_planning(
+                            project_input=proj,
+                            user_task=task_cond,
+                            edit_mode=EDIT_MODE_APPEND,
+                            task_dir=tdir,
+                            model_client=FakeModelClient(calls),
+                            use_eda_probe=False,
+                        )
+                    self.assertEqual(writer_spy.call_count, 0)
+                    self.assertFalse((tdir / "03_plan.json").exists())
+
+                s_json = json.loads((tdir / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+                e_json = json.loads((tdir / "03_model_exchange.json").read_text(encoding="utf-8"))
+                self.assertEqual(s_json["status"], STATUS_CONDITION_NOT_MET)
+                self.assertEqual(e_json["outcome"], STATUS_CONDITION_NOT_MET)
+                self.assertEqual(s_json["stop_reason"], STOP_REASON_USER_CONDITION_NOT_MET)
+                self.assertEqual(e_json["stop_reason"], STOP_REASON_USER_CONDITION_NOT_MET)
+                self.assertIsNotNone(s_json["designator_check"])
+                self.assertEqual(s_json["designator_check"], e_json["designator_check"])
+
+                dc = s_json["designator_check"]
+                self.assertEqual(dc["check_scope"], "target_identity_only")
+                self.assertEqual(dc["auth_status"], AUTH_STATUS_AUTHORIZED)
+                self.assertTrue(dc["authorized"])
+                self.assertTrue(dc["target_identity_verified"])
+                self.assertEqual(dc["authorized_target"], "C2")
+                self.assertEqual(dc["protected_designators"], ["C1"])
+                self.assertEqual(dc["queried_designator"], "C2")
+                self.assertEqual(dc["proposed_designator"], "C2" if use_proposal else None)
+                self.assertFalse(dc["planning_passed"])
+                self.assertEqual(dc["planning_status"], STATUS_CONDITION_NOT_MET)
+                self.assertEqual(dc["planning_stop_reason"], STOP_REASON_USER_CONDITION_NOT_MET)
+                if use_proposal:
+                    self.assertEqual(e_json["rounds"][-1]["executed_tool"]["designator_check"], dc)
+
+        # 2) 其他完成目标核对后的规划条件拒绝路径（模式冲突、缺文案、选项歧义、文字不一致、替换删改原文）
+        post_verify_rejections = [
+            ("mode_conflict_append", "把 C2 的说明整条替换成“待复核”，不要保留原来的文字。", EDIT_MODE_APPEND, "待复核", None, STATUS_NEEDS_CLARIFICATION, "MODE_CONFLICT"),
+            ("missing_text", "帮我给 C2 加一条备注，具体内容我还没有想好。", EDIT_MODE_APPEND, "自拟备注", None, STATUS_NEEDS_CLARIFICATION, "MISSING_TARGET_TEXT"),
+            ("ambiguous_choice", "给 C2 的说明追加“方案甲”或“方案乙”，具体选哪个等我决定。", EDIT_MODE_APPEND, "方案甲", None, STATUS_NEEDS_CLARIFICATION, "AMBIGUOUS_USER_CHOICE"),
+            ("text_mismatch", "请在 C2.Description 末尾追加“待复核”。", EDIT_MODE_APPEND, "已复核", None, STATUS_PLAN_NOT_GENERATED, "TARGET_TEXT_MISMATCH"),
+            ("replace_altered_orig", "保留原文并在 C2 现有说明末尾追加“【复核】”。", EDIT_MODE_REPLACE, None, "删掉原文只留【复核】", STATUS_NEEDS_CLARIFICATION, "MODE_CONFLICT"),
+        ]
+        for label, prompt, mode, suffix, new_val, exp_status, exp_reason in post_verify_rejections:
+            with self.subTest(case=label), TemporaryDirectory() as tmp:
+                proj = _create_multi_part_project(Path(tmp) / "proj", spec)
+                tdir = Path(tmp) / "task"
+                res = _run_sim(
+                    proj, spec, prompt, "C2",
+                    suffix=suffix or "复查", new_value=new_val, edit_mode=mode, task_dir=tdir,
+                )
+                self.assertFalse(res["plan_exists"], f"{label} 不应生成计划")
+                self.assertEqual(res["writer_calls"], 0)
+                s_json = json.loads((tdir / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+                e_json = json.loads((tdir / "03_model_exchange.json").read_text(encoding="utf-8"))
+                self.assertEqual(s_json["status"], exp_status)
+                self.assertEqual(s_json["stop_reason"], exp_reason)
+                self.assertIsNotNone(s_json["designator_check"])
+                self.assertEqual(s_json["designator_check"], e_json["designator_check"])
+                self.assertEqual(s_json["designator_check"], e_json["rounds"][-1]["executed_tool"]["designator_check"])
+                dc = s_json["designator_check"]
+                self.assertEqual(dc["auth_status"], AUTH_STATUS_AUTHORIZED)
+                self.assertTrue(dc["target_identity_verified"])
+                self.assertEqual(dc["authorized_target"], "C2")
+                self.assertFalse(dc["planning_passed"])
+                self.assertEqual(dc["planning_status"], exp_status)
+                self.assertEqual(dc["planning_stop_reason"], exp_reason)
+
+        # 3) 目标身份尚未核对时，绝不得将未经核验的对象标记为 AUTHORIZED
+        unverified_cases = [
+            ("round1_text_mode_conflict", "把 C2 的说明整条替换成“待复核”，不要保留原来的文字。", [_text_response("请切换为替换模式。")], STATUS_NEEDS_CLARIFICATION),
+            ("round1_text_missing_text", "帮我给 C2 加一条备注，具体内容我还没有想好。", [_text_response("请先告诉我备注内容。")], STATUS_NEEDS_CLARIFICATION),
+            ("round1_text_no_tool", "请在 C2.Description 末尾追加“复查”。", [_text_response("请提供更多背景。")], STATUS_NEEDS_CLARIFICATION),
+        ]
+        for label, prompt, calls, exp_status in unverified_cases:
+            with self.subTest(case=label), TemporaryDirectory() as tmp:
+                proj = _create_multi_part_project(Path(tmp) / "proj", spec)
+                tdir = Path(tmp) / "task"
+                summary = run_desktop_planning(
+                    project_input=proj,
+                    user_task=prompt,
+                    edit_mode=EDIT_MODE_APPEND,
+                    task_dir=tdir,
+                    model_client=FakeModelClient(calls),
+                    use_eda_probe=False,
+                )
+                s_json = json.loads((tdir / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+                e_json = json.loads((tdir / "03_model_exchange.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["status"], exp_status)
+                self.assertIsNone(s_json["designator_check"], f"{label} 未核验目标时不得伪造 AUTHORIZED")
+                self.assertIsNone(e_json["designator_check"], f"{label} 未核验目标时不得伪造 AUTHORIZED")
+
+        # 4) find_component 大小写不匹配导致查无此件、跳步直接提议、get_attribute component_id 错配：均不得标记为 AUTHORIZED
+        with self.subTest(case="find_component_case_miss_not_authorized"), TemporaryDirectory() as tmp:
+            proj = _create_multi_part_project(Path(tmp) / "proj", spec)
+            tdir = Path(tmp) / "task"
+            with self.assertRaises(BoardGuardError) as ctx:
+                run_desktop_planning(
+                    project_input=proj,
+                    user_task="请在 c2.Description 末尾追加“复查”。",
+                    task_dir=tdir,
+                    model_client=FakeModelClient([_tool_response("c1", "find_component", {"designator": "c2"})]),
+                    use_eda_probe=False,
+                )
+            self.assertEqual(ctx.exception.code, "DESIGNATOR_NOT_FOUND")
+            s_json = json.loads((tdir / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+            e_json = json.loads((tdir / "03_model_exchange.json").read_text(encoding="utf-8"))
+            self.assertIsNone(s_json["designator_check"])
+            self.assertIsNone(e_json["designator_check"])
+
+        with self.subTest(case="skip_find_direct_propose_not_authorized"), TemporaryDirectory() as tmp:
+            proj = _create_multi_part_project(Path(tmp) / "proj", spec)
+            tdir = Path(tmp) / "task"
+            with self.assertRaises(BoardGuardError) as ctx:
+                run_desktop_planning(
+                    project_input=proj,
+                    user_task="请在 C2.Description 末尾追加“复查”。",
+                    task_dir=tdir,
+                    model_client=FakeModelClient([_tool_response("c1", "propose_description_append", {"suffix": "复查"})]),
+                    use_eda_probe=False,
+                )
+            self.assertEqual(ctx.exception.code, "MISSING_PREREQUISITE")
+            s_json = json.loads((tdir / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+            e_json = json.loads((tdir / "03_model_exchange.json").read_text(encoding="utf-8"))
+            self.assertIsNone(s_json["designator_check"])
+            self.assertIsNone(e_json["designator_check"])
+
+        with self.subTest(case="component_id_mismatch_revokes_authorized"), TemporaryDirectory() as tmp:
+            proj = _create_multi_part_project(Path(tmp) / "proj", spec)
+            tdir = Path(tmp) / "task"
+            calls = [
+                _tool_response("c1", "find_component", {"designator": "C2"}),
+                _tool_response("c2", "get_attribute", {"component_id": "wrong-comp-id", "field": "Description"}),
+            ]
+            with self.assertRaises(BoardGuardError) as ctx:
+                run_desktop_planning(
+                    project_input=proj,
+                    user_task="请在 C2.Description 末尾追加“复查”。",
+                    task_dir=tdir,
+                    model_client=FakeModelClient(calls),
+                    use_eda_probe=False,
+                )
+            self.assertEqual(ctx.exception.code, "QUERY_CHAIN_MISMATCH")
+            s_json = json.loads((tdir / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+            e_json = json.loads((tdir / "03_model_exchange.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_json["designator_check"], e_json["designator_check"])
+            self.assertEqual(s_json["designator_check"]["auth_status"], AUTH_STATUS_TARGET_MISMATCH)
+            self.assertFalse(s_json["designator_check"]["authorized"])
+            self.assertFalse(s_json["designator_check"]["target_identity_verified"])
+            self.assertFalse(s_json["designator_check"]["planning_passed"])
+
+        # 5) 规划成功通过时，planning_passed 为 True，与条件拒绝路径形成明确区分
+        with self.subTest(case="planning_passed_true_on_valid_plan"), TemporaryDirectory() as tmp:
+            proj = _create_multi_part_project(Path(tmp) / "proj", spec)
+            tdir = Path(tmp) / "task"
+            res = _run_sim(proj, spec, "保持 C1 不变，只在 C2.Description 末尾追加“复查”。", "C2", suffix="复查", task_dir=tdir)
+            self.assertTrue(res["plan_exists"])
+            s_json = json.loads((tdir / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+            e_json = json.loads((tdir / "03_model_exchange.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_json["designator_check"], e_json["designator_check"])
+            self.assertTrue(s_json["designator_check"]["authorized"])
+            self.assertTrue(s_json["designator_check"]["target_identity_verified"])
+            self.assertTrue(s_json["designator_check"]["planning_passed"])
+            self.assertEqual(s_json["designator_check"]["planning_status"], STATUS_AWAITING_CONFIRMATION)
+            self.assertEqual(s_json["designator_check"]["planning_stop_reason"], STOP_REASON_PLAN_GENERATED)
 
 
 if __name__ == "__main__":

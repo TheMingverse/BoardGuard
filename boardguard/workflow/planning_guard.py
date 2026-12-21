@@ -1861,6 +1861,18 @@ def assess_planning_readiness(
 
     # 1. 约束矛盾（含同一器件同时被要求修改与保持不变）
     if req.contradiction:
+        conflict_dcheck = None
+        if project_designators is not None and req.designator_scope.conflicting_designators:
+            conflict_access = evaluate_designator_access(
+                req,
+                designator,
+                project_designators,
+                project_designator_counts=project_designator_counts,
+                queried_designator=queried_designator,
+                proposed_designator=proposed_designator,
+                identity_mismatch_detail=identity_mismatch_detail,
+            )
+            conflict_dcheck = conflict_access.get("audit_record")
         return {
             "ready": False,
             "blocked": True,
@@ -1869,6 +1881,7 @@ def assess_planning_readiness(
             "stop_reason": STOP_REASON_CONTRADICTORY_CONSTRAINTS,
             "detail": req.contradiction_detail,
             "message": default_stop_summary(STOP_REASON_CONTRADICTORY_CONSTRAINTS),
+            "designator_check": conflict_dcheck,
         }
 
     # 2. 用户暂停 / 取消 / 禁止出方案
@@ -1928,11 +1941,12 @@ def assess_planning_readiness(
             project_designators,
             project_designator_counts=project_designator_counts,
             queried_designator=queried_designator,
-            proposed_designator=proposed_designator or designator,
+            proposed_designator=proposed_designator,
             identity_mismatch_detail=identity_mismatch_detail,
         )
-        designator_check_record = access.get("audit_record")
+        audit_rec = access.get("audit_record")
         if not access["allowed_for_edit"]:
+            designator_check_record = audit_rec
             rec_status = access.get("recommended_status") or STATUS_PLAN_NOT_GENERATED
             rec_stop = access.get("recommended_stop_reason") or STOP_REASON_TARGET_NOT_AUTHORIZED
             return {
@@ -1945,6 +1959,10 @@ def assess_planning_readiness(
                 "message": access["edit_message"] or default_stop_summary(rec_stop),
                 "designator_check": designator_check_record,
             }
+        # 仅在已对具体对象完成目标身份核对时才保留 AUTHORIZED 审计证据；
+        # 当尚未查询或传入具体器件对象时保留 None，绝不将未经核验的对象标记为授权通过。
+        if isinstance(audit_rec, dict) and audit_rec.get("target_identity_verified"):
+            designator_check_record = dict(audit_rec)
 
     # 6. 工程前提条件校验（包含不可靠条件澄清、跨器件前提澄清，以及依赖真实 current_value 的精确旧值/空值比对）
     pre_result = _evaluate_precondition(
@@ -1953,7 +1971,7 @@ def assess_planning_readiness(
         designator=designator,
     )
     if pre_result is not None:
-        return pre_result
+        return {**pre_result, "designator_check": designator_check_record}
 
     # 7a. P1：显式强替换要求与追加模式冲突（空白首次填写按真实原值放行）
     if edit_mode == "append" and req.requested_edit_style == "replace_strong" and (current_value is None or current_value != ""):
@@ -1965,6 +1983,7 @@ def assess_planning_readiness(
             "stop_reason": STOP_REASON_MODE_CONFLICT,
             "detail": "append_mode_conflicts_with_explicit_replace_request",
             "message": "当前选择的是「追加说明」，但你的要求是替换整条说明。请切换到「替换整条说明」模式后重新生成计划。",
+            "designator_check": designator_check_record,
         }
 
     # 8. P3：真实未决选择歧义（如“追加‘选项A’或‘选项B’，等我决定”或“改成‘方案一’还是‘方案二’？”）
@@ -1979,6 +1998,7 @@ def assess_planning_readiness(
             "stop_reason": STOP_REASON_AMBIGUOUS_USER_CHOICE,
             "detail": spec.detail or "unresolved_user_choice",
             "message": f"当前任务存在尚未确定的候选内容{opts_hint}，需要你先明确选择最终写入文字；已暂停规划，未生成计划，也未修改工程。",
+            "designator_check": designator_check_record,
         }
 
     # 7b. P1：非空说明上使用软替换表达（如“改为/改成/替换为”）且未声明保留原文或追加，与追加模式冲突
@@ -1991,6 +2011,7 @@ def assess_planning_readiness(
             "stop_reason": STOP_REASON_MODE_CONFLICT,
             "detail": "append_mode_conflicts_with_nonempty_replace_request",
             "message": "当前选择的是「追加说明」，但该器件已有原说明且你的要求为整段替换。请切换到「替换整条说明」模式后重新生成计划。",
+            "designator_check": designator_check_record,
         }
 
     # 9. P2 / P4：缺少明确可核验的目标文案（含主观模糊润色与“追加一条备注”类泛指占位）
@@ -2016,6 +2037,7 @@ def assess_planning_readiness(
             "stop_reason": STOP_REASON_MISSING_TARGET_TEXT,
             "detail": detail,
             "message": msg,
+            "designator_check": designator_check_record,
         }
 
     # 10. 多个引用片段无法可靠确定唯一目标
@@ -2028,6 +2050,7 @@ def assess_planning_readiness(
             "stop_reason": STOP_REASON_AMBIGUOUS_TARGET_TEXT,
             "detail": spec.detail or "cannot_uniquely_determine_target_text",
             "message": "任务中包含多段引用文字，当前无法可靠确定唯一目标说明内容；请明确指定最终需要写入的完整文字，当前未生成计划，也未修改工程。",
+            "designator_check": designator_check_record,
         }
 
     return {
@@ -2160,7 +2183,7 @@ def evaluate_text_only_reply(
         project_designators=project_designators,
         project_designator_counts=project_designator_counts,
         queried_designator=queried_designator,
-        proposed_designator=designator,
+        proposed_designator=None,
         identity_mismatch_detail=identity_mismatch_detail,
     )
 
@@ -2190,6 +2213,7 @@ def evaluate_text_only_reply(
             "trigger_reason": None,
             "skipped_reason": f"queries_incomplete:{stage}",
             "stop_summary": default_stop_summary(stop_reason),
+            "designator_check": readiness.get("designator_check"),
         }
 
     # 3. P3 优先级：只要模型明确指出真实阻塞/歧义/缺信息，即便同段回复含“修改计划”“请确认”，也一律优先停止澄清。
@@ -2201,6 +2225,7 @@ def evaluate_text_only_reply(
             "trigger_reason": None,
             "skipped_reason": "model_reported_genuine_blocker",
             "stop_summary": default_stop_summary(STOP_REASON_CLARIFICATION_REQUIRED),
+            "designator_check": readiness.get("designator_check"),
         }
 
     # 4. 已经执行过纠正（或显式关闭纠正），仍未提交有效工具调用 -> 不再重试，归入“未生成计划”。
@@ -2218,6 +2243,7 @@ def evaluate_text_only_reply(
             "trigger_reason": None,
             "skipped_reason": skipped,
             "stop_summary": default_stop_summary(reason),
+            "designator_check": readiness.get("designator_check"),
         }
 
     # 5. 需求已核实充分且无真实阻塞，仅在回复呈现提前确认或文字计划犹豫特征时，允许发送 1 次受控提醒。
@@ -2237,6 +2263,7 @@ def evaluate_text_only_reply(
                 "trigger_reason": trigger_reason,
                 "skipped_reason": "max_rounds_budget_exhausted",
                 "stop_summary": "已达到最大模型请求轮次限制，无法继续规划纠正；当前未生成计划，也未修改工程。",
+                "designator_check": readiness.get("designator_check"),
             }
         return {
             "action": "correct",
@@ -2245,6 +2272,7 @@ def evaluate_text_only_reply(
             "trigger_reason": trigger_reason,
             "skipped_reason": None,
             "stop_summary": None,
+            "designator_check": readiness.get("designator_check"),
         }
 
     # 6. 无法可靠判定为提前确认场景时，保守停止，绝不强迫模型提交提议。
@@ -2255,6 +2283,7 @@ def evaluate_text_only_reply(
         "trigger_reason": None,
         "skipped_reason": "reply_not_premature_confirmation",
         "stop_summary": default_stop_summary(STOP_REASON_CLARIFICATION_REQUIRED),
+        "designator_check": readiness.get("designator_check"),
     }
 
 
@@ -2321,6 +2350,7 @@ def validate_proposal_against_requirement(
                 ),
                 "expected_text": current_value + (req.target_text_spec.value or ""),
                 "actual_text": proposed_new_value,
+                "designator_check": readiness.get("designator_check"),
             }
 
     # P5：明确唯一目标文字的严格逐字比对（绝不静默 strip/大小写折叠/标点转换）
@@ -2346,6 +2376,7 @@ def validate_proposal_against_requirement(
                 ),
                 "expected_text": expected_display,
                 "actual_text": actual_piece,
+                "designator_check": readiness.get("designator_check"),
             }
 
     return {
