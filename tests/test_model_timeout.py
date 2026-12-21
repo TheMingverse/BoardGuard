@@ -3,8 +3,9 @@
 严格隔离说明：
 - 仅使用本机 loopback（127.0.0.1）`ThreadingHTTPServer` 模拟服务与缩短超时参数（0.2s–0.9s），
   绝不消耗真实在线模型额度、绝不调用真实嘉立创 CLI、绝不真等 90 秒。
-- 全部 16 项离线场景一一对应专项契约，验证总请求 deadline 截断、错误分类隔离、多轮与纠正后超时、
-  桌面端迟到响应请求序号防护、旧配置向后兼容、非法超时边界校验及凭据与 5 文件原件保护。
+- 全部 20 项离线场景覆盖总请求 deadline 截断（含多行/逐字节慢响应头、慢响应体与 DNS 有界隔离）、
+  错误分类隔离、连续超时资源释放、旧式客户端审计区分、用户配置 5~300s 边界一致性、多轮与纠正后超时、
+  桌面端迟到响应请求序号防护、旧配置向后兼容及凭据与 5 文件原件保护。
 """
 
 from contextlib import ExitStack
@@ -46,6 +47,7 @@ from boardguard.adapters.openai_compatible import (
     MODEL_PROVIDER_DEEPSEEK,
     OpenAICompatibleClient,
     SHORT_TIMEOUT_BASELINE_SECONDS,
+    _get_dns_resolver_stats,
     list_openai_models,
     validate_timeout_seconds,
 )
@@ -1621,6 +1623,712 @@ class ModelTimeoutAdaptersConfigAndSecurityTests(unittest.TestCase):
                 leak_client.chat_completions([{"role": "user", "content": "hi"}], tools=None)
             self.assertEqual(ctx_net.exception.code, "MODEL_NETWORK_ERROR")
             _assert_no_secret(self, ctx_net.exception.message, secret, context_label="URLError.message")
+
+
+def _start_raw_tcp_timeout_server(handler_fn):
+    """启动本机 127.0.0.1 原始 TCP 模拟服务，精确控制慢响应头/逐字节/断连并观测对端 socket 关闭。"""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(16)
+    port = srv.getsockname()[1]
+    stop_event = threading.Event()
+    worker_threads = []
+    state = {"connections": 0, "peer_closed_events": 0, "lock": threading.Lock()}
+
+    def _accept_loop():
+        srv.settimeout(0.1)
+        while not stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with state["lock"]:
+                state["connections"] += 1
+                conn_idx = state["connections"]
+            t = threading.Thread(target=_handle_conn, args=(conn, conn_idx), daemon=True)
+            worker_threads.append(t)
+            t.start()
+
+    def _handle_conn(conn, conn_idx):
+        try:
+            conn.settimeout(1.5)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            if b"\r\n\r\n" in buf:
+                hdr_bytes, body_bytes = buf.split(b"\r\n\r\n", 1)
+                content_length = 0
+                for line in hdr_bytes.decode("iso-8859-1", errors="replace").split("\r\n")[1:]:
+                    if line.lower().startswith("content-length:"):
+                        try:
+                            content_length = max(0, int(line.split(":", 1)[1].strip()))
+                        except ValueError:
+                            content_length = 0
+                        break
+                while len(body_bytes) < content_length:
+                    chunk = conn.recv(min(4096, content_length - len(body_bytes)))
+                    if not chunk:
+                        break
+                    body_bytes += chunk
+                buf = hdr_bytes + b"\r\n\r\n" + body_bytes
+            peer_closed = bool(handler_fn(conn, conn_idx, buf, stop_event))
+            if peer_closed:
+                with state["lock"]:
+                    state["peer_closed_events"] += 1
+        except OSError:
+            with state["lock"]:
+                state["peer_closed_events"] += 1
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    accept_thread = threading.Thread(target=_accept_loop, daemon=True)
+    accept_thread.start()
+
+    def _shutdown():
+        stop_event.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        accept_thread.join(timeout=2.0)
+        for wt in worker_threads:
+            wt.join(timeout=2.0)
+
+    return port, state, stop_event, _shutdown
+
+
+class ModelTimeoutRemediationRegressionTests(unittest.TestCase):
+    """P1 慢响应头总时长与资源释放、P2 旧客户端审计与用户配置下界一致性正式回归。"""
+
+    def test_17_slow_multiline_and_bytewise_headers_enforced_within_deadline(self):
+        """场景 17：8 行慢响应头（0.15s×8=1.2s）与逐字节慢响应头在 0.35s 整体 deadline 内准确超时。"""
+        body = json.dumps(_chat_text_payload("mock-slow-hdr", "should-timeout"), ensure_ascii=False).encode("utf-8")
+
+        def slow_8_headers(conn, _idx, _req, stop_ev):
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+            for i in range(8):
+                if stop_ev.wait(0.15):
+                    return False
+                try:
+                    conn.sendall(f"X-Slow-Pad-{i}: value\r\n".encode("ascii"))
+                except OSError:
+                    return True
+            try:
+                conn.sendall(f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii") + body)
+            except OSError:
+                return True
+            return False
+
+        # A. OpenAICompatibleClient 与 DeepSeekClient 均在 0.35s 内截断 8 行慢响应头（不再拖至 1.2s）
+        port, state, _stop_ev, shutdown = _start_raw_tcp_timeout_server(slow_8_headers)
+        try:
+            clients = (
+                (
+                    "openai_compatible",
+                    OpenAICompatibleClient(
+                        "sk-slow-hdr-oa",
+                        model="mock-slow-hdr",
+                        endpoint=f"http://127.0.0.1:{port}/v1",
+                        timeout=0.35,
+                    ),
+                ),
+                (
+                    "deepseek",
+                    DeepSeekClient(
+                        "sk-slow-hdr-ds",
+                        endpoint=f"http://127.0.0.1:{port}/v1/chat/completions",
+                        timeout=0.35,
+                    ),
+                ),
+            )
+            for label, client in clients:
+                with self.subTest(adapter=label):
+                    t0 = time.monotonic()
+                    with self.assertRaises(BoardGuardError) as ctx:
+                        client.chat_completions([{"role": "user", "content": "hi"}], tools=None)
+                    elapsed = time.monotonic() - t0
+                    self.assertEqual(ctx.exception.code, "MODEL_TIMEOUT")
+                    self.assertAlmostEqual(ctx.exception.details["timeout_seconds"], 0.35)
+                    self.assertGreaterEqual(elapsed, 0.25)
+                    self.assertLess(elapsed, 0.75, msg=f"{label} 慢响应头耗时 {elapsed:.3f}s 超出预期总时长窗口")
+                    _assert_no_secret(self, ctx.exception.message, client._api_key, context_label=f"{label}.hdr")
+            # 等服务端发下一行探测客户端已实际关闭底层 socket
+            deadline_wait = time.monotonic() + 1.0
+            while time.monotonic() < deadline_wait and state["peer_closed_events"] < 2:
+                time.sleep(0.05)
+            self.assertEqual(state["peer_closed_events"], 2)
+        finally:
+            shutdown()
+
+        # B. 单行逐字节 Slowloris 响应头（每 0.05s 发 1 字节，总 > 1.5s）在 0.30s 内准确截断
+        def slow_bytewise_header(conn, _idx, _req, stop_ev):
+            conn.sendall(b"HTTP/1.1 200 OK\r\nX-Drip: ")
+            for _ in range(30):
+                if stop_ev.wait(0.05):
+                    return False
+                try:
+                    conn.sendall(b"a")
+                except OSError:
+                    return True
+            return False
+
+        port_b, state_b, _stop_b, shutdown_b = _start_raw_tcp_timeout_server(slow_bytewise_header)
+        try:
+            client_b = OpenAICompatibleClient(
+                "sk-byte-hdr",
+                model="mock-byte-hdr",
+                endpoint=f"http://127.0.0.1:{port_b}/v1",
+                timeout=0.30,
+            )
+            t0 = time.monotonic()
+            with self.assertRaises(BoardGuardError) as ctx_b:
+                client_b.chat_completions([{"role": "user", "content": "hi"}], tools=None)
+            elapsed_b = time.monotonic() - t0
+            self.assertEqual(ctx_b.exception.code, "MODEL_TIMEOUT")
+            self.assertGreaterEqual(elapsed_b, 0.20)
+            self.assertLess(elapsed_b, 0.70)
+            deadline_wait = time.monotonic() + 0.8
+            while time.monotonic() < deadline_wait and state_b["peer_closed_events"] < 1:
+                time.sleep(0.03)
+            self.assertGreaterEqual(state_b["peer_closed_events"], 1)
+        finally:
+            shutdown_b()
+
+        # C. 慢速 500 响应头（状态行已发送但响应头迟迟不结束）在总 deadline 内报 MODEL_TIMEOUT
+        def slow_500_headers(conn, _idx, _req, stop_ev):
+            conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\n")
+            for i in range(8):
+                if stop_ev.wait(0.15):
+                    return False
+                try:
+                    conn.sendall(f"X-Err-Pad-{i}: slow\r\n".encode("ascii"))
+                except OSError:
+                    return True
+            return False
+
+        port_c, _state_c, _stop_c, shutdown_c = _start_raw_tcp_timeout_server(slow_500_headers)
+        try:
+            client_c = OpenAICompatibleClient(
+                "sk-500-hdr",
+                model="mock-500-hdr",
+                endpoint=f"http://127.0.0.1:{port_c}/v1",
+                timeout=0.35,
+            )
+            t0 = time.monotonic()
+            with self.assertRaises(BoardGuardError) as ctx_c:
+                client_c.chat_completions([{"role": "user", "content": "hi"}], tools=None)
+            elapsed_c = time.monotonic() - t0
+            self.assertEqual(ctx_c.exception.code, "MODEL_TIMEOUT")
+            self.assertLess(elapsed_c, 0.75)
+        finally:
+            shutdown_c()
+
+    def test_18_consecutive_timeouts_release_sockets_bound_threads_and_desktop_recovers(self):
+        """场景 18：连续多次超时后底层 socket 确定性释放、后台线程不持续累积，DNS 超时有界隔离且后续任务正常恢复。"""
+        ok_body = json.dumps(_chat_text_payload("mock-consec", "RECOVERED_OK"), ensure_ascii=False).encode("utf-8")
+
+        def alternating_handler(conn, conn_idx, _req, stop_ev):
+            if conn_idx <= 6:
+                if conn_idx % 2 == 1:
+                    # 奇数次：慢响应头
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+                    for i in range(8):
+                        if stop_ev.wait(0.10):
+                            return False
+                        try:
+                            conn.sendall(f"X-Hdr-{i}: wait\r\n".encode("ascii"))
+                        except OSError:
+                            return True
+                else:
+                    # 偶数次：慢响应体滴漏
+                    conn.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(ok_body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    )
+                    for offset in range(0, len(ok_body), 8):
+                        if stop_ev.wait(0.08):
+                            return False
+                        try:
+                            conn.sendall(ok_body[offset : offset + 8])
+                        except OSError:
+                            return True
+                return False
+            # 第 7 次：正常快速返回
+            conn.sendall(
+                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(ok_body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + ok_body
+            )
+            return False
+
+        # A. 连续 6 次超时（3 次慢响应头 + 3 次慢响应体）+ 第 7 次快速恢复
+        port, state, _stop_ev, shutdown = _start_raw_tcp_timeout_server(alternating_handler)
+        try:
+            client = OpenAICompatibleClient(
+                "sk-consec-tmo",
+                model="mock-consec",
+                endpoint=f"http://127.0.0.1:{port}/v1",
+                timeout=0.22,
+            )
+            threads_before = threading.active_count()
+            for i in range(6):
+                t0 = time.monotonic()
+                with self.assertRaises(BoardGuardError) as ctx:
+                    client.chat_completions([{"role": "user", "content": f"ping-{i}"}], tools=None)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(ctx.exception.code, "MODEL_TIMEOUT")
+                self.assertLess(elapsed, 0.60)
+
+            # 等服务端全部观测到客户端已关闭的底层 socket
+            deadline_wait = time.monotonic() + 1.2
+            while time.monotonic() < deadline_wait and state["peer_closed_events"] < 6:
+                time.sleep(0.04)
+            self.assertEqual(state["peer_closed_events"], 6)
+            # 确认客户端未额外派生常驻后台线程
+            self.assertLessEqual(threading.active_count(), threads_before + 6)
+
+            # 第 7 次立即正常成功
+            resp = client.chat_completions([{"role": "user", "content": "recover"}], tools=None)
+            self.assertEqual(resp["message"]["content"], "RECOVERED_OK")
+        finally:
+            shutdown()
+
+        # B. 连续 5 次 DNS 阻塞超时：用户均在 ~0.15s 内收到 MODEL_TIMEOUT、DNS 线程硬上限 <=2、零 TCP 连接发出、迟到结果被丢弃
+        dns_release = threading.Event()
+        connect_attempts = {"count": 0}
+        orig_socket_connect = socket.socket.connect
+
+        def _slow_getaddrinfo(host, port_arg, *args, **kwargs):
+            if host == "slow-dns-boundary.invalid":
+                dns_release.wait(timeout=1.0)
+                return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port_arg))]
+            return orig_getaddrinfo(host, port_arg, *args, **kwargs)
+
+        def _spy_connect(self_sock, addr):
+            if addr == ("127.0.0.1", 443):
+                connect_attempts["count"] += 1
+            return orig_socket_connect(self_sock, addr)
+
+        orig_getaddrinfo = socket.getaddrinfo
+        stats_before = _get_dns_resolver_stats()
+        dns_client = OpenAICompatibleClient(
+            "sk-dns-hang",
+            model="mock-dns",
+            endpoint="https://slow-dns-boundary.invalid/v1",
+            timeout=0.15,
+        )
+        try:
+            with mock.patch("socket.getaddrinfo", side_effect=_slow_getaddrinfo), mock.patch.object(
+                socket.socket, "connect", new=_spy_connect
+            ):
+                for _ in range(5):
+                    t0 = time.monotonic()
+                    with self.assertRaises(BoardGuardError) as ctx_dns:
+                        dns_client.chat_completions([{"role": "user", "content": "hi"}], tools=None)
+                    self.assertEqual(ctx_dns.exception.code, "MODEL_TIMEOUT")
+                    self.assertLess(time.monotonic() - t0, 0.50)
+
+                mid_stats = _get_dns_resolver_stats()
+                self.assertLessEqual(mid_stats["alive_workers"], mid_stats["max_workers"])
+                self.assertEqual(mid_stats["max_workers"], 2)
+                self.assertEqual(connect_attempts["count"], 0)
+                dns_release.set()
+
+                # 等待阻塞中的 2 个 DNS 槽位归还并丢弃迟到结果
+                wait_end = time.monotonic() + 1.5
+                while time.monotonic() < wait_end:
+                    st = _get_dns_resolver_stats()
+                    if st["in_flight"] == 0 and st["pending_queue"] == 0:
+                        break
+                    time.sleep(0.03)
+                after_stats = _get_dns_resolver_stats()
+                self.assertEqual(after_stats["in_flight"], 0)
+                self.assertEqual(after_stats["pending_queue"], 0)
+                self.assertLessEqual(after_stats["alive_workers"], 2)
+                discarded_delta = (after_stats["discarded_stale"] - stats_before["discarded_stale"]) + (
+                    after_stats["skipped_expired"] - stats_before["skipped_expired"]
+                )
+                self.assertGreaterEqual(discarded_delta, 5)
+                self.assertEqual(connect_attempts["count"], 0)
+        finally:
+            dns_release.set()
+
+        # C. 桌面端连续 2 次真实慢响应头超时后，第 3 次启动新任务正常生成待确认计划且线程回收干净
+        suffix = " [连续超时后恢复]"
+        desktop_state = {"mode": "slow_headers"}
+
+        def desktop_raw_handler(conn, _idx, req_bytes, stop_ev):
+            if desktop_state["mode"] == "slow_headers":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+                for i in range(8):
+                    if stop_ev.wait(0.12):
+                        return False
+                    try:
+                        conn.sendall(f"X-Desk-Slow-{i}: 1\r\n".encode("ascii"))
+                    except OSError:
+                        return True
+                return False
+            # 解析真实请求 JSON 驱动 3 轮工具链
+            raw_str = req_bytes.decode("utf-8", errors="replace")
+            body_text = raw_str.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in raw_str else "{}"
+            body_json = json.loads(body_text) if body_text.strip() else {}
+            msgs = body_json.get("messages") or []
+            tool_count = sum(1 for m in msgs if m.get("role") == "tool")
+            payload = _build_standard_append_round_payload(tool_count + 1, body_json, designator="R2", suffix=suffix)
+            encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            conn.sendall(
+                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(encoded)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + encoded
+            )
+            return False
+
+        port_d, _state_d, _stop_d, shutdown_d = _start_raw_tcp_timeout_server(desktop_raw_handler)
+        try:
+            with TemporaryDirectory(prefix="BG-Timeout-18-") as tmp:
+                tmp_dir = Path(tmp)
+                project = _create_five_file_project(tmp_dir / "proj")
+                hashes_before = compute_manifest(project)
+                cred_backing = {}
+                call_n = {"n": 0}
+
+                def _planner_wrapper(**kwargs):
+                    call_n["n"] += 1
+                    tdir = tmp_dir / f"desk-task-{call_n['n']}"
+                    kwargs["timeout"] = 0.25 if call_n["n"] <= 2 else 1.5
+                    return run_desktop_planning(task_dir=tdir, use_eda_probe=False, **kwargs)
+
+                root = tk.Tk()
+                root.withdraw()
+                try:
+                    app = BoardGuardDesktopApp(
+                        root,
+                        initial_project=str(project / "demo.eprj3"),
+                        initial_task=f"只在原理图 R2 的现有说明末尾追加{suffix}，其余保持原样。",
+                        planner_fn=_planner_wrapper,
+                        env={},
+                        settings_store=InMemoryModelSettingsStore(),
+                        credential_store_factory=lambda target: InMemoryCredentialStore(target, cred_backing),
+                    )
+                    app.model_provider_var.set(MODEL_PROVIDER_CUSTOM)
+                    app.custom_endpoint_var.set(f"http://127.0.0.1:{port_d}/v1")
+                    app.custom_model_var.set("mock-desk-recover")
+                    app.api_key_var.set("sk-desk-recover")
+                    root.update()
+
+                    for _ in range(2):
+                        self.assertTrue(app.start_planning())
+                        _wait_until(root, lambda: not app._running)
+                        self.assertEqual(app.stage_badge_var.get(), "执行失败")
+                        self.assertIn("MODEL_TIMEOUT", app.progress_detail_var.get())
+                        self.assertIsNone(app._pending_plan)
+
+                    desktop_state["mode"] = "ok"
+                    self.assertTrue(app.start_planning())
+                    _wait_until(root, lambda: not app._running)
+                    self.assertEqual(app.stage_badge_var.get(), "等待确认")
+                    self.assertIsNotNone(app._pending_plan)
+                    self.assertIn(suffix, app.new_value_text.get("1.0", tk.END))
+                    self.assertEqual(compute_manifest(project), hashes_before)
+                finally:
+                    root.destroy()
+        finally:
+            shutdown_d()
+
+    def test_19_legacy_client_timeout_audit_distinguishes_requested_passed_and_unknown(self):
+        """场景 19：旧式客户端不支持 timeout 参数时，审计摘要与模型往返一致区分请求值、实传值与 UNKNOWN 生效状态。"""
+
+        def _parsed_text_reply(content, *, model):
+            return {
+                "request_model": model,
+                "response_model": model,
+                "response_id": "legacy-resp-1",
+                "finish_reason": "stop",
+                "usage": None,
+                "message": {"role": "assistant", "content": content, "tool_calls": []},
+            }
+
+        class LegacyClientWithAttr:
+            model = "legacy-model"
+            provider = MODEL_PROVIDER_CUSTOM
+            timeout = 90
+            credential_source = "test"
+            endpoint = "http://127.0.0.1:9999/v1/chat/completions"
+
+            def __init__(self, fail_error=None):
+                self.calls = 0
+                self._fail_error = fail_error
+
+            def chat_completions(self, messages, tools):
+                self.calls += 1
+                if self._fail_error is not None:
+                    raise self._fail_error
+                return _parsed_text_reply("请明确指定器件位号。", model="legacy-model")
+
+        class LegacyClientNoAttr:
+            model = "legacy-no-attr"
+            provider = MODEL_PROVIDER_CUSTOM
+            credential_source = "test"
+            endpoint = "http://127.0.0.1:9999/v1/chat/completions"
+
+            def chat_completions(self, messages, tools):
+                return _parsed_text_reply("请明确指定器件位号。", model="legacy-no-attr")
+
+        class ModernExternalClient:
+            model = "modern-ext"
+            provider = MODEL_PROVIDER_CUSTOM
+            timeout = 90
+            credential_source = "test"
+            endpoint = "http://127.0.0.1:9999/v1/chat/completions"
+
+            def __init__(self):
+                self.seen_timeouts = []
+
+            def chat_completions(self, messages, tools, *, timeout=None):
+                self.seen_timeouts.append(timeout)
+                return _parsed_text_reply("请明确指定器件位号。", model="modern-ext")
+
+        def _assert_exchange_and_summary_agree(task_dir):
+            summary = json.loads((task_dir / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+            exchange = json.loads((task_dir / "03_model_exchange.json").read_text(encoding="utf-8"))
+            for key in ("timeout_seconds", "requested_timeout_seconds", "passed_timeout_seconds", "timeout_audit"):
+                self.assertEqual(summary[key], exchange[key], msg=f"字段 {key} 在 summary 与 exchange 间不一致")
+            return summary, exchange
+
+        with TemporaryDirectory(prefix="BG-Timeout-19-") as tmp:
+            tmp_dir = Path(tmp)
+            project = _create_five_file_project(tmp_dir / "proj")
+            eprj = project / "demo.eprj3"
+
+            # A. Codex 原始反例：旧式客户端 timeout=90、不支持 timeout 参数，run_desktop_planning 显式传 timeout=15
+            legacy_a = LegacyClientWithAttr()
+            tdir_a = tmp_dir / "case_a_legacy_explicit"
+            res_a = run_desktop_planning(
+                project_input=eprj,
+                user_task="帮我随便改一下",
+                model_client=legacy_a,
+                timeout=15.0,
+                task_dir=tdir_a,
+                use_eda_probe=False,
+            )
+            self.assertEqual(legacy_a.calls, 1)
+            sum_a, _ = _assert_exchange_and_summary_agree(tdir_a)
+            self.assertEqual(res_a["timeout_seconds"], "UNKNOWN")
+            self.assertEqual(sum_a["timeout_seconds"], "UNKNOWN")
+            self.assertNotEqual(sum_a["timeout_seconds"], 15.0)
+            self.assertEqual(sum_a["requested_timeout_seconds"], 15.0)
+            self.assertIsNone(sum_a["passed_timeout_seconds"])
+            self.assertEqual(sum_a["timeout_audit"]["client_declared_timeout_seconds"], 90.0)
+            self.assertEqual(sum_a["timeout_audit"]["effective_timeout_seconds"], "UNKNOWN")
+            self.assertFalse(sum_a["timeout_audit"]["effective_timeout_known"])
+            self.assertFalse(sum_a["timeout_audit"]["client_accepts_timeout_kwarg"])
+            self.assertEqual(sum_a["timeout_audit"]["timeout_source"], "unknown_legacy_client_no_timeout_kwarg")
+
+            # B. 旧式客户端无 timeout 属性且显式传入 timeout=15 -> 同样记录 UNKNOWN 且 client_declared=None
+            tdir_b = tmp_dir / "case_b_legacy_no_attr"
+            run_desktop_planning(
+                project_input=eprj,
+                user_task="帮我随便改一下",
+                model_client=LegacyClientNoAttr(),
+                timeout=15.0,
+                task_dir=tdir_b,
+                use_eda_probe=False,
+            )
+            sum_b, _ = _assert_exchange_and_summary_agree(tdir_b)
+            self.assertEqual(sum_b["timeout_seconds"], "UNKNOWN")
+            self.assertEqual(sum_b["requested_timeout_seconds"], 15.0)
+            self.assertIsNone(sum_b["passed_timeout_seconds"])
+            self.assertIsNone(sum_b["timeout_audit"]["client_declared_timeout_seconds"])
+
+            # C. 旧式客户端未传入显式 timeout -> requested=None, passed=None, effective=UNKNOWN（不冒充 90 生效）
+            tdir_c = tmp_dir / "case_c_legacy_no_override"
+            run_desktop_planning(
+                project_input=eprj,
+                user_task="帮我随便改一下",
+                model_client=LegacyClientWithAttr(),
+                task_dir=tdir_c,
+                use_eda_probe=False,
+            )
+            sum_c, _ = _assert_exchange_and_summary_agree(tdir_c)
+            self.assertEqual(sum_c["timeout_seconds"], "UNKNOWN")
+            self.assertIsNone(sum_c["requested_timeout_seconds"])
+            self.assertIsNone(sum_c["passed_timeout_seconds"])
+            self.assertEqual(sum_c["timeout_audit"]["client_declared_timeout_seconds"], 90.0)
+            self.assertFalse(sum_c["timeout_audit"]["effective_timeout_known"])
+
+            # D. 旧式客户端在执行失败路径（如抛出 MODEL_NETWORK_ERROR）下同样双文件一致记录 UNKNOWN
+            tdir_d = tmp_dir / "case_d_legacy_error_path"
+            with self.assertRaises(BoardGuardError):
+                run_desktop_planning(
+                    project_input=eprj,
+                    user_task="帮我随便改一下",
+                    model_client=LegacyClientWithAttr(fail_error=BoardGuardError("MODEL_NETWORK_ERROR", "连接失败")),
+                    timeout=15.0,
+                    task_dir=tdir_d,
+                    use_eda_probe=False,
+                )
+            sum_d, _ = _assert_exchange_and_summary_agree(tdir_d)
+            self.assertEqual(sum_d["timeout_seconds"], "UNKNOWN")
+            self.assertEqual(sum_d["requested_timeout_seconds"], 15.0)
+            self.assertIsNone(sum_d["passed_timeout_seconds"])
+
+            # E. 支持 timeout 参数的外部客户端显式传 timeout=15 -> 确实传递 15.0 且双文件一致记录 15.0
+            modern_e = ModernExternalClient()
+            tdir_e = tmp_dir / "case_e_modern_kwarg"
+            run_desktop_planning(
+                project_input=eprj,
+                user_task="帮我随便改一下",
+                model_client=modern_e,
+                timeout=15.0,
+                task_dir=tdir_e,
+                use_eda_probe=False,
+            )
+            self.assertEqual(modern_e.seen_timeouts, [15.0])
+            sum_e, _ = _assert_exchange_and_summary_agree(tdir_e)
+            self.assertEqual(sum_e["timeout_seconds"], 15.0)
+            self.assertEqual(sum_e["requested_timeout_seconds"], 15.0)
+            self.assertEqual(sum_e["passed_timeout_seconds"], 15.0)
+            self.assertTrue(sum_e["timeout_audit"]["effective_timeout_known"])
+            self.assertEqual(sum_e["timeout_audit"]["timeout_source"], "call_kwarg_passed")
+
+            # F. 内置 OpenAICompatibleClient 直接注入（不覆盖 timeout）-> 确认生效为其自身 validated timeout
+            def _fast_ok(_idx, h, _body, _auth, _stop):
+                h.write_json(200, _chat_text_payload("builtin-ok", "请明确指定器件位号。"))
+
+            with LocalTimeoutMockServer(_fast_ok) as srv:
+                builtin_f = OpenAICompatibleClient(
+                    "sk-builtin",
+                    model="builtin-ok",
+                    endpoint=srv.base_url,
+                    timeout=12.0,
+                )
+                tdir_f = tmp_dir / "case_f_builtin_default"
+                run_desktop_planning(
+                    project_input=eprj,
+                    user_task="帮我随便改一下",
+                    model_client=builtin_f,
+                    task_dir=tdir_f,
+                    use_eda_probe=False,
+                )
+                sum_f, _ = _assert_exchange_and_summary_agree(tdir_f)
+                self.assertEqual(sum_f["timeout_seconds"], 12.0)
+                self.assertIsNone(sum_f["requested_timeout_seconds"])
+                self.assertIsNone(sum_f["passed_timeout_seconds"])
+                self.assertTrue(sum_f["timeout_audit"]["effective_timeout_known"])
+                self.assertEqual(sum_f["timeout_audit"]["timeout_source"], "builtin_client_default")
+
+    def test_20_user_settings_file_bounds_5_to_300_and_desktop_runtime_consistency(self):
+        """场景 20：真实用户配置文件加载/保存与桌面端运行时均严格执行 5~300s 边界（拒绝 1s/0/负/NaN/Inf/超大值），保留旧版兼容与底层 0.05s 测试接口。"""
+        with TemporaryDirectory(prefix="BG-Timeout-20-") as tmp:
+            tmp_dir = Path(tmp)
+            settings_path = tmp_dir / "model_settings.json"
+            store = ModelSettingsStore(settings_path)
+
+            # 1) 配置文件中的非法与越界值（含 1 秒、0 秒、负数、NaN、Infinity、超大数值）：load 回退默认，save 严格拒绝
+            raw_json_invalid_cases = (
+                ("one_second", '{"settings_version": 1, "provider": "deepseek", "planning_timeout_seconds": 1, "connection_test_timeout_seconds": 1}'),
+                ("zero", '{"settings_version": 1, "provider": "deepseek", "planning_timeout_seconds": 0, "connection_test_timeout_seconds": 0}'),
+                ("negative", '{"settings_version": 1, "provider": "deepseek", "planning_timeout_seconds": -10, "connection_test_timeout_seconds": -1}'),
+                ("bare_nan", '{"settings_version": 1, "provider": "deepseek", "planning_timeout_seconds": NaN, "connection_test_timeout_seconds": NaN}'),
+                ("bare_inf", '{"settings_version": 1, "provider": "deepseek", "planning_timeout_seconds": Infinity, "connection_test_timeout_seconds": -Infinity}'),
+                ("huge_1e500", '{"settings_version": 1, "provider": "deepseek", "planning_timeout_seconds": 1e500, "connection_test_timeout_seconds": 301}'),
+                ("huge_int", '{"settings_version": 1, "provider": "deepseek", "planning_timeout_seconds": ' + ("9" * 420) + ', "connection_test_timeout_seconds": 4.99}'),
+            )
+            for label, raw_json in raw_json_invalid_cases:
+                with self.subTest(disk_invalid=label):
+                    settings_path.write_text(raw_json, encoding="utf-8")
+                    loaded = store.load()
+                    self.assertEqual(loaded["planning_timeout_seconds"], DEFAULT_PLANNING_TIMEOUT_SECONDS)
+                    self.assertEqual(loaded["connection_test_timeout_seconds"], DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS)
+                    root = tk.Tk()
+                    root.withdraw()
+                    try:
+                        app = BoardGuardDesktopApp(root, env={}, settings_store=store)
+                        self.assertEqual(app._get_planning_timeout_seconds(), DEFAULT_PLANNING_TIMEOUT_SECONDS)
+                        self.assertEqual(app._get_connection_test_timeout_seconds(), DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS)
+                    finally:
+                        root.destroy()
+
+            # save() 同样严格拒绝 1、0、负数、NaN、Inf、10**400 等非法值，且保留磁盘原有合法配置
+            baseline_saved = store.save(
+                {
+                    "provider": MODEL_PROVIDER_DEEPSEEK,
+                    "custom_endpoint": "",
+                    "custom_model": "",
+                    "planning_timeout_seconds": 90.0,
+                    "connection_test_timeout_seconds": 30.0,
+                }
+            )
+            self.assertEqual(baseline_saved["planning_timeout_seconds"], 90.0)
+            disk_before = settings_path.read_text(encoding="utf-8")
+            for bad_val in (1, 1.0, 0, -5, float("nan"), float("inf"), float("-inf"), 10**400, 300.1, True):
+                with self.subTest(save_invalid=bad_val):
+                    with self.assertRaises(BoardGuardError) as ctx_s:
+                        store.save(
+                            {
+                                "provider": MODEL_PROVIDER_DEEPSEEK,
+                                "planning_timeout_seconds": bad_val,
+                                "connection_test_timeout_seconds": 30.0,
+                            }
+                        )
+                    self.assertEqual(ctx_s.exception.code, "INVALID_TIMEOUT")
+                    self.assertEqual(settings_path.read_text(encoding="utf-8"), disk_before)
+
+            # 2) 合法边界值（5、30、90、300 秒）：真实磁盘保存、重新加载与桌面运行时透传全部一致
+            for valid_plan, valid_conn in ((5, 5), (30, 30), (90, 30), (300, 300)):
+                with self.subTest(valid_pair=(valid_plan, valid_conn)):
+                    saved = store.save(
+                        {
+                            "provider": MODEL_PROVIDER_DEEPSEEK,
+                            "custom_endpoint": "",
+                            "custom_model": "",
+                            "planning_timeout_seconds": valid_plan,
+                            "connection_test_timeout_seconds": valid_conn,
+                        }
+                    )
+                    self.assertEqual(saved["planning_timeout_seconds"], float(valid_plan))
+                    self.assertEqual(saved["connection_test_timeout_seconds"], float(valid_conn))
+                    reloaded = store.load()
+                    self.assertEqual(reloaded["planning_timeout_seconds"], float(valid_plan))
+                    self.assertEqual(reloaded["connection_test_timeout_seconds"], float(valid_conn))
+
+                    root = tk.Tk()
+                    root.withdraw()
+                    try:
+                        app = BoardGuardDesktopApp(root, env={}, settings_store=store)
+                        self.assertEqual(app._get_planning_timeout_seconds(), float(valid_plan))
+                        self.assertEqual(app._get_connection_test_timeout_seconds(), float(valid_conn))
+                        # 即使内存被篡改为 1 秒，桌面运行时用户配置读取同样回退默认而非接受 1 秒
+                        app._persisted_settings["planning_timeout_seconds"] = 1.0
+                        app._persisted_settings["connection_test_timeout_seconds"] = 1.0
+                        self.assertEqual(app._get_planning_timeout_seconds(), DEFAULT_PLANNING_TIMEOUT_SECONDS)
+                        self.assertEqual(app._get_connection_test_timeout_seconds(), DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS)
+                    finally:
+                        root.destroy()
+
+            # 3) 旧版本无超时字段配置：自动补齐 90s / 30s
+            settings_path.write_text(
+                json.dumps({"settings_version": 1, "provider": MODEL_PROVIDER_DEEPSEEK}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            legacy_loaded = store.load()
+            self.assertEqual(legacy_loaded["planning_timeout_seconds"], 90.0)
+            self.assertEqual(legacy_loaded["connection_test_timeout_seconds"], 30.0)
+
+            # 4) 底层程序/测试接口继续保留 0.05s 下界供快速离线时间边界测试使用
+            short_client = OpenAICompatibleClient(
+                "sk-runtime-min",
+                model="mock-min",
+                endpoint="http://127.0.0.1:9999/v1",
+                timeout=MIN_RUNTIME_TIMEOUT_SECONDS,
+            )
+            self.assertAlmostEqual(short_client.timeout, 0.05)
 
 
 if __name__ == "__main__":

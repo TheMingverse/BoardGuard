@@ -38,7 +38,7 @@ from boardguard.adapters.openai_compatible import (
     DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS,
     DEFAULT_PLANNING_TIMEOUT_SECONDS,
     MAX_TIMEOUT_SECONDS,
-    MIN_RUNTIME_TIMEOUT_SECONDS,
+    MIN_TIMEOUT_SECONDS,
     MODEL_PROVIDER_CUSTOM,
     MODEL_PROVIDER_DEEPSEEK,
     MODEL_PROVIDER_LABELS,
@@ -1029,7 +1029,7 @@ class BoardGuardDesktopApp:
         try:
             return validate_timeout_seconds(
                 raw,
-                min_seconds=MIN_RUNTIME_TIMEOUT_SECONDS,
+                min_seconds=MIN_TIMEOUT_SECONDS,
                 max_seconds=MAX_TIMEOUT_SECONDS,
                 field_label="模型规划请求超时",
             )
@@ -1041,7 +1041,7 @@ class BoardGuardDesktopApp:
         try:
             return validate_timeout_seconds(
                 raw,
-                min_seconds=MIN_RUNTIME_TIMEOUT_SECONDS,
+                min_seconds=MIN_TIMEOUT_SECONDS,
                 max_seconds=MAX_TIMEOUT_SECONDS,
                 field_label="模型连接测试超时",
             )

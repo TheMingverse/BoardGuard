@@ -342,17 +342,97 @@ def _accepts_kwarg(fn, name):
     return False
 
 
-def _extract_client_timeout_seconds(client, default=DEFAULT_PLANNING_TIMEOUT_SECONDS):
+def _extract_client_timeout_seconds(client, default=None):
     raw = getattr(client, "timeout", None)
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return float(default)
+        return default
     try:
         parsed = float(raw)
     except OverflowError:
-        return float(default)
+        return default
     if not math.isfinite(parsed) or parsed <= 0:
-        return float(default)
+        return default
     return parsed
+
+
+def _build_timeout_audit(
+    *,
+    client,
+    client_constructed_by_planner,
+    explicit_timeout,
+    client_accepts_timeout_kwarg,
+):
+    """构建诚实的超时审计记录，严格区分请求配置值、实际传递值与实际生效状态。"""
+    client_declared = _extract_client_timeout_seconds(client, default=None)
+    is_builtin_client = isinstance(client, OpenAICompatibleClient)
+
+    if client_constructed_by_planner:
+        effective = (
+            float(explicit_timeout)
+            if explicit_timeout is not None
+            else float(client_declared if client_declared is not None else DEFAULT_PLANNING_TIMEOUT_SECONDS)
+        )
+        return {
+            "requested_timeout_seconds": effective,
+            "passed_timeout_seconds": effective,
+            "client_declared_timeout_seconds": client_declared,
+            "effective_timeout_seconds": effective,
+            "effective_timeout_known": True,
+            "client_accepts_timeout_kwarg": bool(client_accepts_timeout_kwarg),
+            "timeout_source": "constructor_passed",
+            "note": "由规划器内置构造标准客户端并通过构造函数传递规划超时参数。",
+        }
+
+    if explicit_timeout is not None:
+        req_val = float(explicit_timeout)
+        if client_accepts_timeout_kwarg:
+            return {
+                "requested_timeout_seconds": req_val,
+                "passed_timeout_seconds": req_val,
+                "client_declared_timeout_seconds": client_declared,
+                "effective_timeout_seconds": req_val,
+                "effective_timeout_known": True,
+                "client_accepts_timeout_kwarg": True,
+                "timeout_source": "call_kwarg_passed",
+                "note": "已在每次 chat_completions 调用时显式传递 timeout 参数。",
+            }
+        # 旧式客户端签名不接受 timeout 参数：绝不将调用方期望值冒充为实际生效值。
+        return {
+            "requested_timeout_seconds": req_val,
+            "passed_timeout_seconds": None,
+            "client_declared_timeout_seconds": client_declared,
+            "effective_timeout_seconds": "UNKNOWN",
+            "effective_timeout_known": False,
+            "client_accepts_timeout_kwarg": False,
+            "timeout_source": "unknown_legacy_client_no_timeout_kwarg",
+            "note": (
+                "调用方请求了显式超时，但注入的旧式模型客户端 chat_completions 不支持 timeout 参数，"
+                "本次未向客户端传递该值，实际生效超时无法确认，记录为 UNKNOWN。"
+            ),
+        }
+
+    if is_builtin_client and client_declared is not None:
+        return {
+            "requested_timeout_seconds": None,
+            "passed_timeout_seconds": None,
+            "client_declared_timeout_seconds": client_declared,
+            "effective_timeout_seconds": client_declared,
+            "effective_timeout_known": True,
+            "client_accepts_timeout_kwarg": bool(client_accepts_timeout_kwarg),
+            "timeout_source": "builtin_client_default",
+            "note": "未传入单次覆盖超时，由注入的内置标准客户端按其自身 timeout 属性执行。",
+        }
+
+    return {
+        "requested_timeout_seconds": None,
+        "passed_timeout_seconds": None,
+        "client_declared_timeout_seconds": client_declared,
+        "effective_timeout_seconds": "UNKNOWN",
+        "effective_timeout_known": False,
+        "client_accepts_timeout_kwarg": bool(client_accepts_timeout_kwarg),
+        "timeout_source": "unknown_external_client",
+        "note": "未传入覆盖超时且注入客户端非内置标准客户端，实际生效超时无法确认，记录为 UNKNOWN。",
+    }
 
 
 def _persist_exchange_and_summary(
@@ -375,6 +455,7 @@ def _persist_exchange_and_summary(
     error=None,
     max_rounds=MAX_MODEL_ROUNDS,
     timeout_seconds=None,
+    timeout_audit=None,
 ):
     original_hashes_after = compute_manifest(project_dir)
     original_preserved = original_hashes_after == original_hashes_before
@@ -414,11 +495,16 @@ def _persist_exchange_and_summary(
         plan_generated=plan_generated_flag,
     )
 
-    resolved_timeout_seconds = (
-        float(timeout_seconds)
-        if timeout_seconds is not None
-        else _extract_client_timeout_seconds(client)
-    )
+    if isinstance(timeout_audit, dict):
+        resolved_timeout_audit = dict(timeout_audit)
+    else:
+        resolved_timeout_audit = _build_timeout_audit(
+            client=client,
+            client_constructed_by_planner=False,
+            explicit_timeout=timeout_seconds if isinstance(timeout_seconds, (int, float)) and not isinstance(timeout_seconds, bool) else None,
+            client_accepts_timeout_kwarg=_accepts_kwarg(getattr(client, "chat_completions", None), "timeout"),
+        )
+    resolved_timeout_seconds = resolved_timeout_audit["effective_timeout_seconds"]
 
     exchange = {
         "recorded_at": _utc_now(),
@@ -430,6 +516,9 @@ def _persist_exchange_and_summary(
         "edit_mode": edit_mode,
         "max_rounds": max_rounds,
         "timeout_seconds": resolved_timeout_seconds,
+        "requested_timeout_seconds": resolved_timeout_audit["requested_timeout_seconds"],
+        "passed_timeout_seconds": resolved_timeout_audit["passed_timeout_seconds"],
+        "timeout_audit": resolved_timeout_audit,
         "outcome": status,
         "stop_reason": stop_reason,
         "stop_summary": stop_summary,
@@ -460,6 +549,9 @@ def _persist_exchange_and_summary(
         "response_models": response_models,
         "credential_source": exchange["credential_source"],
         "timeout_seconds": exchange["timeout_seconds"],
+        "requested_timeout_seconds": exchange["requested_timeout_seconds"],
+        "passed_timeout_seconds": exchange["passed_timeout_seconds"],
+        "timeout_audit": exchange["timeout_audit"],
         "round_count": len(rounds),
         "original_hashes_before": original_hashes_before,
         "original_hashes_after": original_hashes_after,
@@ -544,7 +636,8 @@ def run_desktop_planning(
 
     project_dir = resolve_project_directory(project_input)
 
-    if model_client is None:
+    client_constructed_by_planner = model_client is None
+    if client_constructed_by_planner:
         planning_timeout = (
             explicit_timeout if explicit_timeout is not None else DEFAULT_PLANNING_TIMEOUT_SECONDS
         )
@@ -573,11 +666,15 @@ def run_desktop_planning(
             )
     else:
         client = model_client
-        planning_timeout = (
-            explicit_timeout
-            if explicit_timeout is not None
-            else _extract_client_timeout_seconds(client)
-        )
+
+    client_accepts_timeout_kwarg = _accepts_kwarg(client.chat_completions, "timeout")
+    timeout_audit = _build_timeout_audit(
+        client=client,
+        client_constructed_by_planner=client_constructed_by_planner,
+        explicit_timeout=explicit_timeout,
+        client_accepts_timeout_kwarg=client_accepts_timeout_kwarg,
+    )
+    planning_timeout = timeout_audit["effective_timeout_seconds"]
 
     if task_dir is None:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -661,9 +758,9 @@ def run_desktop_planning(
     try:
         client_secret = getattr(client, "_api_key", None)
         pass_explicit_timeout = (
-            model_client is not None
+            not client_constructed_by_planner
             and explicit_timeout is not None
-            and _accepts_kwarg(client.chat_completions, "timeout")
+            and client_accepts_timeout_kwarg
         )
         for round_index in range(1, max_rounds + 1):
             _notify(on_progress, "connecting_model", f"连接模型（第 {round_index}/{max_rounds} 轮）...")
@@ -841,6 +938,7 @@ def run_desktop_planning(
                     planning_correction=correction_state,
                     max_rounds=max_rounds,
                     timeout_seconds=planning_timeout,
+                    timeout_audit=timeout_audit,
                 )
 
             # 每轮只允许一个合法的工具调用。
@@ -1185,6 +1283,7 @@ def run_desktop_planning(
                     planning_correction=correction_state,
                     max_rounds=max_rounds,
                     timeout_seconds=planning_timeout,
+                    timeout_audit=timeout_audit,
                 )
 
         correction_state["reached_max_rounds"] = True
@@ -1244,6 +1343,7 @@ def run_desktop_planning(
             error=safe_exc.to_dict(),
             max_rounds=max_rounds,
             timeout_seconds=planning_timeout,
+            timeout_audit=timeout_audit,
         )
         raise BoardGuardError(
             safe_exc.code,

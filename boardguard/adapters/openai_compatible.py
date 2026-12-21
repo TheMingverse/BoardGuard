@@ -1,15 +1,21 @@
 """标准 OpenAI Chat Completions 兼容客户端（Python 标准库，禁止自动跟随重定向）。"""
 
+import collections.abc
+import contextvars
+import errno
 import http.client
 import io
 import ipaddress
 import json
 import math
+import queue
 import socket
+import sys
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from boardguard.core.errors import BoardGuardError
 
@@ -68,11 +74,427 @@ class _NoRedirectHandler(HTTPRedirectHandler):
     http_error_308 = _block
 
 
-_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler())
+_ACTIVE_REQUEST_DEADLINE = contextvars.ContextVar("boardguard_active_request_deadline", default=None)
+_DNS_RESOLVER_MAX_WORKERS = 2
 
 
-def no_redirect_urlopen(request, timeout=DEFAULT_TIMEOUT_SECONDS):
-    return _NO_REDIRECT_OPENER.open(request, timeout=timeout)
+class _DnsLookupRequest:
+    __slots__ = ("host", "port", "deadline", "done", "cancelled", "result", "error")
+
+    def __init__(self, host, port, deadline):
+        self.host = host
+        self.port = port
+        self.deadline = float(deadline)
+        self.done = threading.Event()
+        self.cancelled = False
+        self.result = None
+        self.error = None
+
+
+class _BoundedDnsResolver:
+    """进程级有界守护线程 DNS 解析池（硬上限 max_workers=2）。
+
+    Python 标准库在 Windows 下的 socket.getaddrinfo 为阻塞式系统调用，无法用 socket.settimeout 中断。
+    通过固定上限的守护线程池承接域名解析：
+    1. 调用方可在总 deadline 到达时立即收到 TimeoutError/MODEL_TIMEOUT；
+    2. 无论连续超时多少次，绝不持续派生无法回收的新后台线程（线程总数严格 <= max_workers）；
+    3. DNS 阶段在建连与发送 HTTP 请求之前执行，超时后不会打开任何 socket，也不会发出任何收费请求；
+    4. 若系统底层 getaddrinfo 在调用方超时后才返回，工作线程会直接丢弃迟到结果并归还空闲槽位。
+    """
+
+    def __init__(self, max_workers=_DNS_RESOLVER_MAX_WORKERS):
+        self._max_workers = max(1, int(max_workers))
+        self._lock = threading.Lock()
+        self._queue = queue.Queue()
+        self._workers = []
+        self._in_flight = 0
+        self._discarded_stale = 0
+        self._skipped_expired = 0
+
+    def _ensure_worker_locked(self):
+        self._workers = [t for t in self._workers if t.is_alive()]
+        if len(self._workers) < self._max_workers:
+            worker = threading.Thread(
+                target=self._worker_loop,
+                name=f"boardguard-dns-{len(self._workers) + 1}",
+                daemon=True,
+            )
+            worker.start()
+            self._workers.append(worker)
+
+    def _worker_loop(self):
+        while True:
+            req = self._queue.get()
+            try:
+                if req.cancelled or time.monotonic() >= req.deadline:
+                    with self._lock:
+                        self._skipped_expired += 1
+                    req.done.set()
+                    continue
+                with self._lock:
+                    self._in_flight += 1
+                try:
+                    resolved = socket.getaddrinfo(req.host, req.port, 0, socket.SOCK_STREAM)
+                except BaseException as exc:
+                    if req.cancelled:
+                        with self._lock:
+                            self._discarded_stale += 1
+                    else:
+                        req.error = exc
+                else:
+                    if req.cancelled:
+                        with self._lock:
+                            self._discarded_stale += 1
+                    else:
+                        req.result = resolved
+                finally:
+                    with self._lock:
+                        self._in_flight = max(0, self._in_flight - 1)
+                    req.done.set()
+            finally:
+                self._queue.task_done()
+
+    def resolve(self, host, port, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("model request exceeded total timeout")
+        req = _DnsLookupRequest(host, port, deadline)
+        with self._lock:
+            alive = [t for t in self._workers if t.is_alive()]
+            self._workers = alive
+            if len(alive) < self._max_workers and (self._in_flight + self._queue.qsize() >= len(alive) or not alive):
+                self._ensure_worker_locked()
+            self._queue.put(req)
+        finished = req.done.wait(timeout=max(deadline - time.monotonic(), 0.0))
+        if not finished or time.monotonic() > deadline:
+            req.cancelled = True
+            raise TimeoutError("model request exceeded total timeout")
+        if req.error is not None:
+            raise req.error
+        if req.result is None:
+            raise TimeoutError("model request exceeded total timeout")
+        return req.result
+
+    def stats(self):
+        with self._lock:
+            alive = [t for t in self._workers if t.is_alive()]
+            self._workers = alive
+            return {
+                "max_workers": self._max_workers,
+                "alive_workers": len(alive),
+                "in_flight": self._in_flight,
+                "pending_queue": self._queue.qsize(),
+                "discarded_stale": self._discarded_stale,
+                "skipped_expired": self._skipped_expired,
+            }
+
+
+_DNS_RESOLVER = _BoundedDnsResolver(max_workers=_DNS_RESOLVER_MAX_WORKERS)
+
+
+def _get_dns_resolver_stats():
+    return _DNS_RESOLVER.stats()
+
+
+def _is_ip_literal(host):
+    if not isinstance(host, str) or not host:
+        return False
+    cleaned = host.strip("[]")
+    try:
+        ipaddress.ip_address(cleaned)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_addrinfo_with_deadline(host, port, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("model request exceeded total timeout")
+    if _is_ip_literal(host):
+        return socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    return _DNS_RESOLVER.resolve(host, port, deadline)
+
+
+def _create_deadline_connection(address, deadline, source_address=None):
+    """在单次请求总 deadline 内完成 DNS 解析与多 IP 依次建连，避免多地址重试叠加超时。"""
+    host, port = address
+    infos = _resolve_addrinfo_with_deadline(host, port, deadline)
+    if not infos:
+        raise OSError("getaddrinfo returns an empty list")
+    last_err = None
+    for af, socktype, proto, _canonname, sa in infos:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("model request exceeded total timeout")
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(max(remaining, 0.001))
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            if time.monotonic() > deadline:
+                sock.close()
+                sock = None
+                raise TimeoutError("model request exceeded total timeout")
+            return sock
+        except TimeoutError:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if time.monotonic() >= deadline:
+                raise
+            last_err = TimeoutError("model request exceeded total timeout")
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if last_err is not None:
+        raise last_err
+    raise OSError("getaddrinfo returns an empty list")
+
+
+class _DeadlineSocketReader(io.RawIOBase):
+    """围绕 SocketIO 的单次请求总截止时间底层读取器。
+
+    复用原有 SocketIO 以完整保留 CPython 的 sock._io_refs 生命周期（确保 urllib 关闭 h.sock
+    时不提前关闭连接，且在 HTTPResponse.close() 或超时异常时确定性关闭底层 OS socket）。
+    每次底层 recv_into 前后均按单调时钟 deadline 收紧 socket timeout，从而同时覆盖：
+    状态行、多行/逐字节慢响应头（HTTPResponse.begin / parse_headers）及定长/分块/错误响应体。
+    """
+
+    def __init__(self, sock, deadline, raw_socket_io=None):
+        self._sock = sock
+        self._raw = raw_socket_io if raw_socket_io is not None else sock.makefile("rb", buffering=0)
+        self._deadline = float(deadline)
+
+    def readable(self):
+        return True
+
+    def set_deadline(self, deadline):
+        self._deadline = float(deadline)
+
+    def readinto(self, b):
+        if self.closed:
+            return 0
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("model request exceeded total timeout")
+        try:
+            self._sock.settimeout(max(remaining, 0.001))
+        except OSError:
+            pass
+        n = self._raw.readinto(b)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("model request exceeded total timeout")
+        return n
+
+    def close(self):
+        if not self.closed:
+            try:
+                self._raw.close()
+            finally:
+                super().close()
+
+
+class _DeadlineHTTPResponse(http.client.HTTPResponse):
+    """将 HTTPResponse.fp 替换为受总 deadline 约束的缓冲读取器，覆盖响应头与响应体全阶段。"""
+
+    _request_deadline = None
+
+    def __init__(self, sock, debuglevel=0, method=None, url=None):
+        super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
+        deadline = self._request_deadline
+        if deadline is None:
+            deadline = _ACTIVE_REQUEST_DEADLINE.get()
+        self._deadline_reader = None
+        if deadline is not None and self.fp is not None:
+            detach_fn = getattr(self.fp, "detach", None)
+            if callable(detach_fn):
+                raw_socket_io = detach_fn()
+                self._deadline_reader = _DeadlineSocketReader(sock, deadline, raw_socket_io=raw_socket_io)
+                self.fp = io.BufferedReader(self._deadline_reader)
+
+
+def _make_deadline_response_class(deadline):
+    class _BoundDeadlineHTTPResponse(_DeadlineHTTPResponse):
+        _request_deadline = float(deadline)
+
+    return _BoundDeadlineHTTPResponse
+
+
+class _DeadlineHTTPConnectionMixin:
+    """为 HTTPConnection / HTTPSConnection 注入单次请求整体 deadline 约束与立即释放连接语义。"""
+
+    def _init_deadline(self, timeout):
+        active = _ACTIVE_REQUEST_DEADLINE.get()
+        if active is not None:
+            self._deadline = float(active)
+        else:
+            fallback = float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else DEFAULT_TIMEOUT_SECONDS
+            self._deadline = time.monotonic() + fallback
+        self.response_class = _make_deadline_response_class(self._deadline)
+
+    def _remaining_timeout(self):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("model request exceeded total timeout")
+        return remaining
+
+    def _connect_tcp_with_deadline(self):
+        sys.audit("http.client.connect", self, self.host, self.port)
+        self.sock = _create_deadline_connection(
+            (self.host, self.port),
+            self._deadline,
+            source_address=self.source_address,
+        )
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError as exc:
+            if exc.errno != errno.ENOPROTOOPT:
+                self.close()
+                raise
+        if self._tunnel_host:
+            try:
+                self._tunnel()
+            except Exception:
+                self.close()
+                raise
+
+    def send(self, data):
+        if self.sock is None:
+            if self.auto_open:
+                self.connect()
+            else:
+                raise http.client.NotConnected()
+        if hasattr(data, "read"):
+            encode = self._is_textIO(data)
+            while datablock := data.read(self.blocksize):
+                if encode:
+                    datablock = datablock.encode("iso-8859-1")
+                remaining = self._remaining_timeout()
+                self.sock.settimeout(max(remaining, 0.001))
+                sys.audit("http.client.send", self, datablock)
+                self.sock.sendall(datablock)
+                if time.monotonic() > self._deadline:
+                    raise TimeoutError("model request exceeded total timeout")
+            return
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            view = memoryview(data)
+            sys.audit("http.client.send", self, data)
+            offset = 0
+            total_len = len(view)
+            while offset < total_len:
+                remaining = self._remaining_timeout()
+                self.sock.settimeout(max(remaining, 0.001))
+                chunk = view[offset : offset + _RESPONSE_READ_CHUNK_BYTES]
+                self.sock.sendall(chunk)
+                offset += len(chunk)
+                if time.monotonic() > self._deadline:
+                    raise TimeoutError("model request exceeded total timeout")
+            return
+        if isinstance(data, collections.abc.Iterable):
+            for item in data:
+                remaining = self._remaining_timeout()
+                self.sock.settimeout(max(remaining, 0.001))
+                sys.audit("http.client.send", self, item)
+                self.sock.sendall(item)
+                if time.monotonic() > self._deadline:
+                    raise TimeoutError("model request exceeded total timeout")
+            return
+        raise TypeError("data should be a bytes-like object or an iterable, got %r" % type(data))
+
+    def getresponse(self):
+        try:
+            remaining = self._remaining_timeout()
+            if self.sock is not None:
+                self.sock.settimeout(max(remaining, 0.001))
+            return super().getresponse()
+        except Exception:
+            self.close()
+            raise
+
+
+class _DeadlineHTTPConnection(_DeadlineHTTPConnectionMixin, http.client.HTTPConnection):
+    def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, blocksize=8192):
+        super().__init__(host, port=port, timeout=timeout, source_address=source_address, blocksize=blocksize)
+        self._init_deadline(timeout)
+
+    def connect(self):
+        self._connect_tcp_with_deadline()
+
+
+class _DeadlineHTTPSConnection(_DeadlineHTTPConnectionMixin, http.client.HTTPSConnection):
+    def __init__(
+        self,
+        host,
+        port=None,
+        *,
+        timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address=None,
+        context=None,
+        blocksize=8192,
+    ):
+        super().__init__(
+            host,
+            port=port,
+            timeout=timeout,
+            source_address=source_address,
+            context=context,
+            blocksize=blocksize,
+        )
+        self._init_deadline(timeout)
+
+    def connect(self):
+        self._connect_tcp_with_deadline()
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        try:
+            remaining = self._remaining_timeout()
+            self.sock.settimeout(max(remaining, 0.001))
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+            if time.monotonic() > self._deadline:
+                raise TimeoutError("model request exceeded total timeout")
+        except Exception:
+            self.close()
+            raise
+
+
+class _DeadlineHTTPHandler(HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_DeadlineHTTPConnection, req)
+
+
+class _DeadlineHTTPSHandler(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_DeadlineHTTPSConnection, req, context=self._context)
+
+
+_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler(), _DeadlineHTTPHandler(), _DeadlineHTTPSHandler())
+
+
+def no_redirect_urlopen(request, timeout=DEFAULT_TIMEOUT_SECONDS, *, deadline=None):
+    token = None
+    active_deadline = _ACTIVE_REQUEST_DEADLINE.get()
+    if deadline is not None:
+        active_deadline = float(deadline)
+        token = _ACTIVE_REQUEST_DEADLINE.set(active_deadline)
+    elif active_deadline is None:
+        active_deadline = time.monotonic() + float(timeout)
+        token = _ACTIVE_REQUEST_DEADLINE.set(active_deadline)
+    try:
+        remaining = active_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("model request exceeded total timeout")
+        return _NO_REDIRECT_OPENER.open(request, timeout=max(remaining, 0.001))
+    finally:
+        if token is not None:
+            _ACTIVE_REQUEST_DEADLINE.reset(token)
 
 
 def _format_timeout_seconds(seconds):
@@ -173,7 +595,7 @@ def _extract_response_socket(response):
             candidate = getattr(obj, attr, None)
             if candidate is not None and callable(getattr(candidate, "settimeout", None)):
                 return candidate
-        for attr in ("fp", "raw"):
+        for attr in ("fp", "raw", "_deadline_reader"):
             nxt = getattr(obj, attr, None)
             if nxt is not None and id(nxt) not in visited:
                 queue_objs.append(nxt)
@@ -183,6 +605,9 @@ def _extract_response_socket(response):
 def _read_body_with_deadline(response, deadline):
     """在单次请求总时长截止线内读取完整响应体，防止慢速分片绕过单次 socket timeout。"""
     if isinstance(response, (http.client.HTTPResponse, io.IOBase)):
+        deadline_reader = getattr(response, "_deadline_reader", None)
+        if deadline_reader is not None and callable(getattr(deadline_reader, "set_deadline", None)):
+            deadline_reader.set_deadline(deadline)
         sock = _extract_response_socket(response)
         read_fn = getattr(response, "read1", None)
         if not callable(read_fn):
@@ -539,6 +964,7 @@ def _read_model_response(request, *, api_key, provider_label, timeout, urlopen_f
         field_label="模型请求超时",
     )
     deadline = time.monotonic() + total_timeout
+    deadline_token = _ACTIVE_REQUEST_DEADLINE.set(deadline)
     try:
         with (urlopen_fn or no_redirect_urlopen)(request, timeout=total_timeout) as response:
             status = getattr(response, "status", 200)
@@ -653,6 +1079,8 @@ def _read_model_response(request, *, api_key, provider_label, timeout, urlopen_f
             f"{provider_label}返回的响应编码无效",
             exit_code=2,
         ) from exc
+    finally:
+        _ACTIVE_REQUEST_DEADLINE.reset(deadline_token)
 
     return raw_text
 
