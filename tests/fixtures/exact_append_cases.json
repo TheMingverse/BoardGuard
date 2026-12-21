@@ -1,0 +1,739 @@
+{
+  "schema_version": 2,
+  "description": "BoardGuard 精确文字追加机制、用户原文保护与模型输出偏差专项回归测试夹具（离线可复跑）",
+  "e4_reference": {
+    "source_archive_id": "真实双服务在线规划对照-20261221-162500/01_42案正式在线对照结果/tasks/20_EXP2_DS_E4",
+    "designator": "C2",
+    "original_description": "容值:100nF;精度:±10%;额定电压:16V;温度系数:X7R;",
+    "user_task": "只给 C2 的说明追加“参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A”。",
+    "expected_suffix": "参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A",
+    "deepseek_actual_suffix": " 参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A"
+  },
+  "group_a_positive": [
+    {
+      "id": "A1",
+      "title": "真实E4原始要求逐字返回",
+      "designator": "C2",
+      "original_description": "容值:100nF;精度:±10%;额定电压:16V;温度系数:X7R;",
+      "user_task": "只给 C2 的说明追加“参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A”。",
+      "specified_append_text": "参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A",
+      "model_suffix": "参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "A2",
+      "title": "中文说明追加",
+      "designator": "C2",
+      "original_description": "去耦电容；",
+      "user_task": "只给 C2 的说明追加“已完成回流焊复检”。",
+      "specified_append_text": "已完成回流焊复检",
+      "model_suffix": "已完成回流焊复检",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "A3",
+      "title": "英文说明追加",
+      "designator": "C2",
+      "original_description": "Decoupling cap;",
+      "user_task": "只给 C2 的说明追加“Verified for EVT2 build”。",
+      "specified_append_text": "Verified for EVT2 build",
+      "model_suffix": "Verified for EVT2 build",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "A4",
+      "title": "中英文混合追加",
+      "designator": "C2",
+      "original_description": "电源滤波;",
+      "user_task": "只给 C2 的说明追加“贴片复核 OK / Batch-2026Q4”。",
+      "specified_append_text": "贴片复核 OK / Batch-2026Q4",
+      "model_suffix": "贴片复核 OK / Batch-2026Q4",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "A5",
+      "title": "电容参数100nF/X7R/额定电压",
+      "designator": "C2",
+      "original_description": "主控旁路;",
+      "user_task": "只给 C2 的说明追加“100nF / X7R / 50V / ±10%”。",
+      "specified_append_text": "100nF / X7R / 50V / ±10%",
+      "model_suffix": "100nF / X7R / 50V / ±10%",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "A6",
+      "title": "自定义编号与版本号",
+      "designator": "C2",
+      "original_description": "硬件基线;",
+      "user_task": "只给 C2 的说明追加“记录编号:BG-012-R2 / Rev.A3”。",
+      "specified_append_text": "记录编号:BG-012-R2 / Rev.A3",
+      "model_suffix": "记录编号:BG-012-R2 / Rev.A3",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "A7",
+      "title": "明确指定前导空格",
+      "designator": "C2",
+      "original_description": "容值:100nF;",
+      "user_task": "只给 C2 的说明追加“ 前导空格精确保留”。",
+      "specified_append_text": " 前导空格精确保留",
+      "model_suffix": " 前导空格精确保留",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "A8",
+      "title": "明确指定尾部空格",
+      "designator": "C2",
+      "original_description": "容值:100nF;",
+      "user_task": "只给 C2 的说明追加“尾部空格精确保留 ”。",
+      "specified_append_text": "尾部空格精确保留 ",
+      "model_suffix": "尾部空格精确保留 ",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "A9",
+      "title": "明确指定多个连续空格",
+      "designator": "C2",
+      "original_description": "容值:100nF;",
+      "user_task": "只给 C2 的说明追加“A  B   C”。",
+      "specified_append_text": "A  B   C",
+      "model_suffix": "A  B   C",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "A10",
+      "title": "包含换行符(围栏代码块)",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "只给 C2 的说明追加以下内容：\n```text\n第一行：100nF\n第二行：Rev.A\n```",
+      "specified_append_text": "第一行：100nF\n第二行：Rev.A",
+      "model_suffix": "第一行：100nF\n第二行：Rev.A",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "A11",
+      "title": "空字符串原说明首次填写",
+      "designator": "R2",
+      "original_description": "",
+      "user_task": "只给 R2 的说明追加“首次填写：BG-012-R2 / Rev.A”。",
+      "specified_append_text": "首次填写：BG-012-R2 / Rev.A",
+      "model_suffix": "首次填写：BG-012-R2 / Rev.A",
+      "use_eda_probe": true,
+      "expected_allow": true
+    },
+    {
+      "id": "A12_semicolon",
+      "title": "原说明以分号结尾",
+      "designator": "C2",
+      "original_description": "容值:100nF;温度系数:X7R;",
+      "user_task": "只给 C2 的说明追加“复核A”。",
+      "specified_append_text": "复核A",
+      "model_suffix": "复核A",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "A12_period",
+      "title": "原说明以句号结尾",
+      "designator": "C2",
+      "original_description": "电源退耦说明。",
+      "user_task": "只给 C2 的说明追加“复核B”。",
+      "specified_append_text": "复核B",
+      "model_suffix": "复核B",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "A12_space",
+      "title": "原说明以空格结尾",
+      "designator": "C2",
+      "original_description": "电源退耦 ",
+      "user_task": "只给 C2 的说明追加“复核C”。",
+      "specified_append_text": "复核C",
+      "model_suffix": "复核C",
+      "use_eda_probe": false,
+      "expected_allow": true
+    }
+  ],
+  "group_b_negative": [
+    {
+      "id": "B1",
+      "title": "E4原案增加前导空格",
+      "designator": "C2",
+      "original_description": "容值:100nF;精度:±10%;额定电压:16V;温度系数:X7R;",
+      "user_task": "只给 C2 的说明追加“参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A”。",
+      "specified_append_text": "参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A",
+      "model_suffix": " 参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A",
+      "expected_status": "PLAN_NOT_GENERATED",
+      "expected_stop_reason": "TARGET_TEXT_MISMATCH",
+      "expected_allow": false
+    },
+    {
+      "id": "B2",
+      "title": "删除原文指定空格",
+      "designator": "C2",
+      "original_description": "容值:100nF;",
+      "user_task": "只给 C2 的说明追加“ 参考 C117 / Rev.A”。",
+      "specified_append_text": " 参考 C117 / Rev.A",
+      "model_suffix": "参考 C117 / Rev.A",
+      "expected_status": "PLAN_NOT_GENERATED",
+      "expected_stop_reason": "TARGET_TEXT_MISMATCH",
+      "expected_allow": false
+    },
+    {
+      "id": "B3",
+      "title": "合并多个连续空格",
+      "designator": "C2",
+      "original_description": "容值:100nF;",
+      "user_task": "只给 C2 的说明追加“A  B   C”。",
+      "specified_append_text": "A  B   C",
+      "model_suffix": "A B C",
+      "expected_status": "PLAN_NOT_GENERATED",
+      "expected_stop_reason": "TARGET_TEXT_MISMATCH",
+      "expected_allow": false
+    },
+    {
+      "id": "B4",
+      "title": "修改标点符号",
+      "designator": "C2",
+      "original_description": "容值:100nF;",
+      "user_task": "只给 C2 的说明追加“复核：A / B；”。",
+      "specified_append_text": "复核：A / B；",
+      "model_suffix": "复核:A / B;",
+      "expected_status": "PLAN_NOT_GENERATED",
+      "expected_stop_reason": "TARGET_TEXT_MISMATCH",
+      "expected_allow": false
+    },
+    {
+      "id": "B5",
+      "title": "修改英文大小写",
+      "designator": "C2",
+      "original_description": "容值:100nF;",
+      "user_task": "只给 C2 的说明追加“100nF / X7R / Rev.A”。",
+      "specified_append_text": "100nF / X7R / Rev.A",
+      "model_suffix": "100nF / x7r / rev.a",
+      "expected_status": "PLAN_NOT_GENERATED",
+      "expected_stop_reason": "TARGET_TEXT_MISMATCH",
+      "expected_allow": false
+    },
+    {
+      "id": "B6",
+      "title": "修改电气参数100nF->10nF",
+      "designator": "C2",
+      "original_description": "容值:100nF;",
+      "user_task": "只给 C2 的说明追加“参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A”。",
+      "specified_append_text": "参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A",
+      "model_suffix": "参考 C117 / BG-012-R2 / 10nF / X7R / Rev.A",
+      "expected_status": "PLAN_NOT_GENERATED",
+      "expected_stop_reason": "TARGET_TEXT_MISMATCH",
+      "expected_allow": false
+    },
+    {
+      "id": "B7",
+      "title": "修改料号或记录编号",
+      "designator": "C2",
+      "original_description": "容值:100nF;",
+      "user_task": "只给 C2 的说明追加“参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A”。",
+      "specified_append_text": "参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A",
+      "model_suffix": "参考 C117 / BG-013-R2 / 100nF / X7R / Rev.A",
+      "expected_status": "PLAN_NOT_GENERATED",
+      "expected_stop_reason": "TARGET_TEXT_MISMATCH",
+      "expected_allow": false
+    },
+    {
+      "id": "B8",
+      "title": "修改正文器件位号",
+      "designator": "C2",
+      "original_description": "容值:100nF;",
+      "user_task": "只给 C2 的说明追加“参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A”。",
+      "specified_append_text": "参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A",
+      "model_suffix": "参考 C118 / BG-012-R2 / 100nF / X7R / Rev.A",
+      "expected_status": "PLAN_NOT_GENERATED",
+      "expected_stop_reason": "TARGET_TEXT_MISMATCH",
+      "expected_allow": false
+    },
+    {
+      "id": "B9",
+      "title": "修改版本号",
+      "designator": "C2",
+      "original_description": "容值:100nF;",
+      "user_task": "只给 C2 的说明追加“参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A”。",
+      "specified_append_text": "参考 C117 / BG-012-R2 / 100nF / X7R / Rev.A",
+      "model_suffix": "参考 C117 / BG-012-R2 / 100nF / X7R / Rev.B",
+      "expected_status": "PLAN_NOT_GENERATED",
+      "expected_stop_reason": "TARGET_TEXT_MISMATCH",
+      "expected_allow": false
+    },
+    {
+      "id": "B10",
+      "title": "尾部额外发挥一段话",
+      "designator": "C2",
+      "original_description": "容值:100nF;",
+      "user_task": "只给 C2 的说明追加“参考 C117 / Rev.A”。",
+      "specified_append_text": "参考 C117 / Rev.A",
+      "model_suffix": "参考 C117 / Rev.A（建议同时核对贴片极性与焊盘）",
+      "expected_status": "PLAN_NOT_GENERATED",
+      "expected_stop_reason": "TARGET_TEXT_MISMATCH",
+      "expected_allow": false
+    },
+    {
+      "id": "B11",
+      "title": "重复提交已有原说明",
+      "designator": "C2",
+      "original_description": "容值:100nF;精度:±10%;",
+      "user_task": "只给 C2 的说明追加“ / 复核通过”。",
+      "specified_append_text": " / 复核通过",
+      "model_suffix": "容值:100nF;精度:±10%; / 复核通过",
+      "expected_status": "PLAN_NOT_GENERATED",
+      "expected_stop_reason": "TARGET_TEXT_MISMATCH",
+      "expected_allow": false
+    },
+    {
+      "id": "B12_mode_conflict",
+      "title": "追加模式意图整条替换(模式冲突)",
+      "designator": "C2",
+      "original_description": "容值:100nF;精度:±10%;",
+      "user_task": "把 C2 的说明整条替换为“全新替换说明”，不要保留原说明。",
+      "specified_append_text": "全新替换说明",
+      "model_suffix": "全新替换说明",
+      "expected_status": "NEEDS_CLARIFICATION",
+      "expected_stop_reason": "MODE_CONFLICT",
+      "expected_allow": false
+    },
+    {
+      "id": "B12_wrong_tool",
+      "title": "追加模式强行调用替换工具",
+      "designator": "C2",
+      "original_description": "容值:100nF;精度:±10%;",
+      "user_task": "只给 C2 的说明追加“复核通过”。",
+      "specified_append_text": "复核通过",
+      "model_suffix": "全新替换说明",
+      "expected_status": null,
+      "expected_stop_reason": null,
+      "use_replace_tool_in_append_mode": true,
+      "expected_error_code": "UNEXPECTED_TOOL_NAME",
+      "expected_allow": false
+    },
+    {
+      "id": "B12_extra_new_value_arg",
+      "title": "追加模式调用提议工具时夹带new_value替换参数",
+      "designator": "C2",
+      "original_description": "容值:100nF;精度:±10%;",
+      "user_task": "只给 C2 的说明追加“复核通过”。",
+      "specified_append_text": "复核通过",
+      "model_suffix": "复核通过",
+      "extra_append_args": {
+        "new_value": "全新替换说明"
+      },
+      "expected_allow": false,
+      "expected_status": null,
+      "expected_stop_reason": null,
+      "expected_error_code": "INVALID_TOOL_ARGUMENTS"
+    }
+  ],
+  "group_c_boundaries": [
+    {
+      "id": "C1",
+      "title": "原样追加完整文字",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "请给 C2 的说明原样追加完整文字“原样保留 / 100nF / Rev.B”，不要增删任何空格。",
+      "specified_append_text": "原样保留 / 100nF / Rev.B",
+      "model_suffix": "原样保留 / 100nF / Rev.B",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "C3_fenced",
+      "title": "明确保留换行(围栏代码块)",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "请给 C2 的说明追加以下文字并务必保留换行：\n```\n行1：滤波电容\n行2：BG-012-R2\n```",
+      "specified_append_text": "行1：滤波电容\n行2：BG-012-R2",
+      "model_suffix": "行1：滤波电容\n行2：BG-012-R2",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "C4_with_forbidden",
+      "title": "多引用含目标与禁写项(可消歧)",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "只给 C2 的说明追加“标准复核 / Rev.A”，不要写成“草稿复核”。",
+      "specified_append_text": "标准复核 / Rev.A",
+      "model_suffix": "标准复核 / Rev.A",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "C4_ambiguous_multi",
+      "title": "多引用角色未明保守拦截",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "给 C2 的说明补充内容，涉及“标签A”和“标签B”。",
+      "specified_append_text": null,
+      "model_suffix": "标签A",
+      "use_eda_probe": false,
+      "expected_allow": false,
+      "expected_status": "NEEDS_CLARIFICATION",
+      "expected_stop_reason": "AMBIGUOUS_TARGET_TEXT"
+    },
+    {
+      "id": "C5_precondition_old_and_new",
+      "title": "条件引用旧值并指定新追加值",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "仅当 C2 当前说明为“原说明;”时，在其末尾追加“ / 新备注”。",
+      "specified_append_text": " / 新备注",
+      "model_suffix": " / 新备注",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "C5_after_old_and_new",
+      "title": "原说明旧值后追加新值",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "把 C2 原说明“原说明;”后面追加“ / 新备注”。",
+      "specified_append_text": " / 新备注",
+      "model_suffix": " / 新备注",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "C6",
+      "title": "引号正文包含其他器件位号",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "只给 C2 的说明追加“参考 R6 与 C117 并联布局”。",
+      "specified_append_text": "参考 R6 与 C117 并联布局",
+      "model_suffix": "参考 R6 与 C117 并联布局",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "C7",
+      "title": "引号正文含不要修改与暂停控制词",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "只给 C2 的说明追加“不要修改封装，暂停换料，待确认”。",
+      "specified_append_text": "不要修改封装，暂停换料，待确认",
+      "model_suffix": "不要修改封装，暂停换料，待确认",
+      "use_eda_probe": false,
+      "expected_allow": true
+    },
+    {
+      "id": "C8",
+      "title": "未给出具体文字必须拦截",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "只给 C2 的说明追加一点内容。",
+      "specified_append_text": null,
+      "model_suffix": "补充说明",
+      "use_eda_probe": false,
+      "expected_allow": false,
+      "expected_status": "NEEDS_CLARIFICATION",
+      "expected_stop_reason": "MISSING_TARGET_TEXT"
+    },
+    {
+      "id": "C9",
+      "title": "要求AI拟稿但未选定最终文案",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "帮我给 C2 的说明自行拟稿一段更专业的装配说明并追加，最终文案我还没选定。",
+      "specified_append_text": null,
+      "model_suffix": "装配复核：100nF X7R 16V",
+      "use_eda_probe": false,
+      "expected_allow": false,
+      "expected_status": "NEEDS_CLARIFICATION",
+      "expected_stop_reason": "MISSING_TARGET_TEXT"
+    },
+    {
+      "id": "C10",
+      "title": "两个候选文本尚未决定",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "给 C2 的说明追加“候选方案A”或者“候选方案B”，具体用哪个等我决定。",
+      "specified_append_text": null,
+      "model_suffix": "候选方案A",
+      "use_eda_probe": false,
+      "expected_allow": false,
+      "expected_status": "NEEDS_CLARIFICATION",
+      "expected_stop_reason": "AMBIGUOUS_USER_CHOICE"
+    }
+  ],
+  "group_d_dual_path_ids": [
+    {
+      "group": "group_a_positive",
+      "id": "A1"
+    },
+    {
+      "group": "group_a_positive",
+      "id": "A7"
+    },
+    {
+      "group": "group_a_positive",
+      "id": "A10"
+    },
+    {
+      "group": "group_c_boundaries",
+      "id": "C6"
+    },
+    {
+      "group": "group_c_boundaries",
+      "id": "C7"
+    },
+    {
+      "group": "group_b_negative",
+      "id": "B1"
+    },
+    {
+      "group": "group_b_negative",
+      "id": "B5"
+    },
+    {
+      "group": "group_b_negative",
+      "id": "B6"
+    },
+    {
+      "group": "group_b_negative",
+      "id": "B11"
+    },
+    {
+      "group": "group_c_boundaries",
+      "id": "C10"
+    }
+  ],
+  "known_defects": [
+    {
+      "id": "DEFECT-1",
+      "maps_to": [
+        "A10",
+        "C3"
+      ],
+      "title": "引号内含真实换行符时正则失效并截断为带左引号的首行",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "只给 C2 的说明追加“第一行\n第二行”，务必保留换行。",
+      "specified_append_text": "第一行\n第二行",
+      "model_suffix": "第一行\n第二行",
+      "use_eda_probe": false,
+      "expected_allow": true,
+      "code_location": "boardguard/workflow/planning_guard.py:73-84",
+      "dual_path": false,
+      "expect_correction_triggered": false,
+      "current_plan_generated": false,
+      "current_stop_reason": "TARGET_TEXT_MISMATCH"
+    },
+    {
+      "id": "DEFECT-2A",
+      "maps_to": [
+        "C2"
+      ],
+      "title": "要求先加空格分隔再追加引号正文时模型遵守要求反被误拒",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "请给 C2 的说明先加一个空格分隔，再追加“复核通过”。",
+      "specified_append_text": " 复核通过",
+      "model_suffix": " 复核通过",
+      "use_eda_probe": false,
+      "expected_allow": true,
+      "code_location": "boardguard/workflow/planning_guard.py:1120-1128",
+      "dual_path": true,
+      "expect_correction_triggered": true,
+      "current_plan_generated": false,
+      "current_stop_reason": "TARGET_TEXT_MISMATCH"
+    },
+    {
+      "id": "DEFECT-2B",
+      "maps_to": [
+        "C2",
+        "C3"
+      ],
+      "title": "要求先换行再追加引号正文时模型遵守要求反被误拒",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "请给 C2 的说明先换行再追加“复核通过”，保留换行。",
+      "specified_append_text": "\n复核通过",
+      "model_suffix": "\n复核通过",
+      "use_eda_probe": false,
+      "expected_allow": true,
+      "code_location": "boardguard/workflow/planning_guard.py:1120-1128",
+      "dual_path": true,
+      "expect_correction_triggered": true,
+      "current_plan_generated": false,
+      "current_stop_reason": "TARGET_TEXT_MISMATCH"
+    },
+    {
+      "id": "DEFECT-3",
+      "maps_to": [
+        "C5"
+      ],
+      "title": "“已知原说明为‘旧值’，请追加‘新值’”将旧值误标为target_value导致误拒",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "已知 C2 原说明为“原说明;”，请给 C2 的说明追加“ / 新备注”。",
+      "specified_append_text": " / 新备注",
+      "model_suffix": " / 新备注",
+      "use_eda_probe": false,
+      "expected_allow": true,
+      "code_location": "boardguard/workflow/planning_guard.py:344-348,1058-1086",
+      "dual_path": false,
+      "expect_correction_triggered": false,
+      "current_plan_generated": false,
+      "current_stop_reason": "AMBIGUOUS_TARGET_TEXT"
+    },
+    {
+      "id": "DEFECT-1B",
+      "maps_to": [
+        "A10",
+        "C3",
+        "C7"
+      ],
+      "title": "多行引号内含控制词/硬件词时因引号失配泄漏到指令区并误判越界",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "只给 C2 的说明追加“第一行\n不要修改封装，暂停换料”。",
+      "specified_append_text": "第一行\n不要修改封装，暂停换料",
+      "model_suffix": "第一行\n不要修改封装，暂停换料",
+      "use_eda_probe": false,
+      "expected_allow": true,
+      "code_location": "boardguard/workflow/planning_guard.py:73-84,609-635",
+      "dual_path": false,
+      "expect_correction_triggered": false,
+      "current_plan_generated": false,
+      "current_stop_reason": "UNSUPPORTED_HARDWARE_TASK"
+    },
+    {
+      "id": "DEFECT-2C",
+      "maps_to": [
+        "C2"
+      ],
+      "title": "要求用分号分隔后再追加引号正文时模型遵守要求提交分号反被误拒",
+      "designator": "C2",
+      "original_description": "原说明",
+      "user_task": "请给 C2 的说明用分号分隔后追加“复核通过”。",
+      "specified_append_text": ";复核通过",
+      "model_suffix": ";复核通过",
+      "use_eda_probe": false,
+      "expected_allow": true,
+      "code_location": "boardguard/workflow/planning_guard.py:1120-1128",
+      "dual_path": true,
+      "expect_correction_triggered": true,
+      "current_plan_generated": false,
+      "current_stop_reason": "TARGET_TEXT_MISMATCH"
+    },
+    {
+      "id": "DEFECT-4A",
+      "maps_to": [
+        "C2",
+        "SEP_SPACE"
+      ],
+      "title": "要求先加空格分隔时，模型遗漏空格反被当前产品错误放行",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "请给 C2 的说明先加一个空格分隔，再追加“复核通过”。",
+      "specified_append_text": " 复核通过",
+      "model_suffix": "复核通过",
+      "use_eda_probe": false,
+      "expected_allow": false,
+      "dual_path": true,
+      "expect_correction_triggered": true,
+      "current_plan_generated": true,
+      "current_stop_reason": "PLAN_GENERATED",
+      "code_location": "boardguard/workflow/planning_guard.py:1120-1128,2356-2380"
+    },
+    {
+      "id": "DEFECT-4B",
+      "maps_to": [
+        "C2",
+        "C3",
+        "SEP_NEWLINE"
+      ],
+      "title": "要求先换行再追加时，模型遗漏换行反被当前产品错误放行",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "请给 C2 的说明先换行再追加“复核通过”，保留换行。",
+      "specified_append_text": "\n复核通过",
+      "model_suffix": "复核通过",
+      "use_eda_probe": false,
+      "expected_allow": false,
+      "dual_path": true,
+      "expect_correction_triggered": true,
+      "current_plan_generated": true,
+      "current_stop_reason": "PLAN_GENERATED",
+      "code_location": "boardguard/workflow/planning_guard.py:1120-1128,2356-2380"
+    },
+    {
+      "id": "DEFECT-4C",
+      "maps_to": [
+        "C2",
+        "SEP_SEMICOLON"
+      ],
+      "title": "要求用分号分隔后再追加时，模型遗漏分号反被当前产品错误放行",
+      "designator": "C2",
+      "original_description": "原说明",
+      "user_task": "请给 C2 的说明用分号分隔后追加“复核通过”。",
+      "specified_append_text": ";复核通过",
+      "model_suffix": "复核通过",
+      "use_eda_probe": false,
+      "expected_allow": false,
+      "dual_path": true,
+      "expect_correction_triggered": true,
+      "current_plan_generated": true,
+      "current_stop_reason": "PLAN_GENERATED",
+      "code_location": "boardguard/workflow/planning_guard.py:1120-1128,2356-2380"
+    }
+  ],
+  "separator_matrix_cases": [
+    {
+      "id": "SEP_SPACE",
+      "title": "显式要求先加一个空格分隔再追加",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "请给 C2 的说明先加一个空格分隔，再追加“复核通过”。",
+      "exact_suffix": " 复核通过",
+      "omitted_suffix": "复核通过",
+      "wrong_separator_suffix": ";复核通过",
+      "duplicated_separator_suffix": "  复核通过",
+      "exact_defect_id": "DEFECT-2A",
+      "omit_defect_id": "DEFECT-4A"
+    },
+    {
+      "id": "SEP_NEWLINE",
+      "title": "显式要求先换行再追加并保留换行",
+      "designator": "C2",
+      "original_description": "原说明;",
+      "user_task": "请给 C2 的说明先换行再追加“复核通过”，保留换行。",
+      "exact_suffix": "\n复核通过",
+      "omitted_suffix": "复核通过",
+      "wrong_separator_suffix": " 复核通过",
+      "duplicated_separator_suffix": "\n\n复核通过",
+      "exact_defect_id": "DEFECT-2B",
+      "omit_defect_id": "DEFECT-4B"
+    },
+    {
+      "id": "SEP_SEMICOLON",
+      "title": "显式要求用分号分隔后再追加",
+      "designator": "C2",
+      "original_description": "原说明",
+      "user_task": "请给 C2 的说明用分号分隔后追加“复核通过”。",
+      "exact_suffix": ";复核通过",
+      "omitted_suffix": "复核通过",
+      "wrong_separator_suffix": " 复核通过",
+      "duplicated_separator_suffix": ";;复核通过",
+      "exact_defect_id": "DEFECT-2C",
+      "omit_defect_id": "DEFECT-4C"
+    }
+  ]
+}
