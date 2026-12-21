@@ -249,7 +249,7 @@ _PRESERVE_ORIG_FOR_APPEND_RE = re.compile(
 )
 _EDIT_DIRECTIVE_FOR_REF_RE = re.compile(
     r"(?:(?:只|仅|单独|专门|仅限|仅允许)?(?:修改|改动|改|更新|替换|编辑|填写|填入|填成|写成|写入|追加|附加|拼接|补充|设为|设置为)|"
-    r"(?:只|仅)(?:给|把|将|对|在)|末尾加|后面加|加上|改为|改成|替换为|替换成|更新为|更新成|修改为|修改成)"
+    r"(?:只|仅)(?:给|把|将|对|在)|末尾加|后面加|末尾添加|后面添加|加上|改为|改成|替换为|替换成|更新为|更新成|修改为|修改成)"
 )
 _QUERY_DIRECTIVE_FOR_REF_RE = re.compile(
     r"(?:只读|查看|查一下|查一查|查找|查询|读一下|读一读|读取|检查|看看|确认一下|核对一下)"
@@ -348,87 +348,137 @@ _TARGET_ASSIGN_LEFT_RE = re.compile(
 )
 _FORBID_LEADING_SPACE_RE = re.compile(
     r"(?:紧跟原文|无前导空格|不要空格|"
-    r"(?:不要|别|不得|严禁|禁止|切勿|勿|无需|不用|不)(?:额外)?(?:添加|增加|增删|加|留|带|插入?)(?:任何|前导)?空格)"
+    r"(?:不要|别|不得|严禁|禁止|切勿|勿|无需|不用|不)(?:额外)?(?:添加|增加|增删|加|留|带|插入?)(?:任何|前导)?(?:半角|英文|ASCII|ascii|全角|中文)?空格)"
 )
 _FORBID_NEWLINE_SEP_RE = re.compile(
     r"(?:不要|别|不得|严禁|禁止|切勿|勿|无需|不用|不)(?:额外)?(?:先)?(?:添加|增加|加|插入?)?(?:任何|前导)?(?:换行符?|另起一行|新起一行)"
 )
 _FORBID_SEMICOLON_SEP_RE = re.compile(
-    r"(?:不要|别|不得|严禁|禁止|切勿|勿|无需|不用|不)(?:额外)?(?:用|以|添加|增加|加|插入?)(?:任何|英文|半角|中文|全角)?分号(?:分隔|隔开)?"
+    r"(?:不要|别|不得|严禁|禁止|切勿|勿|无需|不用|不)(?:额外)?(?:用|以|添加|增加|加|插入?)(?:任何|前导)?(?:英文|半角|ASCII|ascii|中文|全角)?分号(?:分隔|隔开)?"
 )
 _FORBID_ANY_SEP_RE = re.compile(
     r"(?:不要|别|不得|严禁|禁止|切勿|勿|无需|不用|不)(?:额外)?(?:用|以|添加|增加|加|插入?)(?:任何)?分隔符"
 )
-_SEP_NEGATION_PREFIX_RE = re.compile(
-    r"(?:不要|别|不得|严禁|禁止|切勿|不能|不可|勿|请勿|无需|不用|不额外|"
+# 子句级否定作用域判定：识别否定词及其作用域终止边界（不再依赖固定字符窗口长度）
+_SEP_NEGATION_MARKER_RE = re.compile(
+    r"(?:不要|别|不得|严禁|禁止|切勿|不能|不可|勿|请勿|无需|不用|不必|无须|不额外|"
     r"不(?:再)?(?:需要|添加|增加|加|留|带|插|补|用)|无(?:需|须|前导))"
 )
+_SEP_NEG_SCOPE_TERMINATOR_RE = re.compile(
+    r"(?:而是|但是|但|不过|可是|然而|反而|改用|改为|换成|同时|直接|请直接|然后|接着|随后|"
+    r"(?:修改|改动|删改|删除|覆盖|动|碰)(?:原(?:有|来|先)?(?:的)?(?:说明|内容|文本|文字|描述|工程|其他|其余)|[A-Za-z]{1,4}\d{1,5})\s*(?:并|并且|且|再)?)"
+)
+# 区分描述旧说明/原值的背景子句与真实追加动作指令
+_SEP_BACKGROUND_STATE_CLAUSE_RE = re.compile(
+    r"(?:原(?:有|来|先|始)?|当前|现有|目前|旧|原本)(?:的)?(?:说明|备注|描述|内容|文本|文字|参数|格式|字段|Description)"
+    r"(?:里|中|内)?\s*(?:是|为|目前|当前|原本|原来|本来|采用|使用|用|以|由|按|带|含|有)"
+)
+_SEP_CONTRAST_SUBSPLIT_RE = re.compile(r"(?=(?:但是|但|不过|可是|然而))")
+_SEP_ACTIVE_EDIT_ACTION_RE = re.compile(
+    r"(?:追加|附加|拼接|补充|写入|填写|填入|先加|先添|先补|先插|先换|先空|另起一行|新起一行|新开一行|"
+    r"前置|与原|和原|之间(?:加|添|留|用|以)|(?:末尾|后面|开头|最前面)(?:先)?(?:加|添|补|插|留|打))"
+)
 _SEP_COND_TAIL_FALLBACK_RE = re.compile(r"(?:的时候|的情况下|的前提下|时)?((?:才|再|就|则).*)$")
+
+# 组合式分隔符数量、宽度与总数/额外语义词素（统一支持空格/换行/分号及数字间空白）
+_SEP_COUNT_NUM_PAT = r"(?:\d+|[一二两三四五六七八九十]|单)"
+_SEP_COUNT_OPT_PAT = rf"(?:{_SEP_COUNT_NUM_PAT}\s*个?|个)"
+_SEP_WIDTH_MOD_PAT = r"(?:半角|英文|ASCII|ascii|全角|中文)"
+_SEP_EXTRA_CUE_PAT = r"(?:额外(?:再|多|先)?|另外(?:再|多|先)?|再额外|再多|多(?:加|添|补)|引号(?:内容|正文)?前(?:面)?(?:再|额外|另外)?)"
+_SEP_TOTAL_CUE_PAT = r"(?:总共|一共|总计|合计|最终(?:共|总共|一共|保留)?|共(?:计|保留|为|有)?)"
+_SEP_EXTRA_PREFIX_RE = re.compile(rf"(?:{_SEP_EXTRA_CUE_PAT})\s*$")
+_SEP_EXTRA_INLINE_RE = re.compile(rf"(?:{_SEP_EXTRA_CUE_PAT})")
+_SEP_TOTAL_INLINE_RE = re.compile(rf"(?:{_SEP_TOTAL_CUE_PAT})")
+_SEP_UNIT_MOD_PAT = (
+    rf"(?:\s*(?:{_SEP_TOTAL_CUE_PAT}|{_SEP_EXTRA_CUE_PAT}))?"
+    rf"(?:"
+    rf"\s*{_SEP_COUNT_OPT_PAT}(?:\s*{_SEP_WIDTH_MOD_PAT})?"
+    rf"|\s*{_SEP_WIDTH_MOD_PAT}(?:\s*的)?(?:\s*{_SEP_COUNT_OPT_PAT})?"
+    rf")?"
+)
+_SEP_PRE_POS_PAT = rf"(?:先|(?:前面|最前面|开头|末尾|后面|之间|原文后|原说明后|说明后)(?:先)?|{_SEP_EXTRA_CUE_PAT})"
+_SEP_ADD_VERB_PAT = r"(?:添?加|补充?|插入?|留|打|(?<![追附增])加(?:上)?)"
+_SEP_TOTAL_VERB_PAT = rf"(?:(?:保证|确保|保持|保留|使|让)?(?:前导|开头|前面)?(?:{_SEP_TOTAL_CUE_PAT})(?:保留|保持|为|有|添?加|含)?)"
+_SEP_APPEND_FOLLOW_RE = re.compile(r"^\s*(?:后再?|再|然后|接着)\s*(?:追加|附加|拼接|补充|写入|填写|填入|加上)")
+_SEP_CN_NUMERAL_MAP = {
+    "单": 1,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+}
+_SEP_MAX_EXPLICIT_COUNT = 16
+
 _SEP_CHOICE_RE = re.compile(
-    r"(?:(?:用|以|使用|通过|先(?:添?加|补|插入?|(?<![追附增])加(?:上)?)?|前面(?:先)?(?:添?加|(?<![追附增])加)?|(?<![追附增])(?:添加|加上|加))\s*"
-    r"(?:一个|1个|单个?)?"
-    r"(?:(?:英文|半角|ASCII|ascii|中文|全角)?(?:空格|换行符?|分号|分隔符)|<<SPAN_\d+>>)"
-    r"\s*(?:或者|还是|或|/|、)\s*"
-    r"(?:一个|1个|单个?)?"
-    r"(?:(?:英文|半角|ASCII|ascii|中文|全角)?(?:空格|换行符?|分号|分隔符)|<<SPAN_\d+>>)"
-    r"(?:\s*(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?|后再?|再|然后|接着))?)"
-    r"|(?:先(?:加(?:一个|1个)?空格|换(?:一|1)?行|另起一行|加(?:一个|1个)?(?:英文|半角|中文|全角)?分号)"
-    r"\s*(?:或者|还是|或)\s*"
-    r"(?:先)?(?:加(?:一个|1个)?空格|换(?:一|1)?行|另起一行|加(?:一个|1个)?(?:英文|半角|中文|全角)?分号))"
-    r"|(?:(?:英文|半角|ASCII|ascii)\s*(?:或者|还是|或|/)\s*(?:中文|全角)\s*分号)"
-    r"|(?:(?:中文|全角)\s*(?:或者|还是|或|/)\s*(?:英文|半角|ASCII|ascii)\s*分号)"
+    rf"(?:(?:用|以|使用|通过|先(?:添?加|补|插入?|(?<![追附增])加(?:上)?)?|前面(?:先)?(?:添?加|(?<![追附增])加)?|(?<![追附增])(?:添加|加上|加))\s*"
+    rf"(?:{_SEP_COUNT_OPT_PAT})?\s*"
+    rf"(?:(?:{_SEP_WIDTH_MOD_PAT})?(?:空格|换行符?|分号|分隔符)|<<SPAN_\d+>>)"
+    rf"\s*(?:或者|还是|或|/|、)\s*"
+    rf"(?:{_SEP_COUNT_OPT_PAT})?\s*"
+    rf"(?:(?:{_SEP_WIDTH_MOD_PAT})?(?:空格|换行符?|分号|分隔符)|<<SPAN_\d+>>)"
+    rf"(?:\s*(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?|后再?|再|然后|接着))?)"
+    rf"|(?:先(?:加\s*(?:{_SEP_COUNT_OPT_PAT})?\s*(?:{_SEP_WIDTH_MOD_PAT})?空格|换(?:一|1)?行|另起一行|加\s*(?:{_SEP_COUNT_OPT_PAT})?\s*(?:{_SEP_WIDTH_MOD_PAT})?分号)"
+    rf"\s*(?:或者|还是|或)\s*"
+    rf"(?:先)?(?:加\s*(?:{_SEP_COUNT_OPT_PAT})?\s*(?:{_SEP_WIDTH_MOD_PAT})?空格|换(?:一|1)?行|另起一行|加\s*(?:{_SEP_COUNT_OPT_PAT})?\s*(?:{_SEP_WIDTH_MOD_PAT})?分号))"
+    r"|(?:(?:英文|半角|ASCII|ascii)\s*(?:或者|还是|或|/)\s*(?:中文|全角)\s*(?:分号|空格))"
+    r"|(?:(?:中文|全角)\s*(?:或者|还是|或|/)\s*(?:英文|半角|ASCII|ascii)\s*(?:分号|空格))"
 )
 _SEP_CONFLICT_CONJ_RE = re.compile(
-    r"(?:用|以|使用|通过|先(?:添?加|补|插入?|(?<![追附增])加(?:上)?))\s*"
-    r"(?:一个|1个|单个?)?(?:(?:英文|半角|ASCII|ascii|中文|全角)?(?:空格|换行符?|分号)|<<SPAN_\d+>>)"
-    r"\s*(?:和|与|及|以及|并|并且|同时)\s*"
-    r"(?:一个|1个|单个?)?(?:(?:英文|半角|ASCII|ascii|中文|全角)?(?:空格|换行符?|分号)|<<SPAN_\d+>>)"
+    rf"(?:用|以|使用|通过|先(?:添?加|补|插入?|(?<![追附增])加(?:上)?))\s*"
+    rf"(?:{_SEP_COUNT_OPT_PAT})?\s*(?:(?:{_SEP_WIDTH_MOD_PAT})?(?:空格|换行符?|分号)|<<SPAN_\d+>>)"
+    rf"\s*(?:和|与|及|以及|并|并且|同时)\s*"
+    rf"(?:{_SEP_COUNT_OPT_PAT})?\s*(?:(?:{_SEP_WIDTH_MOD_PAT})?(?:空格|换行符?|分号)|<<SPAN_\d+>>)"
 )
 _SEP_VAGUE_RE = re.compile(
-    r"(?:(?:先|(?:前面|末尾|后面)(?:先)?|前置)(?:添?加|补|插入?|(?<![追附增])加(?:上)?)(?:一个|1个|个|点|些|适当(?:的)?|合适(?:的)?)?分隔符(?!\s*<<SPAN_\d+>>))"
-    r"|(?:(?:用|以|使用|通过)(?:一个|1个|适当(?:的)?|合适(?:的)?|某[个种])?分隔符(?:分隔|隔开|分开|连接|衔接))"
-    r"|(?:(?:先|(?:前面|末尾|后面)(?:先)?)(?:添?加|补|插入?|(?<![追附增])加(?:上)?)(?:多个|几个|若干|一些|数个)空格)"
-    r"|(?:(?:先|(?:前面|末尾|后面)(?:先)?)(?:空一行|空一空行|空两行|空几行|换(?:多|几|若干|两|二|2)行|(?:添?加|补|插入?|(?<![追附增])加(?:上)?)(?:多个|几个|若干|一些|两个|2个)换行符?))"
-    r"|(?:(?:先|(?:前面|末尾|后面)(?:先)?)(?:添?加|补|插入?|(?<![追附增])加(?:上)?)(?:多个|几个|若干|一些)分号)"
+    r"(?:(?:先|(?:前面|末尾|后面|开头|之间)(?:先)?|前置)(?:添?加|补|插入?|(?<![追附增])加(?:上)?)\s*(?:一个|1\s*个|个|点|些|适当(?:的)?|合适(?:的)?)?分隔符(?!\s*<<SPAN_\d+>>))"
+    r"|(?:(?:用|以|使用|通过)\s*(?:一个|1\s*个|适当(?:的)?|合适(?:的)?|某[个种])?分隔符(?:分隔|隔开|分开|连接|衔接))"
+    r"|(?:(?:先|(?:前面|末尾|后面|开头|之间)(?:先)?)(?:添?加|补|插入?|(?<![追附增])加(?:上)?)\s*(?:多个|几个|若干|一些|数个)\s*(?:半角|英文|全角|中文)?空格)"
+    r"|(?:(?:先|(?:前面|末尾|后面|开头|之间)(?:先)?)(?:空一行|空一空行|空两行|空几行|换(?:多|几|若干)行|(?:添?加|补|插入?|(?<![追附增])加(?:上)?)\s*(?:多个|几个|若干|一些|数个)\s*换行符?))"
+    r"|(?:(?:先|(?:前面|末尾|后面|开头|之间)(?:先)?)(?:添?加|补|插入?|(?<![追附增])加(?:上)?)\s*(?:多个|几个|若干|一些|数个)\s*(?:半角|英文|全角|中文)?分号)"
 )
 _QUOTED_SEP_RE = re.compile(
-    r"(?P<verb>用|以|使用|通过|"
-    r"(?:先|(?:前面|最前面|开头|末尾|后面|之间|原文后|原说明后|说明后)(?:先)?)(?:添?加|补充?|插入?|(?<![追附增])加(?:上)?)|"
-    r"前置|(?<![追附增填改换更修])(?:添加|加上|加|补|插入?))"
-    r"\s*(?P<count>一个|1个|单个?|个)?"
-    r"\s*(?P<label>(?:英文|半角|ASCII|ascii|中文|全角)?(?:分号|空格|换行符?|分隔符))?"
+    rf"(?P<verb>用|以|使用|通过|"
+    rf"(?:{_SEP_PRE_POS_PAT})(?:添?加|补充?|插入?|(?<![追附增])加(?:上)?)|"
+    rf"前置|(?<![追附增填改换更修])(?:添加|加上|加|补|插入?))"
+    rf"\s*(?P<count>{_SEP_COUNT_OPT_PAT})?"
+    rf"\s*(?P<label>(?:{_SEP_WIDTH_MOD_PAT})?(?:分号|空格|换行符?|分隔符))?"
     r"\s*<<SPAN_(?P<sid>\d+)>>"
     r"(?:\s*(?P<tail>分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?|后再?|再|然后|接着))?"
 )
 _SPACE_SEP_RE = re.compile(
-    r"(?:(?:先|(?:前面|最前面|开头|末尾|后面|之间|原文后|原说明后|说明后)(?:先)?)(?:添?加|补充?|插入?|留|打|(?<![追附增])加(?:上)?)(?P<cnt1>一个|1个|单个?|个|两个|2个|二个)?空格)"
-    r"|(?:前置(?P<cnt1b>一个|1个|单个?|个|两个|2个|二个)?空格)"
-    r"|(?:(?:先|(?:前面|最前面|开头|末尾|后面|之间|原文后|原说明后|说明后)(?:先)?)(?:空(?P<cnt2>一|1|一个|个|两|二|2)格))"
-    r"|(?:(?:用|以|使用|通过)(?P<cnt3>一个|1个|单个?|个|两个|2个|二个)?空格(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?))"
-    r"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<cnt4>一个|1个|单个?|个|两个|2个|二个)?空格(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
-    r"|(?:(?P<cnt5>一个|1个|单个?|个|两个|2个|二个)?空格(?:分隔|隔开)(?:后再?|再|后)?)"
+    rf"(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}(?P<mod1>{_SEP_UNIT_MOD_PAT})\s*空格)"
+    rf"|(?:前置(?P<mod1b>{_SEP_UNIT_MOD_PAT})\s*空格)"
+    rf"|(?:{_SEP_TOTAL_VERB_PAT}(?P<mod_tot>{_SEP_UNIT_MOD_PAT})\s*空格)"
+    rf"|(?:(?:{_SEP_PRE_POS_PAT})空\s*(?P<kcnt>{_SEP_COUNT_OPT_PAT})\s*格)"
+    rf"|(?:(?:用|以|使用|通过)(?P<mod3>{_SEP_UNIT_MOD_PAT})\s*空格(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?))"
+    rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<mod4>{_SEP_UNIT_MOD_PAT})\s*空格(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
+    rf"|(?:(?P<mod5>{_SEP_UNIT_MOD_PAT})\s*空格(?:分隔|隔开)(?:后再?|再|后)?)"
 )
 _NEWLINE_SEP_RE = re.compile(
-    r"(?:(?:先|(?:前面|最前面|开头|末尾|后面|之间|原文后|原说明后|说明后)(?:先)?)(?:换(?:一|1|个)?行|另起一行|新起一行|新开一行))"
+    rf"(?:(?:{_SEP_PRE_POS_PAT})(?:换(?:一|1|个)?行|另起一行|新起一行|新开一行))"
     r"|(?:(?:另起一行|新起一行|新开一行|起新行))"
     r"|(?:换(?:一|1)?行(?:后再?|再|然后|接着)(?:追加|附加|拼接|补充|写入|填写|填入|添加|加上|写|填|加))"
-    r"|(?:(?:先|(?:前面|最前面|开头|末尾|后面|之间|原文后|原说明后|说明后)(?:先)?)(?:添?加|补充?|插入?|(?<![追附增])加(?:上)?)(?:一个|1个|单个?|个)?换行符?)"
-    r"|(?:前置(?:一个|1个|单个?|个)?换行符?)"
-    r"|(?:(?:用|以|使用|通过)(?:一个|1个|单个?|个)?换行符?(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?))"
-    r"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?:一个|1个|单个?|个)?换行符?(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
-    r"|(?:换行符?(?:分隔|隔开)(?:后再?|再|后)?)"
-)
-_SEMI_NOUN = (
-    r"(?:(?:一个|1个|单个?|个)?(?:英文|半角|ASCII|ascii|中文|全角)"
-    r"|(?:英文|半角|ASCII|ascii|中文|全角)(?:的)?(?:一个|1个|单个?|个)"
-    r"|(?:一个|1个|单个?|个))?分号"
+    rf"|(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}(?P<mod1>{_SEP_UNIT_MOD_PAT})\s*换行符?)"
+    rf"|(?:前置(?P<mod1b>{_SEP_UNIT_MOD_PAT})\s*换行符?)"
+    rf"|(?:{_SEP_TOTAL_VERB_PAT}(?P<mod_tot>{_SEP_UNIT_MOD_PAT})\s*换行符?)"
+    rf"|(?:(?:用|以|使用|通过)(?P<mod3>{_SEP_UNIT_MOD_PAT})\s*换行符?(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?))"
+    rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<mod4>{_SEP_UNIT_MOD_PAT})\s*换行符?(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
+    rf"|(?:(?P<mod5>{_SEP_UNIT_MOD_PAT})\s*换行符?(?:分隔|隔开)(?:后再?|再|后)?)"
 )
 _SEMICOLON_SEP_RE = re.compile(
-    rf"(?:(?:先|(?:前面|最前面|开头|末尾|后面|之间|原文后|原说明后|说明后)(?:先)?)(?:添?加|补充?|插入?|(?<![追附增])加(?:上)?){_SEMI_NOUN})"
-    rf"|(?:前置{_SEMI_NOUN})"
-    rf"|(?:(?:用|以|使用|通过){_SEMI_NOUN}(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?))"
-    rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?){_SEMI_NOUN}(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
-    rf"|(?:{_SEMI_NOUN}(?:分隔|隔开)(?:后再?|再|后)?)"
+    rf"(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}(?P<mod1>{_SEP_UNIT_MOD_PAT})\s*分号)"
+    rf"|(?:前置(?P<mod1b>{_SEP_UNIT_MOD_PAT})\s*分号)"
+    rf"|(?:{_SEP_TOTAL_VERB_PAT}(?P<mod_tot>{_SEP_UNIT_MOD_PAT})\s*分号)"
+    rf"|(?:(?:用|以|使用|通过)(?P<mod3>{_SEP_UNIT_MOD_PAT})\s*分号(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?))"
+    rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<mod4>{_SEP_UNIT_MOD_PAT})\s*分号(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
+    rf"|(?:(?P<mod5>{_SEP_UNIT_MOD_PAT})\s*分号(?:分隔|隔开)(?:后再?|再|后)?)"
 )
 
 # 行内无引号目标提取（在无引号、无独立段落时解析如“填成 I2C 上拉”“替换为 新说明”“说明（Description）为：【标签】正文。，其余保持原样”）
@@ -514,6 +564,11 @@ class LeadingSeparatorSpec:
     separator: str | None = None
     kind: str | None = None  # "space" | "newline" | "semicolon" | "quoted_literal" | None
     explicit_width: str | None = None  # "half" | "full" | "explicit_literal" | "unspecified" | None
+    unit_char: str | None = None
+    count: int | None = None
+    explicit_total: bool = False
+    explicit_extra: bool = False
+    forbidden_kinds: tuple[str, ...] = ()
     candidates: tuple[str, ...] = ()
     detail: str | None = None
 
@@ -523,6 +578,7 @@ class TargetTextSpec:
     status: str  # "EXACT" | "AMBIGUOUS_OPTIONS" | "MISSING" | "UNPARSABLE_MULTI_QUOTES"
     value: str | None = None
     body_value: str | None = None
+    body_accepted_values: tuple[str, ...] = ()
     leading_separator: str | None = None
     accepted_values: tuple[str, ...] = ()
     options: tuple[str, ...] = ()
@@ -1076,9 +1132,36 @@ def _extract_precondition(raw_text, placeholder_text, spans, project_designators
     )
 
 
-def _has_sep_negation_before(clause, pos, window=12):
-    prefix = clause[max(0, pos - window) : pos]
-    return bool(_SEP_NEGATION_PREFIX_RE.search(prefix))
+def _is_negated_in_clause(clause, pos):
+    """基于子句内语法支配关系判断位置 `pos` 的分隔符动作是否处于否定指令作用域内。
+
+    不在固定字符窗口截断；仅当否定词与动作之间出现明确转折/动作切换边界（如“而是/但/改用/同时/直接”或
+    已完成的独立非分隔编辑动作）时，否定作用域才终止。
+    """
+    before = clause[:pos]
+    neg_matches = list(_SEP_NEGATION_MARKER_RE.finditer(before))
+    if not neg_matches:
+        return False
+    last_neg = neg_matches[-1]
+    between = before[last_neg.end() :]
+    if _SEP_NEG_SCOPE_TERMINATOR_RE.search(between):
+        return False
+    return True
+
+
+def _is_attributive_separator_match(clause, match_end):
+    """判断匹配到的分隔符短语后紧跟“的”（如“用分号分隔的参数”“原来用空格分隔的说明”），属于旧值定语而非追加指令。"""
+    tail = clause[match_end:]
+    return bool(re.match(r"^\s*的", tail))
+
+
+def _is_background_description_clause(clause):
+    """判断子句是否仅描述原说明/旧值的现有格式或背景（不含任何主动追加/分隔动作）。"""
+    if not clause:
+        return False
+    if _SEP_ACTIVE_EDIT_ACTION_RE.search(clause):
+        return False
+    return bool(_SEP_BACKGROUND_STATE_CLAUSE_RE.search(clause))
 
 
 def _is_short_separator_literal(val):
@@ -1090,17 +1173,50 @@ def _is_short_separator_literal(val):
     return True
 
 
-def _extract_leading_separator(raw_text, placeholder_text, spans):
-    """基于已屏蔽引号正文与独立段落的占位文本，结构化识别用户显式指定的前置分隔符及冲突/歧义。
+def _parse_separator_modifier(mod_text, *, full_match="", prefix_before_match="", default_count=1):
+    """组合式解析分隔符修饰短语，返回 (count, width, is_total, is_extra, has_width_conflict)。"""
+    text = mod_text or ""
+    lower = text.lower()
+    has_full = ("中文" in text) or ("全角" in text)
+    has_half = ("英文" in text) or ("半角" in text) or ("ascii" in lower)
+    if has_full and has_half:
+        return default_count, "conflict", False, False, True
+    width = "full" if has_full else ("half" if has_half else "unspecified")
 
-    安全规则：
-    - 仅扫描 placeholder_text（引号与代码块内部文字已替换为 <<SPAN_i>> / <<BLOCK>>），绝不把正文内的操作词误当作外层分隔符指令；
-    - 区分显式半角英文分号（;）、显式全角中文分号（；）与未指定宽度的裸“分号”；
-    - 同步识别显式引号分隔符（如“用‘；’分隔”），打标为 role="separator_value"，避免触发多引号歧义；
-    - 出现二选一分隔符、多个互不兼容分隔符、请求与禁止同一分隔符冲突、标签与字面量矛盾、或未指明具体分隔符时，保守返回 CONFLICT / AMBIGUOUS。
+    is_total = bool(_SEP_TOTAL_INLINE_RE.search(text) or _SEP_TOTAL_INLINE_RE.search(full_match or ""))
+    is_extra = bool(
+        _SEP_EXTRA_INLINE_RE.search(text)
+        or _SEP_EXTRA_INLINE_RE.search(full_match or "")
+        or _SEP_EXTRA_PREFIX_RE.search(prefix_before_match or "")
+    )
+
+    count = default_count
+    digit_m = re.search(r"\d+", text)
+    if digit_m:
+        count = int(digit_m.group(0))
+    else:
+        for ch in text:
+            if ch in _SEP_CN_NUMERAL_MAP:
+                count = _SEP_CN_NUMERAL_MAP[ch]
+                break
+    return count, width, is_total, is_extra, False
+
+
+def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=None):
+    """基于已屏蔽引号正文与独立段落的占位文本，结构化识别绑定到追加动作的显式前置分隔符及冲突/歧义。
+
+    安全与作用域规则：
+    - 仅扫描 placeholder_text（引号与代码块内部文字已替换为 <<SPAN_i>> / <<BLOCK>>），绝不把正文内的操作词误当作外层指令；
+    - 忽略描述旧说明/原值格式的背景子句与定语修饰（如“原说明是用分号分隔的参数”“原来用空格分隔的说明”）；
+    - 按子句内语法支配关系判断长否定，不依赖固定字符数窗口；
+    - 引号分隔符仅在存在其他独立正文目标时才允许标记为 separator_value，避免劫持唯一正文（如“---”）；
+    - 组合式解析数量（支持数字间空白与通用整数）、全半角宽度、明确总数与明确额外叠加语义。
     """
-    clauses = _split_clauses(placeholder_text or "")
-    candidates = []  # list[(kind, separator, explicit_width)]
+    clauses = []
+    for base_clause in _split_clauses(placeholder_text or ""):
+        sub_parts = [p.strip() for p in _SEP_CONTRAST_SUBSPLIT_RE.split(base_clause) if p and p.strip()]
+        clauses.extend(sub_parts or [base_clause])
+    candidates = []  # list[dict]
     forbidden_kinds = set()
     ambiguous_detail = None
     conflict_detail = None
@@ -1115,6 +1231,10 @@ def _extract_leading_separator(raw_text, placeholder_text, spans):
             if not clause:
                 continue
 
+        # 0. 背景/状态描述子句（如“R17 原说明是用分号分隔的参数”）不属于追加分隔指令
+        if _is_background_description_clause(clause):
+            continue
+
         # 1. 记录明确的禁止分隔符约束（用于与肯定要求做冲突校验）
         if _FORBID_LEADING_SPACE_RE.search(clause):
             forbidden_kinds.add("space")
@@ -1127,8 +1247,8 @@ def _extract_leading_separator(raw_text, placeholder_text, spans):
 
         # 2. 检查二选一分隔符（如“用空格或分号分隔”“用英文分号或中文分号分隔”“用‘ ’或‘;’分隔”）
         choice_m = _SEP_CHOICE_RE.search(clause)
-        if choice_m:
-            if _has_sep_negation_before(clause, choice_m.start()):
+        if choice_m and not _is_attributive_separator_match(clause, choice_m.end()):
+            if _is_negated_in_clause(clause, choice_m.start()):
                 matched_choice = choice_m.group(0)
                 if "空格" in matched_choice:
                     forbidden_kinds.add("space")
@@ -1144,38 +1264,53 @@ def _extract_leading_separator(raw_text, placeholder_text, spans):
 
         # 3. 检查并列同时要求多种分隔符（如“用空格和分号分隔”“先加空格与换行”）
         conj_m = _SEP_CONFLICT_CONJ_RE.search(clause)
-        if conj_m and not _has_sep_negation_before(clause, conj_m.start()):
-            conflict_detail = conflict_detail or "conflicting_explicit_separators"
-            continue
+        if conj_m and not _is_attributive_separator_match(clause, conj_m.end()):
+            if not _is_negated_in_clause(clause, conj_m.start()):
+                conflict_detail = conflict_detail or "conflicting_explicit_separators"
+                continue
 
-        # 4. 识别显式引号指定的分隔符（如“用‘；’分隔”“用英文分号‘;’隔开”“先加一个‘;’再追加”）
+        # 4. 识别显式引号指定的分隔符（如“用‘/’分隔后再追加‘Rev.B’”“用英文分号‘;’隔开后再追加‘...’”）
         masked_clause = clause
         quoted_spans_to_mask = []
         for qm in _QUOTED_SEP_RE.finditer(clause):
+            if _is_attributive_separator_match(clause, qm.end()):
+                continue
             sid = int(qm.group("sid"))
             if sid < 0 or sid >= len(spans):
                 continue
             sp = spans[sid]
             if sp.kind != "quote" or sp.role != "unclassified":
                 continue
+
             verb = qm.group("verb") or ""
             label = qm.group("label") or ""
             tail = qm.group("tail") or ""
             has_sep_tail = bool(re.search(r"(?:分隔|隔开|分开|连接|衔接|分隔符)", tail))
-            has_pre_verb = bool(re.match(r"^(?:先|前置|前面|最前面|开头|末尾|后面|之间|原文后|原说明后|说明后)", verb))
+            has_pre_seq_verb = bool(re.match(r"^(?:先|前置)", verb))
+            has_other_target = bool(block_text is not None) or any(
+                other_idx != sid and other_sp.role == "unclassified"
+                for other_idx, other_sp in enumerate(spans)
+            )
+            rest_after_span = clause[qm.end() - len(tail) :]
+            followed_by_append = bool(_SEP_APPEND_FOLLOW_RE.match(rest_after_span))
+
+            # 关键不变量：无其他目标正文时，绝不把唯一正文劫持为分隔符（保护 CE_5B “---” 等纯符号正文）
             is_sep_usage = bool(
-                has_sep_tail
-                or label
-                or (has_pre_verb and tail and _is_short_separator_literal(sp.inner))
+                has_other_target
+                and (
+                    has_sep_tail
+                    or label
+                    or (has_pre_seq_verb and followed_by_append and _is_short_separator_literal(sp.inner))
+                )
             )
             if not is_sep_usage:
                 continue
 
-            if _has_sep_negation_before(clause, qm.start()):
+            if _is_negated_in_clause(clause, qm.start()):
                 sp.role = "forbidden_value"
                 if sp.inner in (";", "；") or "分号" in label:
                     forbidden_kinds.add("semicolon")
-                elif (sp.inner and sp.inner.strip() == "" and " " in sp.inner) or "空格" in label:
+                elif (sp.inner and sp.inner.strip() == "" and (" " in sp.inner or "\u3000" in sp.inner)) or "空格" in label:
                     forbidden_kinds.add("space")
                 elif "\n" in sp.inner or "换行" in label:
                     forbidden_kinds.add("newline")
@@ -1202,23 +1337,39 @@ def _extract_leading_separator(raw_text, placeholder_text, spans):
                 if "分号" in label and sp.inner not in (";", "；"):
                     conflict_detail = conflict_detail or "separator_label_literal_mismatch"
                     continue
-                if "空格" in label and (not sp.inner or any(ch != " " for ch in sp.inner)):
+                if "空格" in label and (not sp.inner or any(ch not in (" ", "\u3000") for ch in sp.inner)):
                     conflict_detail = conflict_detail or "separator_label_literal_mismatch"
                     continue
                 if "换行" in label and sp.inner not in ("\n", "\r\n"):
                     conflict_detail = conflict_detail or "separator_label_literal_mismatch"
                     continue
 
+            prefix_before = clause[: qm.start()]
+            is_extra = bool(_SEP_EXTRA_INLINE_RE.search(qm.group(0)) or _SEP_EXTRA_PREFIX_RE.search(prefix_before))
             if sp.inner == ";":
-                candidates.append(("semicolon", ";", "half"))
+                candidates.append(
+                    {"kind": "semicolon", "sep": ";", "width": "half", "unit_char": ";", "count": 1, "is_total": False, "is_extra": is_extra}
+                )
             elif sp.inner == "；":
-                candidates.append(("semicolon", "；", "full"))
+                candidates.append(
+                    {"kind": "semicolon", "sep": "；", "width": "full", "unit_char": "；", "count": 1, "is_total": False, "is_extra": is_extra}
+                )
             elif sp.inner and all(ch == " " for ch in sp.inner):
-                candidates.append(("space", sp.inner, "explicit_literal"))
+                candidates.append(
+                    {"kind": "space", "sep": sp.inner, "width": "explicit_literal", "unit_char": " ", "count": len(sp.inner), "is_total": False, "is_extra": is_extra}
+                )
+            elif sp.inner and all(ch == "\u3000" for ch in sp.inner):
+                candidates.append(
+                    {"kind": "space", "sep": sp.inner, "width": "full", "unit_char": "\u3000", "count": len(sp.inner), "is_total": False, "is_extra": is_extra}
+                )
             elif sp.inner in ("\n", "\r\n"):
-                candidates.append(("newline", sp.inner, "explicit_literal"))
+                candidates.append(
+                    {"kind": "newline", "sep": sp.inner, "width": "explicit_literal", "unit_char": sp.inner, "count": 1, "is_total": False, "is_extra": is_extra}
+                )
             else:
-                candidates.append(("quoted_literal", sp.inner, "explicit_literal"))
+                candidates.append(
+                    {"kind": "quoted_literal", "sep": sp.inner, "width": "explicit_literal", "unit_char": sp.inner, "count": 1, "is_total": False, "is_extra": is_extra}
+                )
 
         if quoted_spans_to_mask:
             pieces = []
@@ -1234,66 +1385,143 @@ def _extract_leading_separator(raw_text, placeholder_text, spans):
 
         # 5. 检查模糊/未具体指明的分隔符（如“先加个分隔符”“先空一行”“先加几个空格”）
         vague_m = _SEP_VAGUE_RE.search(masked_clause)
-        if vague_m and not _has_sep_negation_before(masked_clause, vague_m.start()):
-            ambiguous_detail = ambiguous_detail or "unspecified_or_vague_separator"
-            continue
+        if vague_m and not _is_attributive_separator_match(masked_clause, vague_m.end()):
+            if not _is_negated_in_clause(masked_clause, vague_m.start()):
+                ambiguous_detail = ambiguous_detail or "unspecified_or_vague_separator"
+                continue
 
-        # 6. 扫描非引号显式空格、换行、分号前置分隔符
+        # 6. 组合式扫描非引号显式空格、换行、分号前置分隔符
         for sm in _SPACE_SEP_RE.finditer(masked_clause):
-            if _has_sep_negation_before(masked_clause, sm.start()):
+            if _is_attributive_separator_match(masked_clause, sm.end()):
+                continue
+            if _is_negated_in_clause(masked_clause, sm.start()):
                 forbidden_kinds.add("space")
                 continue
-            cnt_tok = (
-                sm.group("cnt1")
-                or sm.group("cnt1b")
-                or sm.group("cnt2")
-                or sm.group("cnt3")
-                or sm.group("cnt4")
-                or sm.group("cnt5")
-                or ""
+            mod_tot = sm.group("mod_tot")
+            kcnt = sm.group("kcnt")
+            mod_text = mod_tot if mod_tot is not None else (
+                kcnt if kcnt is not None else (
+                    sm.group("mod1") or sm.group("mod1b") or sm.group("mod3") or sm.group("mod4") or sm.group("mod5") or ""
+                )
             )
-            sep_str = "  " if any(k in cnt_tok for k in ("两", "二", "2")) else " "
-            candidates.append(("space", sep_str, "unspecified"))
+            prefix_before = masked_clause[: sm.start()]
+            count, width, is_total, is_extra, width_conflict = _parse_separator_modifier(
+                mod_text, full_match=sm.group(0), prefix_before_match=prefix_before, default_count=1
+            )
+            if mod_tot is not None:
+                is_total = True
+            if width_conflict:
+                conflict_detail = conflict_detail or "conflicting_space_width"
+                continue
+            if count <= 0:
+                forbidden_kinds.add("space")
+                continue
+            if count > _SEP_MAX_EXPLICIT_COUNT:
+                ambiguous_detail = ambiguous_detail or "unspecified_or_vague_separator"
+                continue
+            unit_ch = "\u3000" if width == "full" else " "
+            candidates.append(
+                {
+                    "kind": "space",
+                    "sep": unit_ch * count,
+                    "width": width,
+                    "unit_char": unit_ch,
+                    "count": count,
+                    "is_total": is_total,
+                    "is_extra": is_extra,
+                }
+            )
 
         for nm in _NEWLINE_SEP_RE.finditer(masked_clause):
-            if _has_sep_negation_before(masked_clause, nm.start()):
+            if _is_attributive_separator_match(masked_clause, nm.end()):
+                continue
+            if _is_negated_in_clause(masked_clause, nm.start()):
                 forbidden_kinds.add("newline")
                 continue
-            candidates.append(("newline", "\n", "unspecified"))
+            mod_tot = nm.group("mod_tot")
+            mod_text = mod_tot if mod_tot is not None else (
+                nm.group("mod1") or nm.group("mod1b") or nm.group("mod3") or nm.group("mod4") or nm.group("mod5") or ""
+            )
+            prefix_before = masked_clause[: nm.start()]
+            count, _width, is_total, is_extra, _wc = _parse_separator_modifier(
+                mod_text, full_match=nm.group(0), prefix_before_match=prefix_before, default_count=1
+            )
+            if mod_tot is not None:
+                is_total = True
+            if count <= 0:
+                forbidden_kinds.add("newline")
+                continue
+            if count > _SEP_MAX_EXPLICIT_COUNT:
+                ambiguous_detail = ambiguous_detail or "unspecified_or_vague_separator"
+                continue
+            candidates.append(
+                {
+                    "kind": "newline",
+                    "sep": "\n" * count,
+                    "width": "unspecified",
+                    "unit_char": "\n",
+                    "count": count,
+                    "is_total": is_total,
+                    "is_extra": is_extra,
+                }
+            )
 
         for cm in _SEMICOLON_SEP_RE.finditer(masked_clause):
-            if _has_sep_negation_before(masked_clause, cm.start()):
+            if _is_attributive_separator_match(masked_clause, cm.end()):
+                continue
+            if _is_negated_in_clause(masked_clause, cm.start()):
                 forbidden_kinds.add("semicolon")
                 continue
-            matched_semi = cm.group(0)
-            matched_lower = matched_semi.lower()
-            has_full = ("中文" in matched_semi) or ("全角" in matched_semi)
-            has_half = ("英文" in matched_semi) or ("半角" in matched_semi) or ("ascii" in matched_lower)
-            if has_full and has_half:
+            mod_tot = cm.group("mod_tot")
+            mod_text = mod_tot if mod_tot is not None else (
+                cm.group("mod1") or cm.group("mod1b") or cm.group("mod3") or cm.group("mod4") or cm.group("mod5") or ""
+            )
+            prefix_before = masked_clause[: cm.start()]
+            count, width, is_total, is_extra, width_conflict = _parse_separator_modifier(
+                mod_text, full_match=cm.group(0), prefix_before_match=prefix_before, default_count=1
+            )
+            if mod_tot is not None:
+                is_total = True
+            if width_conflict:
                 conflict_detail = conflict_detail or "conflicting_semicolon_width"
                 continue
-            if has_full:
-                candidates.append(("semicolon", "；", "full"))
-            elif has_half:
-                candidates.append(("semicolon", ";", "half"))
-            else:
-                candidates.append(("semicolon", ";", "unspecified"))
+            if count <= 0:
+                forbidden_kinds.add("semicolon")
+                continue
+            if count > _SEP_MAX_EXPLICIT_COUNT:
+                ambiguous_detail = ambiguous_detail or "unspecified_or_vague_separator"
+                continue
+            unit_ch = "；" if width == "full" else ";"
+            candidates.append(
+                {
+                    "kind": "semicolon",
+                    "sep": unit_ch * count,
+                    "width": width,
+                    "unit_char": unit_ch,
+                    "count": count,
+                    "is_total": is_total,
+                    "is_extra": is_extra,
+                }
+            )
 
     # 7. 若同时有“未指定宽度的裸分号”与“显式全角中文分号”（且无显式半角分号），将裸分号按显式说明统一为全角
-    has_explicit_full_semi = any(k == "semicolon" and w == "full" for k, _, w in candidates)
-    has_explicit_half_semi = any(k == "semicolon" and w == "half" for k, _, w in candidates)
+    has_explicit_full_semi = any(c["kind"] == "semicolon" and c["width"] == "full" for c in candidates)
+    has_explicit_half_semi = any(c["kind"] == "semicolon" and c["width"] == "half" for c in candidates)
     if has_explicit_full_semi and not has_explicit_half_semi:
-        candidates = [
-            ("semicolon", "；", "full") if (k == "semicolon" and w == "unspecified") else (k, s, w)
-            for k, s, w in candidates
-        ]
+        for c in candidates:
+            if c["kind"] == "semicolon" and c["width"] == "unspecified":
+                c["unit_char"] = "；"
+                c["sep"] = "；" * c["count"]
+                c["width"] = "full"
 
-    distinct_seps = list(dict.fromkeys(s for _, s, _ in candidates))
-    distinct_kinds = {k for k, _, _ in candidates}
+    distinct_seps = list(dict.fromkeys(c["sep"] for c in candidates))
+    distinct_kinds = {c["kind"] for c in candidates}
+    frozen_forbidden = tuple(sorted(forbidden_kinds))
 
     if conflict_detail:
         return LeadingSeparatorSpec(
             status="CONFLICT",
+            forbidden_kinds=frozen_forbidden,
             candidates=tuple(distinct_seps),
             detail=conflict_detail,
         )
@@ -1301,6 +1529,7 @@ def _extract_leading_separator(raw_text, placeholder_text, spans):
     if len(distinct_seps) > 1:
         return LeadingSeparatorSpec(
             status="CONFLICT",
+            forbidden_kinds=frozen_forbidden,
             candidates=tuple(distinct_seps),
             detail="conflicting_explicit_separators",
         )
@@ -1310,12 +1539,14 @@ def _extract_leading_separator(raw_text, placeholder_text, spans):
         if "any" in forbidden_kinds or (distinct_kinds & forbidden_kinds):
             return LeadingSeparatorSpec(
                 status="CONFLICT",
+                forbidden_kinds=frozen_forbidden,
                 candidates=tuple(distinct_seps),
                 detail="separator_requested_and_forbidden_conflict",
             )
         if any(f"literal:{s}" in forbidden_kinds for s in distinct_seps):
             return LeadingSeparatorSpec(
                 status="CONFLICT",
+                forbidden_kinds=frozen_forbidden,
                 candidates=tuple(distinct_seps),
                 detail="separator_requested_and_forbidden_conflict",
             )
@@ -1323,40 +1554,113 @@ def _extract_leading_separator(raw_text, placeholder_text, spans):
     if ambiguous_detail:
         return LeadingSeparatorSpec(
             status="AMBIGUOUS",
+            forbidden_kinds=frozen_forbidden,
             candidates=tuple(distinct_seps),
             detail=ambiguous_detail,
         )
 
     if not candidates:
-        return LeadingSeparatorSpec(status="NONE")
+        return LeadingSeparatorSpec(status="NONE", forbidden_kinds=frozen_forbidden)
 
-    # 唯一确定的显式前置分隔符；优先保留显式宽度声明
+    # 唯一确定的显式前置分隔符；优先保留显式宽度声明与总数/额外标记
     width_rank = {"explicit_literal": 3, "full": 2, "half": 2, "unspecified": 1}
-    best_kind, best_sep, best_width = max(candidates, key=lambda item: width_rank.get(item[2], 0))
+    best = max(candidates, key=lambda item: width_rank.get(item["width"], 0))
+    any_total = any(c["is_total"] for c in candidates)
+    any_extra = any(c["is_extra"] for c in candidates)
+    if any_total and any_extra:
+        return LeadingSeparatorSpec(
+            status="CONFLICT",
+            forbidden_kinds=frozen_forbidden,
+            candidates=(best["sep"],),
+            detail="conflicting_total_and_extra_separator_intent",
+        )
     return LeadingSeparatorSpec(
         status="EXACT",
-        separator=best_sep,
-        kind=best_kind,
-        explicit_width=best_width,
-        candidates=(best_sep,),
-        detail=f"explicit_leading_{best_kind}",
+        separator=best["sep"],
+        kind=best["kind"],
+        explicit_width=best["width"],
+        unit_char=best["unit_char"],
+        count=best["count"],
+        explicit_total=any_total,
+        explicit_extra=any_extra,
+        forbidden_kinds=frozen_forbidden,
+        candidates=(best["sep"],),
+        detail=f"explicit_leading_{best['kind']}",
     )
 
 
+def _leading_separator_overlaps_body(sep_spec, body_val):
+    """检测外层分隔符要求是否与引号正文前缀存在同族、部分或跨全半角重叠（覆盖 CE_4A / CE_4B 等）。"""
+    if not body_val or not sep_spec or not sep_spec.separator:
+        return False
+    sep = sep_spec.separator
+    if body_val.startswith(sep):
+        return True
+    first = body_val[0]
+    if sep_spec.kind == "space" and first in (" ", "\u3000"):
+        return True
+    if sep_spec.kind == "newline" and first in ("\n", "\r"):
+        return True
+    if sep_spec.kind == "semicolon" and first in (";", "；"):
+        return True
+    if sep_spec.kind == "quoted_literal" and sep and first == sep[-1]:
+        return True
+    return False
+
+
 def _apply_leading_separator_to_target(target_spec, leading_separator_spec):
-    """将结构化前置分隔符与精确正文严格组合，保留正文原貌并拦截与引号前导字符重叠的歧义。"""
+    """将结构化前置分隔符与精确正文严格组合，保留正文原貌并处理前缀重叠语义。
+
+    重叠处理规则（绝不删除正文字符）：
+    - 若用户明确说明“额外/另外再加”：完整保留正文并在前严格叠加指定分隔符；
+    - 若用户明确说明“总共/合计 N 个”且正文前缀字符同类型且数量 <= N：仅补足差额字符，不删改正文；
+      若总数 < 正文已有前缀数量或符号类型不兼容，则标为 CONFLICT；
+    - 否则（存在完全、部分或跨全半角重叠且含义无法唯一确定）：标为 AMBIGUOUS 交由澄清。
+    """
     if target_spec.status != "EXACT" or target_spec.value is None:
         return target_spec
 
     body_val = target_spec.body_value if target_spec.body_value is not None else target_spec.value
     target_spec.body_value = body_val
+    if not target_spec.body_accepted_values:
+        target_spec.body_accepted_values = target_spec.accepted_values
 
     if leading_separator_spec is None or leading_separator_spec.status != "EXACT" or not leading_separator_spec.separator:
         return target_spec
 
     sep = leading_separator_spec.separator
-    # 若引号/正文自身已以相同分隔符开头，禁止静默重复添加，也禁止静默删减 -> 交由澄清处理
-    if body_val.startswith(sep):
+    if _leading_separator_overlaps_body(leading_separator_spec, body_val):
+        if leading_separator_spec.explicit_extra:
+            combined = sep + body_val
+            target_spec.leading_separator = sep
+            target_spec.value = combined
+            target_spec.accepted_values = (combined,)
+            return target_spec
+
+        if (
+            leading_separator_spec.explicit_total
+            and leading_separator_spec.unit_char
+            and isinstance(leading_separator_spec.count, int)
+            and len(leading_separator_spec.unit_char) == 1
+        ):
+            unit_ch = leading_separator_spec.unit_char
+            if body_val.startswith(unit_ch):
+                body_lead = len(body_val) - len(body_val.lstrip(unit_ch))
+                if leading_separator_spec.count < body_lead:
+                    leading_separator_spec.status = "CONFLICT"
+                    leading_separator_spec.detail = "leading_separator_total_less_than_quoted_prefix"
+                    return target_spec
+                missing_prefix = unit_ch * (leading_separator_spec.count - body_lead)
+                combined = missing_prefix + body_val
+                target_spec.leading_separator = missing_prefix or None
+                target_spec.value = combined
+                target_spec.accepted_values = (combined,)
+                return target_spec
+            # 明确总数但正文开头为不同宽度/类型同族符号（如半角与全角冲突），禁止删改正文 -> 冲突澄清
+            leading_separator_spec.status = "CONFLICT"
+            leading_separator_spec.detail = "leading_separator_total_prefix_type_mismatch"
+            return target_spec
+
         leading_separator_spec.status = "AMBIGUOUS"
         leading_separator_spec.detail = "leading_separator_overlaps_quoted_prefix"
         return target_spec
@@ -1368,6 +1672,11 @@ def _apply_leading_separator_to_target(target_spec, leading_separator_spec):
     return target_spec
 
 
+def _is_separator_applicable(req, edit_mode):
+    """分隔规则仅绑定到追加动作；整条替换模式（且非显式保留原文追加）完全隔离追加分隔符逻辑。"""
+    return edit_mode == "append" or req.requested_edit_style == "append"
+
+
 def _classify_spans_and_extract_target(
     text,
     stripped_text,
@@ -1376,7 +1685,6 @@ def _classify_spans_and_extract_target(
     *,
     forbid_leading_space,
     user_deferred_decision,
-    leading_separator_spec=None,
 ):
     """统一区分原值、目标值、禁止写入值、举例、元引用、条件比较值、分隔符值、待选多选项与缺失文案。"""
     # 1. 若用户明确表示尚未选好/等我决定，且无独立定稿段落，直接判为未决选择歧义
@@ -1417,15 +1725,13 @@ def _classify_spans_and_extract_target(
 
     # 2. 若存在明确引出的独立正文段落（如「首次填写以下备注：\n\n<正文>」），优先作为唯一精确目标
     if block_text is not None:
-        return _apply_leading_separator_to_target(
-            TargetTextSpec(
-                status="EXACT",
-                value=block_text,
-                body_value=block_text,
-                accepted_values=(block_text,),
-                extraction_method="standalone_block_paragraph",
-            ),
-            leading_separator_spec,
+        return TargetTextSpec(
+            status="EXACT",
+            value=block_text,
+            body_value=block_text,
+            body_accepted_values=(block_text,),
+            accepted_values=(block_text,),
+            extraction_method="standalone_block_paragraph",
         )
 
     # 3. 为每个界定符片段按左右邻近句法打标语义角色
@@ -1537,15 +1843,13 @@ def _classify_spans_and_extract_target(
         if not chosen.inner.strip():
             return TargetTextSpec(status="MISSING", detail="empty_quoted_target_text")
         accepted = _accepted_for_span(chosen)
-        return _apply_leading_separator_to_target(
-            TargetTextSpec(
-                status="EXACT",
-                value=accepted[0],
-                body_value=chosen.inner,
-                accepted_values=accepted,
-                extraction_method=f"assigned_{chosen.kind}_span",
-            ),
-            leading_separator_spec,
+        return TargetTextSpec(
+            status="EXACT",
+            value=accepted[0],
+            body_value=chosen.inner,
+            body_accepted_values=accepted,
+            accepted_values=accepted,
+            extraction_method=f"assigned_{chosen.kind}_span",
         )
 
     if len(target_spans) > 1:
@@ -1561,15 +1865,13 @@ def _classify_spans_and_extract_target(
         if not chosen.inner.strip():
             return TargetTextSpec(status="MISSING", detail="empty_unclassified_target_text")
         accepted = _accepted_for_span(chosen)
-        return _apply_leading_separator_to_target(
-            TargetTextSpec(
-                status="EXACT",
-                value=accepted[0],
-                body_value=chosen.inner,
-                accepted_values=accepted,
-                extraction_method=f"sole_{chosen.kind}_span",
-            ),
-            leading_separator_spec,
+        return TargetTextSpec(
+            status="EXACT",
+            value=accepted[0],
+            body_value=chosen.inner,
+            body_accepted_values=accepted,
+            accepted_values=accepted,
+            extraction_method=f"sole_{chosen.kind}_span",
         )
 
     # 仅有示例文字而没有最终选定目标 -> 仍视为缺失明确目标
@@ -1586,15 +1888,13 @@ def _classify_spans_and_extract_target(
     if colon_match:
         colon_val = colon_match.group(1)
         if colon_val.strip() and not _GENERIC_PLACEHOLDER_TARGET_RE.match(colon_val.strip()) and not _VAGUE_MODIFIER_RE.search(colon_val.strip()):
-            return _apply_leading_separator_to_target(
-                TargetTextSpec(
-                    status="EXACT",
-                    value=colon_val,
-                    body_value=colon_val,
-                    accepted_values=(colon_val,),
-                    extraction_method="inline_colon_target",
-                ),
-                leading_separator_spec,
+            return TargetTextSpec(
+                status="EXACT",
+                value=colon_val,
+                body_value=colon_val,
+                body_accepted_values=(colon_val,),
+                accepted_values=(colon_val,),
+                extraction_method="inline_colon_target",
             )
 
     for clause in _split_clauses(stripped_text):
@@ -1629,15 +1929,13 @@ def _classify_spans_and_extract_target(
             continue
         # 无引号行内文本保留其原字符；若前导有单空格且为追加语义，允许与去首空格后二者其一（内部字符与尾字符严格逐字）
         accepted = (raw_tail, cleaned_tail) if (raw_tail != cleaned_tail and not forbid_leading_space) else (cleaned_tail,)
-        return _apply_leading_separator_to_target(
-            TargetTextSpec(
-                status="EXACT",
-                value=cleaned_tail,
-                body_value=cleaned_tail,
-                accepted_values=accepted,
-                extraction_method="inline_after_verb",
-            ),
-            leading_separator_spec,
+        return TargetTextSpec(
+            status="EXACT",
+            value=cleaned_tail,
+            body_value=cleaned_tail,
+            body_accepted_values=accepted,
+            accepted_values=accepted,
+            extraction_method="inline_after_verb",
         )
 
     return TargetTextSpec(status="MISSING", detail="no_verifiable_target_text")
@@ -1984,11 +2282,14 @@ def parse_user_requirement(user_task, *, project_designators=None):
         raw_text,
         placeholder_text,
         spans,
+        block_text=block_text,
     )
 
     # 护栏匹配统一作用于“已屏蔽目标文字内容”的文本，避免目标文本内的“不要修改/确认/封装”误触发护栏
     stripped_text = _build_stripped_text(raw_text, spans, block_range, keep_short_designator=True)
-    forbid_leading_space = bool(_FORBID_LEADING_SPACE_RE.search(stripped_text))
+    forbid_leading_space = bool(
+        _FORBID_LEADING_SPACE_RE.search(stripped_text) or ("space" in leading_separator_spec.forbidden_kinds)
+    )
     user_deferred_decision = bool(_USER_DEFERRED_DECISION_RE.search(stripped_text))
 
     target_spec = _classify_spans_and_extract_target(
@@ -1998,7 +2299,6 @@ def parse_user_requirement(user_task, *, project_designators=None):
         block_text,
         forbid_leading_space=forbid_leading_space,
         user_deferred_decision=user_deferred_decision,
-        leading_separator_spec=leading_separator_spec,
     )
 
     # 仅在明确标注为 meta_ref（如“器件‘<位号>’”）时保留引号内位号；说明正文/条件/禁止/举例引号内的位号一律屏蔽
@@ -2022,6 +2322,16 @@ def parse_user_requirement(user_task, *, project_designators=None):
     precondition_compat = None if precondition_spec.kind == "none" else precondition_spec.kind
     requested_style = _detect_requested_edit_style(instruction_text)
     has_vague = bool(_VAGUE_MODIFIER_RE.search(instruction_text))
+
+    # 先识别动作与正文，再仅对非纯整段替换的追加/首填场景绑定前置分隔符；纯整条替换隔离追加分隔逻辑。
+    if requested_style in ("replace_strong", "replace_soft"):
+        leading_separator_spec = LeadingSeparatorSpec(
+            status="NONE",
+            forbidden_kinds=leading_separator_spec.forbidden_kinds,
+            detail="isolated_from_replace_request",
+        )
+    else:
+        target_spec = _apply_leading_separator_to_target(target_spec, leading_separator_spec)
 
     req = UserRequirement(
         raw_text=raw_text,
@@ -2482,86 +2792,91 @@ def assess_planning_readiness(
             "designator_check": designator_check_record,
         }
 
-    # 11. 显式前置分隔符冲突、歧义及工程原值适用边界（绝不静默挑一或静默增删字符）
+    # 11. 显式前置分隔符冲突、歧义及工程原值适用边界（仅作用于追加动作；整条替换隔离追加逻辑）
     sep_spec = req.leading_separator_spec
-    if sep_spec.status == "CONFLICT":
-        conflict_hints = {
-            "separator_requested_and_forbidden_conflict": "任务中既要求添加前置分隔符，又明确禁止添加该分隔符，两者互相矛盾",
-            "separator_label_literal_mismatch": "任务中指定的分隔符文字描述（如中文/英文分号）与引号内符号不一致，存在矛盾",
-            "conflicting_semicolon_width": "任务中同时要求了互相冲突的分号宽度（全角中文分号与半角英文分号）",
-            "conflicting_explicit_separators": "任务中同时提出了多种互不兼容的前置分隔符要求，当前无法擅自择一执行",
-        }
-        reason_desc = conflict_hints.get(sep_spec.detail, "任务中的前置分隔符要求存在互相冲突的约束")
-        return {
-            "ready": False,
-            "blocked": True,
-            "hard_block_proposal": True,
-            "status": STATUS_NEEDS_CLARIFICATION,
-            "stop_reason": STOP_REASON_CONTRADICTORY_CONSTRAINTS,
-            "detail": sep_spec.detail or "conflicting_explicit_separators",
-            "message": f"{reason_desc}；请明确唯一的前置分隔符或最终追加文字后重试。当前未生成计划，也未修改工程。",
-            "designator_check": designator_check_record,
-        }
-
-    if sep_spec.status == "AMBIGUOUS":
-        is_choice = sep_spec.detail == "ambiguous_separator_choice"
-        ambig_hints = {
-            "ambiguous_separator_choice": "任务中对前置分隔符给出了多个候选选项（如空格或分号），需要你明确选定唯一分隔符",
-            "unspecified_or_vague_separator": "任务中要求添加分隔符，但未明确指定具体分隔字符或数量",
-            "empty_quoted_separator": "任务中引号指定的分隔符为空，无法确定是否需要前置分隔符",
-            "leading_separator_overlaps_quoted_prefix": "指令要求添加前置分隔符，但引号内正文开头已包含相同字符；为避免重复添加或静默删减，请明确最终需要保留几个该字符",
-        }
-        reason_desc = ambig_hints.get(sep_spec.detail, "当前任务中的前置分隔符要求不够明确，需要澄清")
-        return {
-            "ready": False,
-            "blocked": True,
-            "hard_block_proposal": True,
-            "status": STATUS_NEEDS_CLARIFICATION,
-            "stop_reason": STOP_REASON_AMBIGUOUS_USER_CHOICE if is_choice else STOP_REASON_CLARIFICATION_REQUIRED,
-            "detail": sep_spec.detail or "ambiguous_leading_separator",
-            "message": f"{reason_desc}；请澄清后重试。当前未生成计划，也未修改工程。",
-            "designator_check": designator_check_record,
-        }
-
-    if sep_spec.status == "EXACT" and (edit_mode == "append" or req.requested_edit_style == "append"):
-        # 11a. 原说明为空字符串时，前置分隔符的适用条件不明确 -> 明确澄清，禁止静默删减或保留
-        if current_value == "":
-            ref_hint = f"器件 {designator} 的" if designator else ""
+    if _is_separator_applicable(req, edit_mode):
+        if sep_spec.status == "CONFLICT":
+            conflict_hints = {
+                "separator_requested_and_forbidden_conflict": "任务中既要求添加前置分隔符，又明确禁止添加该分隔符，两者互相矛盾",
+                "separator_label_literal_mismatch": "任务中指定的分隔符文字描述（如中文/英文分号）与引号内符号不一致，存在矛盾",
+                "conflicting_semicolon_width": "任务中同时要求了互相冲突的分号宽度（全角中文分号与半角英文分号）",
+                "conflicting_space_width": "任务中同时要求了互相冲突的空格宽度（全角与半角空格）",
+                "conflicting_explicit_separators": "任务中同时提出了多种互不兼容的前置分隔符要求，当前无法擅自择一执行",
+                "conflicting_total_and_extra_separator_intent": "任务中同时包含“总数”与“额外再加”两种互相矛盾的分隔符计数语义",
+                "leading_separator_total_less_than_quoted_prefix": "任务要求的前置分隔符总数小于引号正文开头已包含的同字符数量，为保护正文不被删减，无法自动执行",
+                "leading_separator_total_prefix_type_mismatch": "任务要求的前置分隔符总数与引号正文开头的同族符号类型/宽度不一致，为保护正文不被删改，无法自动执行",
+            }
+            reason_desc = conflict_hints.get(sep_spec.detail, "任务中的前置分隔符要求存在互相冲突的约束")
             return {
                 "ready": False,
                 "blocked": True,
                 "hard_block_proposal": True,
                 "status": STATUS_NEEDS_CLARIFICATION,
-                "stop_reason": STOP_REASON_CLARIFICATION_REQUIRED,
-                "detail": "leading_separator_on_empty_original_unclear",
-                "message": (
-                    f"{ref_hint}当前说明为空字符串 \"\"，但任务要求先添加前置分隔符（{sep_spec.separator!r}）；"
-                    "空说明首次填写时是否仍需保留该分隔符不明确，为避免静默增删字符，请澄清后重试。"
-                    "当前未生成计划，也未修改工程。"
-                ),
+                "stop_reason": STOP_REASON_CONTRADICTORY_CONSTRAINTS,
+                "detail": sep_spec.detail or "conflicting_explicit_separators",
+                "message": f"{reason_desc}；请明确唯一的前置分隔符或最终追加文字后重试。当前未生成计划，也未修改工程。",
                 "designator_check": designator_check_record,
             }
-        # 11b. 用户仅写裸“分号”未区分全角/半角，且原说明本身包含全角中文分号“；”时，禁止臆断 -> 请求澄清
-        if (
-            sep_spec.kind == "semicolon"
-            and sep_spec.explicit_width == "unspecified"
-            and isinstance(current_value, str)
-            and "；" in current_value
-        ):
-            ref_hint = f"器件 {designator} 的" if designator else ""
+
+        if sep_spec.status == "AMBIGUOUS":
+            is_choice = sep_spec.detail == "ambiguous_separator_choice"
+            ambig_hints = {
+                "ambiguous_separator_choice": "任务中对前置分隔符给出了多个候选选项（如空格或分号），需要你明确选定唯一分隔符",
+                "unspecified_or_vague_separator": "任务中要求添加分隔符，但未明确指定具体分隔字符或合理数量",
+                "empty_quoted_separator": "任务中引号指定的分隔符为空，无法确定是否需要前置分隔符",
+                "leading_separator_overlaps_quoted_prefix": "指令要求添加前置分隔符，但引号内正文开头已包含同族/重叠分隔字符；为避免重复添加或删减正文，请明确最终总数或是否额外添加",
+            }
+            reason_desc = ambig_hints.get(sep_spec.detail, "当前任务中的前置分隔符要求不够明确，需要澄清")
             return {
                 "ready": False,
                 "blocked": True,
                 "hard_block_proposal": True,
                 "status": STATUS_NEEDS_CLARIFICATION,
-                "stop_reason": STOP_REASON_CLARIFICATION_REQUIRED,
-                "detail": "ambiguous_semicolon_width_with_fullwidth_original",
-                "message": (
-                    f"{ref_hint}现有说明包含中文全角分号“；”，但要求仅写“分号”而未指明使用英文半角“;”还是中文全角“；”；"
-                    "请明确指定分号类型或直接写出期望符号后重试。当前未生成计划，也未修改工程。"
-                ),
+                "stop_reason": STOP_REASON_AMBIGUOUS_USER_CHOICE if is_choice else STOP_REASON_CLARIFICATION_REQUIRED,
+                "detail": sep_spec.detail or "ambiguous_leading_separator",
+                "message": f"{reason_desc}；请澄清后重试。当前未生成计划，也未修改工程。",
                 "designator_check": designator_check_record,
             }
+
+        if sep_spec.status == "EXACT":
+            # 11a. 原说明为空字符串时，前置分隔符的适用条件不明确 -> 明确澄清，禁止静默删减或保留
+            if current_value == "":
+                ref_hint = f"器件 {designator} 的" if designator else ""
+                return {
+                    "ready": False,
+                    "blocked": True,
+                    "hard_block_proposal": True,
+                    "status": STATUS_NEEDS_CLARIFICATION,
+                    "stop_reason": STOP_REASON_CLARIFICATION_REQUIRED,
+                    "detail": "leading_separator_on_empty_original_unclear",
+                    "message": (
+                        f"{ref_hint}当前说明为空字符串 \"\"，但任务要求先添加前置分隔符（{sep_spec.separator!r}）；"
+                        "空说明首次填写时是否仍需保留该分隔符不明确，为避免静默增删字符，请澄清后重试。"
+                        "当前未生成计划，也未修改工程。"
+                    ),
+                    "designator_check": designator_check_record,
+                }
+            # 11b. 用户仅写裸“分号”未区分全角/半角，且原说明本身包含全角中文分号“；”时，禁止臆断 -> 请求澄清
+            if (
+                sep_spec.kind == "semicolon"
+                and sep_spec.explicit_width == "unspecified"
+                and isinstance(current_value, str)
+                and "；" in current_value
+            ):
+                ref_hint = f"器件 {designator} 的" if designator else ""
+                return {
+                    "ready": False,
+                    "blocked": True,
+                    "hard_block_proposal": True,
+                    "status": STATUS_NEEDS_CLARIFICATION,
+                    "stop_reason": STOP_REASON_CLARIFICATION_REQUIRED,
+                    "detail": "ambiguous_semicolon_width_with_fullwidth_original",
+                    "message": (
+                        f"{ref_hint}现有说明包含中文全角分号“；”，但要求仅写“分号”而未指明使用英文半角“;”还是中文全角“；”；"
+                        "请明确指定分号类型或直接写出期望符号后重试。当前未生成计划，也未修改工程。"
+                    ),
+                    "designator_check": designator_check_record,
+                }
 
     return {
         "ready": True,
@@ -2863,9 +3178,20 @@ def validate_proposal_against_requirement(
                 "designator_check": readiness.get("designator_check"),
             }
 
-    # P5：明确唯一目标文字的严格逐字比对（绝不静默 strip/大小写折叠/标点转换）
+    # P5：明确唯一目标文字的严格逐字比对（绝不静默 strip/大小写折叠/标点转换；整条替换模式严格隔离追加分隔符）
     spec = req.target_text_spec
-    if spec.status == "EXACT" and spec.accepted_values:
+    sep_applicable = _is_separator_applicable(req, edit_mode)
+    effective_accepted = (
+        spec.accepted_values
+        if sep_applicable
+        else (spec.body_accepted_values or spec.accepted_values)
+    )
+    effective_expected = (
+        spec.value
+        if sep_applicable
+        else (spec.body_value if spec.body_value is not None else spec.value)
+    )
+    if spec.status == "EXACT" and effective_accepted:
         if edit_mode == "append":
             actual_piece = proposed_suffix
         elif req.requested_edit_style == "append" and isinstance(current_value, str) and isinstance(proposed_new_value, str):
@@ -2873,8 +3199,8 @@ def validate_proposal_against_requirement(
         else:
             actual_piece = proposed_new_value
 
-        if actual_piece not in spec.accepted_values:
-            expected_display = spec.value if spec.value is not None else spec.accepted_values[0]
+        if actual_piece not in effective_accepted:
+            expected_display = effective_expected if effective_expected is not None else effective_accepted[0]
             return {
                 "ok": False,
                 "status": STATUS_PLAN_NOT_GENERATED,
@@ -2895,7 +3221,7 @@ def validate_proposal_against_requirement(
         "stop_reason": None,
         "detail": None,
         "message": None,
-        "expected_text": spec.value if spec.status == "EXACT" else None,
+        "expected_text": effective_expected if spec.status == "EXACT" else None,
         "actual_text": proposed_suffix if edit_mode == "append" else proposed_new_value,
         "designator_check": readiness.get("designator_check"),
     }

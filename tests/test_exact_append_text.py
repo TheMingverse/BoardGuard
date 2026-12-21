@@ -32,7 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from boardguard.core.contract import EDIT_MODE_APPEND  # noqa: E402
+from boardguard.core.contract import EDIT_MODE_APPEND, EDIT_MODE_REPLACE  # noqa: E402
 from boardguard.core.errors import BoardGuardError  # noqa: E402
 from boardguard.core.project import compute_manifest  # noqa: E402
 from boardguard.workflow.planner import run_desktop_planning  # noqa: E402
@@ -130,7 +130,8 @@ def run_append_case(case, *, with_correction=False, planning_runner=None):
     user_task = case["user_task"]
     model_suffix = case["model_suffix"]
     use_probe = bool(case.get("use_eda_probe", False))
-    use_replace_tool = bool(case.get("use_replace_tool_in_append_mode", False))
+    edit_mode = case.get("edit_mode", EDIT_MODE_APPEND)
+    use_replace_tool = bool(case.get("use_replace_tool_in_append_mode", False)) or (edit_mode == EDIT_MODE_REPLACE)
     extra_append_args = case.get("extra_append_args") or {}
     runner = planning_runner or run_desktop_planning
 
@@ -173,12 +174,12 @@ def run_append_case(case, *, with_correction=False, planning_runner=None):
                         ),
                     ):
                         summary = runner(
-                            project_input=proj_dir, user_task=user_task, edit_mode=EDIT_MODE_APPEND,
+                            project_input=proj_dir, user_task=user_task, edit_mode=edit_mode,
                             task_dir=task_dir, model_client=fake_client, use_eda_probe=True,
                         )
                 else:
                     summary = runner(
-                        project_input=proj_dir, user_task=user_task, edit_mode=EDIT_MODE_APPEND,
+                        project_input=proj_dir, user_task=user_task, edit_mode=edit_mode,
                         task_dir=task_dir, model_client=fake_client, use_eda_probe=False,
                     )
         except BoardGuardError as exc:
@@ -851,6 +852,492 @@ class ExplicitSeparatorGeneralizationTests(unittest.TestCase):
                     self.assertEqual(res["stop_reason"], expected_stop)
                     self.assertFalse(res["planning_correction"]["triggered"])
                     self.assertEqual(res["planning_correction"]["count"], 0)
+
+    def test_background_description_and_replace_mode_isolation_both_paths(self):
+        """验证旧说明背景描述（CE_1A）不污染追加值，整条替换模式（CE_1B）严格隔离追加分隔规则。"""
+        cases = [
+            (
+                "BG_CE1A_R17_APPEND",
+                "R17",
+                EDIT_MODE_APPEND,
+                "阻值:10k;精度:1%;",
+                "R17 原说明是用分号分隔的参数，请在末尾直接追加“复核通过”。",
+                "复核通过",
+                [";复核通过", " 复核通过"],
+            ),
+            (
+                "BG_CE1A_C31_CONTRAST_APPEND",
+                "C31",
+                EDIT_MODE_APPEND,
+                "容值:100nF;16V;",
+                "C31 原说明里目前用分号分隔但请在末尾直接追加“X7R-16V”。",
+                "X7R-16V",
+                [";X7R-16V", " X7R-16V"],
+            ),
+            (
+                "BG_PLUS_ACTIVE_SEP_U8_APPEND",
+                "U8",
+                EDIT_MODE_APPEND,
+                "型号:LDO;电压:3.3V",
+                "U8 原说明是用分号分隔的参数，请先加一个英文分号再追加“已核对”。",
+                ";已核对",
+                ["已核对", ";;已核对", " 已核对"],
+            ),
+            (
+                "BG_CE1B_R17_REPLACE",
+                "R17",
+                EDIT_MODE_REPLACE,
+                "上拉 10k 0603",
+                "请把 R17 原来用空格分隔的说明替换为“电阻10k”。",
+                "电阻10k",
+                [" 电阻10k", ";电阻10k"],
+            ),
+            (
+                "BG_CE1B_U8_REPLACE_SEMI",
+                "U8",
+                EDIT_MODE_REPLACE,
+                "稳压;3.3V",
+                "请把 U8 原来用分号分隔的参数替换为“LDO 3.3V”。",
+                "LDO 3.3V",
+                [";LDO 3.3V", " LDO 3.3V"],
+            ),
+            (
+                "BG_CE1B_C31_REPLACE_TRAILING_BG",
+                "C31",
+                EDIT_MODE_REPLACE,
+                "去耦 100nF;16V",
+                "请把 C31 的说明替换为“100nF/16V”，原说明原本是用空格或分号分隔的。",
+                "100nF/16V",
+                [" 100nF/16V", ";100nF/16V"],
+            ),
+        ]
+        for cid, des, mode, orig, task, exact_val, bad_vals in cases:
+            for with_corr in (False, True):
+                with self.subTest(case_id=f"{cid}:exact", with_correction=with_corr):
+                    res = run_append_case(
+                        {
+                            "id": f"{cid}_exact",
+                            "title": f"{cid}（精确）",
+                            "designator": des,
+                            "edit_mode": mode,
+                            "original_description": orig,
+                            "user_task": task,
+                            "model_suffix": exact_val,
+                            "use_eda_probe": False,
+                        },
+                        with_correction=with_corr,
+                    )
+                    assert_engineering_safety(self, res, f"{cid}:exact:{with_corr}")
+                    self.assertTrue(res["plan_generated"], f"{cid} 应放行，实际 {res['stop_reason']}")
+                    if mode == EDIT_MODE_APPEND:
+                        self.assertEqual(res["actual_append_text"], exact_val)
+                        self.assertEqual(res["actual_new_value"], orig + exact_val)
+                    else:
+                        self.assertEqual(res["actual_new_value"], exact_val)
+                    if with_corr:
+                        self.assertTrue(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 1)
+                for b_idx, bad_val in enumerate(bad_vals):
+                    with self.subTest(case_id=f"{cid}:bad_{b_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"{cid}_bad_{b_idx}",
+                                "title": f"{cid}（负例{b_idx}）",
+                                "designator": des,
+                                "edit_mode": mode,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": bad_val,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"{cid}:bad_{b_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertEqual(res["status"], STATUS_PLAN_NOT_GENERATED)
+                        self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
+                        self.assertEqual(res["guard_expected_text"], exact_val)
+                        self.assertEqual(res["guard_actual_text"], bad_val)
+                        if with_corr:
+                            self.assertTrue(res["planning_correction"]["triggered"])
+                            self.assertEqual(res["planning_correction"]["count"], 1)
+
+    def test_compositional_separator_counts_widths_and_whitespace_both_paths(self):
+        """验证 CE_2A–2D 及跨位号组合数量/空白数字/半角全角空格与英文分号双向精确核验。"""
+        cases = [
+            (
+                "CE2A_R17_HALFWIDTH_SPACE",
+                "R17",
+                "上拉电阻:",
+                "请给 R17 的说明先加一个半角空格再追加“复核通过”。",
+                " 复核通过",
+                ["复核通过", ";复核通过", "  复核通过", "\u3000复核通过"],
+            ),
+            (
+                "CE2B_U8_SPACED_NUM_SPACE",
+                "U8",
+                "主控电源;",
+                "请给 U8 的说明先加 1 个空格再追加“REV-2”。",
+                " REV-2",
+                ["REV-2", "\nREV-2", "  REV-2"],
+            ),
+            (
+                "CE2C_C31_SPACED_NUM_EN_SEMI",
+                "C31",
+                "退耦电容",
+                "请给 C31 的说明先加 1 个英文分号再追加“100nF X7R”。",
+                ";100nF X7R",
+                ["100nF X7R", "；100nF X7R", " 100nF X7R", ";;100nF X7R"],
+            ),
+            (
+                "CE2D_R17_THREE_SPACES",
+                "R17",
+                "检流电阻:",
+                "请给 R17 的说明先加三个空格再追加“复核通过”。",
+                "   复核通过",
+                ["复核通过", " 复核通过", "  复核通过", "    复核通过", ";复核通过"],
+            ),
+            (
+                "CE2_L9_SPACED_TWO_HALFWIDTH_SPACES",
+                "L9",
+                "功率电感;",
+                "请给 L9 的说明先加 2 个半角空格再追加“4.7uH/2A”。",
+                "  4.7uH/2A",
+                ["4.7uH/2A", " 4.7uH/2A", "   4.7uH/2A", ";4.7uH/2A"],
+            ),
+        ]
+        for cid, des, orig, task, exact_suf, bad_suffixes in cases:
+            for with_corr in (False, True):
+                with self.subTest(case_id=f"{cid}:exact", with_correction=with_corr):
+                    res = run_append_case(
+                        {
+                            "id": f"{cid}_exact",
+                            "title": f"{cid}（精确）",
+                            "designator": des,
+                            "original_description": orig,
+                            "user_task": task,
+                            "model_suffix": exact_suf,
+                            "use_eda_probe": False,
+                        },
+                        with_correction=with_corr,
+                    )
+                    assert_engineering_safety(self, res, f"{cid}:exact:{with_corr}")
+                    self.assertTrue(res["plan_generated"])
+                    self.assertEqual(res["actual_append_text"], exact_suf)
+                    self.assertEqual(res["actual_new_value"], orig + exact_suf)
+                    if with_corr:
+                        self.assertTrue(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 1)
+                for b_idx, bad_suf in enumerate(bad_suffixes):
+                    with self.subTest(case_id=f"{cid}:bad_{b_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"{cid}_bad_{b_idx}",
+                                "title": f"{cid}（负例{b_idx}）",
+                                "designator": des,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": bad_suf,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"{cid}:bad_{b_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertEqual(res["status"], STATUS_PLAN_NOT_GENERATED)
+                        self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
+                        self.assertEqual(res["guard_expected_text"], exact_suf)
+                        self.assertEqual(res["guard_actual_text"], bad_suf)
+                        if with_corr:
+                            self.assertTrue(res["planning_correction"]["triggered"])
+                            self.assertEqual(res["planning_correction"]["count"], 1)
+
+    def test_clause_level_long_negation_symbol_target_and_conflict_both_paths(self):
+        """验证 CE_3A/3B 长否定按语法关系生效、CE_5A/5B 斜杠对照与唯一符号正文保护、CE_5C 冲突拦截。"""
+        allow_cases = [
+            (
+                "CE3A_R17_LONG_NEG",
+                "R17",
+                "上拉电阻:",
+                "请给 R17 的说明不要在原有描述末尾的冒号后面加空格，直接追加“复核通过”。",
+                "复核通过",
+                [" 复核通过", ";复核通过"],
+            ),
+            (
+                "CE3B_R17_LONGER_NEG",
+                "R17",
+                "上拉电阻:",
+                "请给 R17 的说明不要在原有描述末尾的冒号和内容后面先加一个空格，直接追加“复核通过”。",
+                "复核通过",
+                [" 复核通过", "  复核通过"],
+            ),
+            (
+                "CE3B_C31_EXTENDED_NEG",
+                "C31",
+                "100nF;0402;",
+                "请给 C31 的说明切勿在原有容值与封装参数末尾的英文分号和空格之后再先加一个半角空格，直接追加“X7R-REV2”。",
+                "X7R-REV2",
+                [" X7R-REV2"],
+            ),
+            (
+                "CE3_U8_NEG_THEN_CONTRAST_SEMI",
+                "U8",
+                "电源芯片",
+                "请给 U8 的说明不要在原说明末尾加空格，而是用英文分号分隔后再追加“已核对”。",
+                ";已核对",
+                ["已核对", " 已核对", "；已核对"],
+            ),
+            (
+                "CE5A_L9_SLASH_CONTROL",
+                "L9",
+                "功率电感",
+                "请给 L9 的说明用“/”分隔后再追加“Rev.B”。",
+                "/Rev.B",
+                ["Rev.B", "//Rev.B", " Rev.B"],
+            ),
+            (
+                "CE5B_R17_SOLE_DASH_BODY",
+                "R17",
+                "限流电阻",
+                "请给 R17 的说明在末尾添加“---”后再检查。",
+                "---",
+                [" ---", "--", ";---"],
+            ),
+            (
+                "CE5B_U8_SOLE_SLASH_BODY",
+                "U8",
+                "稳压芯片",
+                "请给 U8 的说明在末尾添加“///”后再核对。",
+                "///",
+                [" ///", "//"],
+            ),
+        ]
+        for cid, des, orig, task, exact_suf, bad_suffixes in allow_cases:
+            for with_corr in (False, True):
+                with self.subTest(case_id=f"{cid}:exact", with_correction=with_corr):
+                    res = run_append_case(
+                        {
+                            "id": f"{cid}_exact",
+                            "title": f"{cid}（精确）",
+                            "designator": des,
+                            "original_description": orig,
+                            "user_task": task,
+                            "model_suffix": exact_suf,
+                            "use_eda_probe": False,
+                        },
+                        with_correction=with_corr,
+                    )
+                    assert_engineering_safety(self, res, f"{cid}:exact:{with_corr}")
+                    self.assertTrue(res["plan_generated"])
+                    self.assertEqual(res["actual_append_text"], exact_suf)
+                    self.assertEqual(res["actual_new_value"], orig + exact_suf)
+                    if with_corr:
+                        self.assertTrue(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 1)
+                for b_idx, bad_suf in enumerate(bad_suffixes):
+                    with self.subTest(case_id=f"{cid}:bad_{b_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"{cid}_bad_{b_idx}",
+                                "title": f"{cid}（负例{b_idx}）",
+                                "designator": des,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": bad_suf,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"{cid}:bad_{b_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
+                        if with_corr:
+                            self.assertTrue(res["planning_correction"]["triggered"])
+                            self.assertEqual(res["planning_correction"]["count"], 1)
+
+        conflict_cases = [
+            (
+                "CE5C_R17_HALFWIDTH_SPACE_CONFLICT",
+                "R17",
+                "上拉电阻:",
+                "请给 R17 的说明先加一个半角空格，同时不要增加任何空格，再追加“复核通过”。",
+                ["复核通过", " 复核通过"],
+            ),
+            (
+                "CE5C_U8_SEMI_CONFLICT",
+                "U8",
+                "稳压芯片",
+                "请给 U8 的说明先加 1 个英文分号同时不要加任何英文分号再追加“已核对”。",
+                ["已核对", ";已核对"],
+            ),
+        ]
+        for cid, des, orig, task, proposals in conflict_cases:
+            for p_idx, prop in enumerate(proposals):
+                for with_corr in (False, True):
+                    with self.subTest(case_id=f"{cid}:p{p_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"{cid}_p{p_idx}",
+                                "title": f"{cid}（候选{p_idx}）",
+                                "designator": des,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": prop,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"{cid}:p{p_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertFalse(res["plan_file_exists"])
+                        self.assertEqual(res["status"], STATUS_NEEDS_CLARIFICATION)
+                        self.assertEqual(res["stop_reason"], STOP_REASON_CONTRADICTORY_CONSTRAINTS)
+                        self.assertFalse(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 0)
+
+    def test_prefix_overlap_clarification_vs_explicit_total_and_extra_both_paths(self):
+        """验证 CE_4A/4B 前缀重叠歧义澄清、明确总数补齐与明确额外叠加均不删除正文字符。"""
+        clarify_cases = [
+            (
+                "CE4A_R17_PARTIAL_SPACE_OVERLAP",
+                "R17",
+                "限流电阻;",
+                "请给 R17 的说明先加两个空格，再追加“ 已核对”。",
+                ["   已核对", "  已核对"],
+                STOP_REASON_CLARIFICATION_REQUIRED,
+            ),
+            (
+                "CE4B_R17_CROSS_WIDTH_SEMI_OVERLAP",
+                "R17",
+                "限流电阻",
+                "请给 R17 的说明用分号分隔，再追加“；已核对”。",
+                [";；已核对", "；已核对"],
+                STOP_REASON_CLARIFICATION_REQUIRED,
+            ),
+            (
+                "CE4A_C31_THREE_SPACE_OVERLAP",
+                "C31",
+                "滤波电容;",
+                "请给 C31 的说明先加 3 个空格，再追加“ 100nF”。",
+                ["    100nF", "   100nF"],
+                STOP_REASON_CLARIFICATION_REQUIRED,
+            ),
+            (
+                "CE4_U8_TOTAL_LESS_THAN_BODY_PREFIX",
+                "U8",
+                "电源芯片;",
+                "请给 U8 的说明保证前导总共 1 个空格，再追加“  已核对”。",
+                [" 已核对", "  已核对"],
+                STOP_REASON_CONTRADICTORY_CONSTRAINTS,
+            ),
+            (
+                "CE4_C31_TOTAL_CROSS_WIDTH_MISMATCH",
+                "C31",
+                "滤波电容",
+                "请给 C31 的说明保证前导总共 1 个英文分号，再追加“；已核对”。",
+                [";已核对", ";；已核对"],
+                STOP_REASON_CONTRADICTORY_CONSTRAINTS,
+            ),
+        ]
+        for cid, des, orig, task, proposals, expected_stop in clarify_cases:
+            for p_idx, prop in enumerate(proposals):
+                for with_corr in (False, True):
+                    with self.subTest(case_id=f"{cid}:p{p_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"{cid}_p{p_idx}",
+                                "title": f"{cid}（候选{p_idx}）",
+                                "designator": des,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": prop,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"{cid}:p{p_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertEqual(res["status"], STATUS_NEEDS_CLARIFICATION)
+                        self.assertEqual(res["stop_reason"], expected_stop)
+                        self.assertFalse(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 0)
+
+        explicit_cases = [
+            (
+                "CE4_U8_EXPLICIT_TOTAL_TWO_SPACES",
+                "U8",
+                "主控芯片;",
+                "请给 U8 的说明保证前导总共两个空格，再追加“ 已核对”。",
+                "  已核对",
+                [" 已核对", "   已核对", "已核对"],
+            ),
+            (
+                "CE4_L9_EXPLICIT_TOTAL_ONE_SPACE_EXACT_BODY",
+                "L9",
+                "功率电感;",
+                "请给 L9 的说明保证前导总共 1 个空格，再追加“ 已核对”。",
+                " 已核对",
+                ["  已核对", "已核对"],
+            ),
+            (
+                "CE4_C31_EXPLICIT_EXTRA_TWO_SPACES",
+                "C31",
+                "去耦电容;",
+                "请给 C31 的说明额外再加两个空格，再追加“ 已核对”。",
+                "   已核对",
+                ["  已核对", " 已核对", "    已核对"],
+            ),
+            (
+                "CE4_U8_EXPLICIT_EXTRA_EN_SEMI",
+                "U8",
+                "电源芯片",
+                "请给 U8 的说明额外先加一个英文分号，再追加“；已核对”。",
+                ";；已核对",
+                ["；已核对", ";已核对", ";;；已核对"],
+            ),
+        ]
+        for cid, des, orig, task, exact_suf, bad_suffixes in explicit_cases:
+            for with_corr in (False, True):
+                with self.subTest(case_id=f"{cid}:exact", with_correction=with_corr):
+                    res = run_append_case(
+                        {
+                            "id": f"{cid}_exact",
+                            "title": f"{cid}（精确）",
+                            "designator": des,
+                            "original_description": orig,
+                            "user_task": task,
+                            "model_suffix": exact_suf,
+                            "use_eda_probe": False,
+                        },
+                        with_correction=with_corr,
+                    )
+                    assert_engineering_safety(self, res, f"{cid}:exact:{with_corr}")
+                    self.assertTrue(res["plan_generated"])
+                    self.assertEqual(res["actual_append_text"], exact_suf)
+                    self.assertEqual(res["actual_new_value"], orig + exact_suf)
+                    if with_corr:
+                        self.assertTrue(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 1)
+                for b_idx, bad_suf in enumerate(bad_suffixes):
+                    with self.subTest(case_id=f"{cid}:bad_{b_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"{cid}_bad_{b_idx}",
+                                "title": f"{cid}（负例{b_idx}）",
+                                "designator": des,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": bad_suf,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"{cid}:bad_{b_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
+                        if with_corr:
+                            self.assertTrue(res["planning_correction"]["triggered"])
+                            self.assertEqual(res["planning_correction"]["count"], 1)
 
 
 class ExactAppendSafetyGuardEffectivenessTests(unittest.TestCase):
