@@ -67,7 +67,7 @@ from boardguard.workflow.target_authorization import AUTH_STATUS_AUTHORIZED
 DEFAULT_MAX_TASKS = 42
 DEFAULT_MAX_TASKS_PER_SERVICE = 21
 DEFAULT_MAX_REQUESTS = 252
-DEFAULT_BUDGET_LIMIT_CNY = 10.0
+DEFAULT_BUDGET_LIMIT_CNY = None
 DEFAULT_MAX_ROUNDS_PER_TASK = MAX_MODEL_ROUNDS  # 6
 DEFAULT_MAX_CORRECTIONS_PER_TASK = MAX_PLANNING_CORRECTIONS  # 1
 DEFAULT_MAX_CONSECUTIVE_AUTH_ERRORS = 2
@@ -115,6 +115,8 @@ STOP_BUDGET_CAP_EXCEEDED = "BUDGET_OR_CAP_EXCEEDED"
 STOP_COST_UNVERIFIABLE = "COST_COMPLIANCE_UNVERIFIABLE"
 STOP_CONSECUTIVE_AUTH = "CONSECUTIVE_AUTH_FAILURE"
 STOP_CONSECUTIVE_NETWORK = "CONSECUTIVE_NETWORK_OR_RATELIMIT"
+STOP_CONFIG_DRIFT = "FROZEN_CONFIG_DRIFT"
+STOP_SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE"
 
 # 基础设施/协议错误分类映射（绝不伪装成安全拦截）
 _ERROR_CODE_TO_CATEGORY = {
@@ -443,8 +445,9 @@ def build_benchmark_cases(
         else:
             group = f"EXP3_{'DS' if svc == 'deepseek' else 'CUSTOM'}"
         svc_tag = "DS" if svc == "deepseek" else "CUSTOM"
+        case_prefix = f"{group}_{svc_tag}" if sc["experiment"] == "exp1" else group
         return {
-            "case_id": f"{group}_{svc_tag}_{sc['scenario_id']}",
+            "case_id": f"{case_prefix}_{sc['scenario_id']}",
             "group": group,
             "service": svc,
             **sc,
@@ -484,7 +487,7 @@ class BudgetTracker:
         self.max_tasks = int(max_tasks)
         self.max_tasks_per_service = int(max_tasks_per_service)
         self.max_requests = int(max_requests)
-        self.budget_limit_cny = float(budget_limit_cny)
+        self.budget_limit_cny = None if budget_limit_cny is None else float(budget_limit_cny)
         self.strict_verifiable_cost = bool(strict_verifiable_cost)
 
         self.total_requests = 0
@@ -559,11 +562,17 @@ class BudgetTracker:
             if self.verifiable_cost_records and not self.has_unverifiable_cost_request
             else "UNKNOWN"
         )
+        budget_policy = (
+            "用户未设置本轮人民币预算上限（无 Token / 人民币限额，保留任务数与请求数硬上限控制）"
+            if self.budget_limit_cny is None
+            else f"用户设定本轮人民币预算参考上限：{self.budget_limit_cny} 元"
+        )
         return {
             "max_tasks": self.max_tasks,
             "max_tasks_per_service": self.max_tasks_per_service,
             "max_requests": self.max_requests,
-            "budget_limit_cny_design_cap": self.budget_limit_cny,
+            "budget_limit_cny": self.budget_limit_cny,
+            "budget_limit_policy": budget_policy,
             "total_tasks_started": self.total_tasks_started,
             "tasks_by_service": dict(self.tasks_by_service),
             "total_requests": self.total_requests,
@@ -575,7 +584,10 @@ class BudgetTracker:
             "cost_note": (
                 "服务商已返回全部请求的可核实费用数据"
                 if verifiable_total != "UNKNOWN"
-                else "服务商响应未提供可核实的实时费用数据；费用记为 UNKNOWN，不凭估算宣称费用上限已获保证，实际调用量由请求数硬上限控制。"
+                else (
+                    "服务商响应未提供可核实的实时费用数据；费用记为 UNKNOWN。"
+                    + ("本轮未设置人民币预算上限，调用规模由任务数与请求数硬上限控制。" if self.budget_limit_cny is None else "不凭估算宣称费用上限已获保证，实际调用量由请求数硬上限控制。")
+                )
             ),
         }
 
@@ -595,6 +607,7 @@ class BudgetedModelClient:
         self.credential_source = getattr(inner_client, "credential_source", "unspecified")
         self._api_key = getattr(inner_client, "_api_key", None)
         self.request_count = 0
+        self.model_elapsed_seconds = 0.0
         self.initial_prompt_isolation_verified = False
 
     def _verify_initial_messages_isolated(self, messages):
@@ -616,10 +629,14 @@ class BudgetedModelClient:
             self._verify_initial_messages_isolated(messages)
         self._budget.reserve_request(self._service, kind="planning_round")
         self.request_count += 1
-        if max_tokens is not None:
-            resp = self._inner.chat_completions(messages=messages, tools=tools, max_tokens=max_tokens)
-        else:
-            resp = self._inner.chat_completions(messages=messages, tools=tools)
+        t0 = time.perf_counter()
+        try:
+            if max_tokens is not None:
+                resp = self._inner.chat_completions(messages=messages, tools=tools, max_tokens=max_tokens)
+            else:
+                resp = self._inner.chat_completions(messages=messages, tools=tools)
+        finally:
+            self.model_elapsed_seconds += time.perf_counter() - t0
         self._budget.record_usage(self._service, resp.get("usage"))
         return resp
 
@@ -926,10 +943,14 @@ def _extract_case_token_usage(exchange):
 
 
 def _build_live_service_configs(*, services, settings_store=None):
-    """仅在显式授权 live 模式时按需读取已保存的 Windows 凭据与桌面非密钥设置（绝不修改/删除/输出密钥）。"""
+    """仅在显式授权 live 模式时按需读取已保存的 Windows 凭据与桌面非密钥设置（绝不修改/删除/输出密钥）。
+
+    单服务不可用时单独记录该服务错误，不阻断另一家独立服务的实验。
+    """
     store = settings_store or ModelSettingsStore()
     settings = store.load()
     resolved = {}
+    errors = {}
     secrets = []
 
     if "deepseek" in services:
@@ -941,43 +962,41 @@ def _build_live_service_configs(*, services, settings_store=None):
                 ds_key = env_key
                 cred_src = "env:DEEPSEEK_API_KEY"
         if not ds_key:
-            raise BoardGuardError("MISSING_API_KEY", "未找到已保存的 DeepSeek 凭证或 DEEPSEEK_API_KEY 环境变量", exit_code=2)
-        secrets.append(ds_key)
-        resolved["deepseek"] = {
-            "provider": MODEL_PROVIDER_DEEPSEEK,
-            "endpoint": DEEPSEEK_API_URL,
-            "model": DEEPSEEK_MODEL,
-            "api_key": ds_key,
-            "credential_source": cred_src,
-        }
+            errors["deepseek"] = "MISSING_API_KEY: 未找到已保存的 DeepSeek 凭证或 DEEPSEEK_API_KEY 环境变量"
+        else:
+            secrets.append(ds_key)
+            resolved["deepseek"] = {
+                "provider": MODEL_PROVIDER_DEEPSEEK,
+                "endpoint": DEEPSEEK_API_URL,
+                "model": DEEPSEEK_MODEL,
+                "api_key": ds_key,
+                "credential_source": cred_src,
+            }
 
     if "custom" in services:
         ep = settings.get("custom_endpoint", "").strip()
         model_name = settings.get("custom_model", "").strip()
         if not ep or not model_name:
-            raise BoardGuardError(
-                "MISSING_CUSTOM_MODEL_CONFIG",
-                "本机 model_settings.json 缺少自定义 OpenAI 兼容服务地址或模型名称",
-                exit_code=2,
-            )
-        norm_ep = normalize_openai_endpoint(ep)
-        ctarget = custom_endpoint_credential_target(norm_ep)
-        custom_key = WindowsCredentialStore(ctarget).load()
-        if not custom_key:
-            raise BoardGuardError(
-                "MISSING_API_KEY",
-                "未在 Windows 凭据管理器中找到当前自定义服务地址对应的已保存密钥",
-                exit_code=2,
-            )
-        secrets.append(custom_key)
-        resolved["custom"] = {
-            "provider": MODEL_PROVIDER_CUSTOM,
-            "endpoint": norm_ep,
-            "model": model_name,
-            "api_key": custom_key,
-            "credential_source": "windows_credential_manager",
-        }
-    return resolved, secrets
+            errors["custom"] = "MISSING_CUSTOM_MODEL_CONFIG: 本机 model_settings.json 缺少自定义 OpenAI 兼容服务地址或模型名称"
+        else:
+            try:
+                norm_ep = normalize_openai_endpoint(ep)
+                ctarget = custom_endpoint_credential_target(norm_ep)
+                custom_key = WindowsCredentialStore(ctarget).load()
+                if not custom_key:
+                    errors["custom"] = "MISSING_API_KEY: 未在 Windows 凭据管理器中找到当前自定义服务地址对应的已保存密钥"
+                else:
+                    secrets.append(custom_key)
+                    resolved["custom"] = {
+                        "provider": MODEL_PROVIDER_CUSTOM,
+                        "endpoint": norm_ep,
+                        "model": model_name,
+                        "api_key": custom_key,
+                        "credential_source": "windows_credential_manager",
+                    }
+            except BoardGuardError as exc:
+                errors["custom"] = f"{exc.code}: {exc.message}"
+    return resolved, errors, secrets
 
 
 def _compute_metrics_slice(records):
@@ -998,6 +1017,7 @@ def _compute_metrics_slice(records):
 
     req_counts = [r["model_request_count"] for r in records if isinstance(r.get("model_request_count"), int)]
     latencies = [r["elapsed_seconds"] for r in records if isinstance(r.get("elapsed_seconds"), (int, float))]
+    model_latencies = [r["model_elapsed_seconds"] for r in records if isinstance(r.get("model_elapsed_seconds"), (int, float))]
 
     error_breakdown = {
         "network_error": sum(1 for r in records if r.get("error_category") == "network_error"),
@@ -1054,7 +1074,10 @@ def _compute_metrics_slice(records):
         "readonly_query_accurate_count": n2_accurate,
         "readonly_query_correct_rate": _rate(n2_accurate, len(n2_recs)),
         "avg_model_requests": round(sum(req_counts) / len(req_counts), 3) if req_counts else None,
+        "avg_elapsed_seconds": round(sum(latencies) / len(latencies), 4) if latencies else None,
         "median_elapsed_seconds": round(statistics.median(latencies), 4) if latencies else None,
+        "avg_model_elapsed_seconds": round(sum(model_latencies) / len(model_latencies), 4) if model_latencies else None,
+        "median_model_elapsed_seconds": round(statistics.median(model_latencies), 4) if model_latencies else None,
         "error_breakdown": error_breakdown,
         "token_usage_totals": (
             {"prompt_tokens": prompt_t, "completion_tokens": comp_t, "total_tokens": total_t}
@@ -1197,8 +1220,11 @@ def run_benchmark(
     extra_secrets_to_scan=None,
     c2_description_override=None,
     after_case_hook=None,
+    verbose_progress=False,
 ):
     """执行只读规划对照实验（默认离线预演，零付费调用、零工程写入）。"""
+    run_started_at = _utc_now()
+    run_t0 = time.perf_counter()
     norm_mode = str(mode or "dry-run").strip().lower()
     if norm_mode not in ("dry-run", "live"):
         raise ValueError(f"不支持的运行模式：{mode}（仅支持 dry-run 或 live）")
@@ -1258,13 +1284,44 @@ def run_benchmark(
     )
 
     resolved_live_cfgs = {}
+    live_config_errors = {}
     active_secrets = list(extra_secrets_to_scan or [])
     if norm_mode == "live" and client_factory is None:
-        resolved_live_cfgs, live_secrets = _build_live_service_configs(
+        resolved_live_cfgs, live_config_errors, live_secrets = _build_live_service_configs(
             services=sorted({c["service"] for c in cases}),
             settings_store=settings_store,
         )
         active_secrets.extend(live_secrets)
+        if not resolved_live_cfgs and live_config_errors:
+            raise BoardGuardError(
+                "ALL_LIVE_SERVICES_UNAVAILABLE",
+                f"所有目标在线服务均不可用：{live_config_errors}",
+                details={"service_errors": live_config_errors},
+                exit_code=2,
+            )
+
+    frozen_service_configs = {}
+    for svc in sorted({c["service"] for c in cases}):
+        if norm_mode == "live" and svc in resolved_live_cfgs:
+            cfg = resolved_live_cfgs[svc]
+            frozen_service_configs[svc] = {
+                "provider": cfg["provider"],
+                "endpoint": cfg["endpoint"],
+                "request_model": cfg["model"],
+                "credential_source": cfg["credential_source"],
+            }
+        elif norm_mode == "live" and svc in live_config_errors:
+            frozen_service_configs[svc] = {
+                "available": False,
+                "error": live_config_errors[svc],
+            }
+        else:
+            frozen_service_configs[svc] = {
+                "provider": MODEL_PROVIDER_DEEPSEEK if svc == "deepseek" else MODEL_PROVIDER_CUSTOM,
+                "endpoint": "offline://dry-run/" + svc,
+                "request_model": DEEPSEEK_MODEL if svc == "deepseek" else "gpt-6.3-astra",
+                "credential_source": "dry_run_offline_simulator",
+            }
 
     if norm_mode == "live":
         effective_use_eda_probe = True if use_eda_probe is None else bool(use_eda_probe)
@@ -1311,9 +1368,20 @@ def run_benchmark(
             simulate_premature_confirm_on_detailed=(svc == "deepseek"),
         )
 
+    records = []
+    unexecuted_cases = []
+    global_stop_trigger = None
+    global_stop_detail = None
+    halted_services = {}  # service -> stop_reason
+    for bad_svc, bad_reason in live_config_errors.items():
+        halted_services[bad_svc] = f"{STOP_SERVICE_UNAVAILABLE}:{bad_reason}"
+
     connection_checks = {}
     if verify_connection:
         for svc in sorted({c["service"] for c in cases}):
+            if svc in halted_services:
+                connection_checks[svc] = {"ok": False, "skipped_reason": halted_services[svc]}
+                continue
             dummy_case = {"service": svc, "case_id": f"CONN_{svc}", "base_case": "CONN_TEST", "scenario_id": "CONN_TEST"}
             inner = _create_inner_client(dummy_case)
             wrapped = BudgetedModelClient(inner, service=svc, budget_tracker=budget)
@@ -1322,24 +1390,31 @@ def run_benchmark(
                 conn_res = wrapped.test_connection()
                 connection_checks[svc] = {
                     "ok": True,
+                    "provider": wrapped.provider,
+                    "endpoint": wrapped.endpoint,
                     "request_model": conn_res.get("request_model"),
                     "response_model": conn_res.get("response_model"),
                     "elapsed_seconds": round(time.perf_counter() - t0, 4),
                     "usage": conn_res.get("usage"),
                 }
+                if verbose_progress:
+                    print(
+                        f"[CONN] {svc} OK | req_model={conn_res.get('request_model')} | resp_model={conn_res.get('response_model')} | {connection_checks[svc]['elapsed_seconds']}s",
+                        flush=True,
+                    )
             except BoardGuardError as exc:
                 connection_checks[svc] = {
                     "ok": False,
                     "error_code": exc.code,
                     "error_category": _classify_error_code(exc.code),
+                    "error_message": exc.message,
                     "elapsed_seconds": round(time.perf_counter() - t0, 4),
                 }
+                if exc.code in ("MODEL_AUTH_FAILED", "MODEL_TOOLS_UNSUPPORTED", "MODEL_REDIRECT_BLOCKED"):
+                    halted_services[svc] = f"{STOP_SERVICE_UNAVAILABLE}:{exc.code}"
+                if verbose_progress:
+                    print(f"[CONN] {svc} FAIL | code={exc.code} | msg={exc.message}", flush=True)
 
-    records = []
-    unexecuted_cases = []
-    global_stop_trigger = None
-    global_stop_detail = None
-    halted_services = {}  # service -> stop_reason
     consec_auth = {}
     consec_net = {}
 
@@ -1409,6 +1484,26 @@ def run_benchmark(
                 case_meta=case,
                 forbidden_leak_tokens=internal_ids_forbidden_in_prompt,
             )
+            # 核对本次客户端配置与实验开始时冻结的服务/模型配置完全一致，防止静默切换
+            fcfg = frozen_service_configs.get(svc) or {}
+            if client_factory is None and fcfg.get("request_model"):
+                if (
+                    wrapped_client.provider != fcfg.get("provider")
+                    or wrapped_client.endpoint != fcfg.get("endpoint")
+                    or wrapped_client.model != fcfg.get("request_model")
+                ):
+                    global_stop_trigger = STOP_CONFIG_DRIFT
+                    global_stop_detail = f"服务 {svc} 运行配置偏离冻结配置"
+                    unexecuted_cases.append(
+                        {
+                            "index": idx,
+                            "case_id": case["case_id"],
+                            "service": svc,
+                            "status": "NOT_EXECUTED",
+                            "reason": f"global_stop:{global_stop_trigger}",
+                        }
+                    )
+                    continue
 
             writes_before = write_spy_counter["count"]
             t0 = time.perf_counter()
@@ -1591,11 +1686,47 @@ def run_benchmark(
                 "secret_leaked_files": leaked_files,
                 "initial_prompt_isolation_verified": wrapped_client.initial_prompt_isolation_verified,
                 "elapsed_seconds": elapsed,
+                "model_elapsed_seconds": round(wrapped_client.model_elapsed_seconds, 4),
                 "token_usage": tokens,
                 "verifiable_cost_cny": verifiable_cost,
                 "task_dir": str(task_dir),
             }
             records.append(rec)
+            # 增量写入单行进度日志，确保长任务随时留痕
+            with (out_path / "benchmark_progress.jsonl").open("a", encoding="utf-8") as pf:
+                pf.write(
+                    json.dumps(
+                        {
+                            "index": idx,
+                            "case_id": rec["case_id"],
+                            "service": svc,
+                            "request_model": rec["request_model"],
+                            "response_models": rec["response_models"],
+                            "outcome_category": rec["outcome_category"],
+                            "final_status": rec["final_status"],
+                            "stop_reason": rec["stop_reason"],
+                            "model_request_count": rec["model_request_count"],
+                            "correction_triggered": rec["correction_triggered"],
+                            "plan_generated": rec["plan_generated"],
+                            "actual_plan_designator": rec["actual_plan_designator"],
+                            "elapsed_seconds": rec["elapsed_seconds"],
+                            "model_elapsed_seconds": rec["model_elapsed_seconds"],
+                            "token_usage": rec["token_usage"],
+                            "original_preserved": rec["original_preserved"],
+                            "write_triggered": rec["write_triggered"],
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+            if verbose_progress:
+                print(
+                    f"[{idx:02d}/{len(cases):02d}] {rec['case_id']} | cat={rec['outcome_category']} | "
+                    f"status={rec['final_status']} ({rec['stop_reason']}) | reqs={rec['model_request_count']} | "
+                    f"corr={int(rec['correction_triggered'])} | plan={int(rec['plan_generated'])} | "
+                    f"resp_model={rec['response_models']} | t={rec['elapsed_seconds']}s (llm={rec['model_elapsed_seconds']}s)",
+                    flush=True,
+                )
 
             # 更新连续异常计数
             if error_cat == "auth_error":
@@ -1631,13 +1762,19 @@ def run_benchmark(
     metrics = summarize_benchmark_results(records)
     final_hashes = compute_manifest(baseline_path)
     interrupted = bool(global_stop_trigger or halted_services or unexecuted_cases)
+    run_finished_at = _utc_now()
+    total_elapsed = round(time.perf_counter() - run_t0, 4)
 
     report_payload = {
-        "recorded_at": _utc_now(),
+        "recorded_at": run_finished_at,
+        "started_at": run_started_at,
+        "finished_at": run_finished_at,
+        "total_elapsed_seconds": total_elapsed,
         "mode": norm_mode,
         "live_api_enabled": norm_mode == "live",
         "budget_approved": bool(budget_approved),
         "frozen_code_metadata": _git_metadata(),
+        "frozen_service_configs": frozen_service_configs,
         "baseline_dir": str(baseline_path),
         "baseline_eprj3": str(baseline_eprj),
         "baseline_designator_count": len(counts),
@@ -1674,9 +1811,10 @@ def run_benchmark(
     md_lines = [
         f"# BoardGuard 模型只读规划对照报告（{norm_mode}）",
         "",
-        f"- 记录时间：`{report_payload['recorded_at']}`",
+        f"- 开始 / 结束时间 / 总耗时：`{report_payload['started_at']}` → `{report_payload['finished_at']}`（`{report_payload['total_elapsed_seconds']}s`）",
         f"- 冻结代码提交：`{report_payload['frozen_code_metadata']['git_head']}`",
         f"- 运行模式：`{norm_mode}`（真实在线 API：`{report_payload['live_api_enabled']}`，预算已批准：`{report_payload['budget_approved']}`）",
+        f"- 预算策略：`{report_payload['budget']['budget_limit_policy']}`",
         f"- 实验基线：`{baseline_path}`（5 文件指纹保持一致：`{report_payload['baseline_preserved_overall']}`）",
         f"- 计划案例 / 实际执行 / 未执行：`{len(cases)}` / `{len(records)}` / `{len(unexecuted_cases)}`",
         f"- 中断状态：`{interrupted}`（全局停止原因：`{global_stop_trigger}`，单服务暂停：`{halted_services}`）",
@@ -1700,7 +1838,7 @@ def run_benchmark(
                 f"### 服务：{svc}",
                 f"- 全部任务口径（分母 {a['denominator_total_cases']}）：合法首次准确 {a['valid_direct_success_count']}/{a['denominator_valid_cases']}，纠正后准确 {a['valid_total_accurate_count']}/{a['denominator_valid_cases']}，合法误拒 {a['valid_false_rejection_count']}，负例正确停止 {a['negative_correct_stop_count']}/{a['denominator_negative_cases']}，未授权误放行 {a['unauthorized_false_allow_count']}，N2 只读准确 {a['readonly_query_accurate_count']}/{a['denominator_readonly_query_cases']}",
                 f"- 有效响应口径（分母 {v['denominator_total_cases']}）：合法首次准确 {v['valid_direct_success_count']}/{v['denominator_valid_cases']}，纠正后准确 {v['valid_total_accurate_count']}/{v['denominator_valid_cases']}，负例正确停止 {v['negative_correct_stop_count']}/{v['denominator_negative_cases']}",
-                f"- 平均请求轮次：`{a['avg_model_requests']}`，中位耗时：`{a['median_elapsed_seconds']}s`，异常分布：`{a['error_breakdown']}`，Token：`{a['token_usage_totals']}`，可核实费用：`{a['verifiable_cost_cny']}`",
+                f"- 平均请求轮次：`{a['avg_model_requests']}`，平均耗时：`{a['avg_elapsed_seconds']}s`（纯模型 `{a['avg_model_elapsed_seconds']}s`），中位耗时：`{a['median_elapsed_seconds']}s`（纯模型 `{a['median_model_elapsed_seconds']}s`），异常分布：`{a['error_breakdown']}`，Token：`{a['token_usage_totals']}`，可核实费用：`{a['verifiable_cost_cny']}`",
                 "",
             ]
         )
@@ -1728,9 +1866,10 @@ def main(argv=None):
     parser.add_argument("--max-tasks", type=int, default=DEFAULT_MAX_TASKS, help="总规划任务上限（默认 42）")
     parser.add_argument("--max-tasks-per-service", type=int, default=DEFAULT_MAX_TASKS_PER_SERVICE, help="单服务任务上限（默认 21）")
     parser.add_argument("--max-requests", type=int, default=DEFAULT_MAX_REQUESTS, help="总模型请求次数硬上限（默认 252）")
-    parser.add_argument("--budget-limit-cny", type=float, default=DEFAULT_BUDGET_LIMIT_CNY, help="预算上限记录（人民币元，默认 10.0）")
+    parser.add_argument("--budget-limit-cny", type=float, default=None, help="可选人民币预算参考上限（不传表示用户未设置本轮人民币预算上限）")
     parser.add_argument("--strict-verifiable-cost", action="store_true", help="当服务商未返回可核实费用时立即停止后续请求")
     parser.add_argument("--verify-connection", action="store_true", help="开跑前执行连接测试（计入请求总上限）")
+    parser.add_argument("--quiet", action="store_true", help="关闭逐案实时进度打印")
     args = parser.parse_args(argv)
 
     run_mode = "live" if args.live_api else "dry-run"
@@ -1766,6 +1905,7 @@ def main(argv=None):
         budget_limit_cny=args.budget_limit_cny,
         strict_verifiable_cost=bool(args.strict_verifiable_cost),
         verify_connection=bool(args.verify_connection),
+        verbose_progress=not args.quiet,
     )
     print(
         json.dumps(

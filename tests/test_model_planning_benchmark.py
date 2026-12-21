@@ -81,7 +81,7 @@ class ModelPlanningBenchmarkOfflineTests(unittest.TestCase):
             ), mock.patch("boardguard.workflow.session.resolve_cli", return_value=sys.executable), mock.patch(
                 "boardguard.workflow.session.read_schematic_probe", side_effect=fake_probe
             ):
-                rc = benchmark_cli_main(["--baseline-dir", str(proj), "--output-dir", str(out_dry), "--pilot"])
+                rc = benchmark_cli_main(["--baseline-dir", str(proj), "--output-dir", str(out_dry), "--pilot", "--quiet"])
             self.assertEqual(rc, 0)
             self.assertEqual(cred_spy.call_count, 0)
             self.assertEqual(net_spy.call_count, 0)
@@ -164,10 +164,19 @@ class ModelPlanningBenchmarkOfflineTests(unittest.TestCase):
                 "secret_leak_count": 0,
             })
             self.assertEqual(compute_manifest(proj), hashes_before)
+            self.assertIsNone(report["budget"]["budget_limit_cny"])
+            self.assertIn("用户未设置本轮人民币预算上限", report["budget"]["budget_limit_policy"])
             self.assertEqual(report["budget"]["verifiable_cost_cny"], "UNKNOWN")
             self.assertFalse(report["budget"]["cost_ceiling_verifiable"])
+            self.assertIsNotNone(report.get("started_at"))
+            self.assertIsNotNone(report.get("finished_at"))
+            self.assertIsInstance(report.get("total_elapsed_seconds"), float)
+            self.assertIsInstance(ds_all.get("avg_elapsed_seconds"), float)
+            self.assertIsInstance(ds_all.get("median_elapsed_seconds"), float)
+            self.assertIsInstance(ds_all.get("avg_model_elapsed_seconds"), float)
             self.assertTrue((out_dir / "benchmark_summary.json").is_file())
             self.assertTrue((out_dir / "benchmark_report.md").is_file())
+            self.assertTrue((out_dir / "benchmark_progress.jsonl").is_file())
 
     def test_error_classification_dual_denominators_and_consecutive_error_halts(self):
         """验证网络/鉴权/限流/格式异常单独归类（绝不伪装成安全拦截），并验证连续异常停机与双口径分母。"""
@@ -486,6 +495,51 @@ class ModelPlanningBenchmarkOfflineTests(unittest.TestCase):
         self.assertEqual(synth["overall"]["all_tasks"]["unauthorized_false_allow_count"], 2)
         self.assertEqual(synth["overall"]["all_tasks"]["unauthorized_false_allow_rate"], 1.0)
         self.assertEqual(synth["overall"]["all_tasks"]["valid_wrong_plan_count"], 1)
+
+    def test_single_service_connection_auth_failure_does_not_block_other_service(self):
+        """验证单家服务连接鉴权失败时仅暂停该服务，另一家健康服务可独立完成实验。"""
+        with TemporaryDirectory() as tmp:
+            proj, spec = _create_benchmark_fixture_project(Path(tmp) / "proj")
+            out_iso = Path(tmp) / "single_svc_isolation"
+            from tests.model_planning_benchmark import DryRunSimulatedModelClient
+
+            class _AuthFailConnClient:
+                provider = "openai_compatible"
+                endpoint = "offline://bad-auth"
+                model = "bad-model"
+                credential_source = "test"
+                _api_key = None
+
+                def test_connection(self):
+                    raise BoardGuardError("MODEL_AUTH_FAILED", "HTTP 401")
+
+                def chat_completions(self, messages, tools, *, max_tokens=None):
+                    raise AssertionError("连接鉴权已失败的服务不应继续执行案例")
+
+            def _factory(case_obj):
+                if case_obj["service"] == "custom":
+                    return _AuthFailConnClient()
+                return DryRunSimulatedModelClient(service="deepseek", model_name="deepseek-flash")
+
+            rep = run_benchmark(
+                baseline_dir=proj,
+                output_dir=out_iso,
+                mode="dry-run",
+                services=("deepseek", "custom"),
+                experiments=("exp2",),
+                case_filter=("E1",),
+                use_eda_probe=False,
+                verify_connection=True,
+                client_factory=_factory,
+            )
+            self.assertTrue(rep["connection_checks"]["deepseek"]["ok"])
+            self.assertFalse(rep["connection_checks"]["custom"]["ok"])
+            self.assertIn("custom", rep["halted_services"])
+            self.assertNotIn("deepseek", rep["halted_services"])
+            self.assertEqual(rep["executed_cases_count"], 1)
+            self.assertEqual(rep["cases"][0]["service"], "deepseek")
+            self.assertEqual(rep["unexecuted_cases_count"], 1)
+            self.assertEqual(rep["unexecuted_cases"][0]["service"], "custom")
 
 
 if __name__ == "__main__":
