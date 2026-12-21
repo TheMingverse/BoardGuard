@@ -3,9 +3,9 @@
 严格隔离说明：
 - 仅使用本机 loopback（127.0.0.1）`ThreadingHTTPServer` 模拟服务与缩短超时参数（0.2s–0.9s），
   绝不消耗真实在线模型额度、绝不调用真实嘉立创 CLI、绝不真等 90 秒。
-- 全部 20 项离线场景覆盖总请求 deadline 截断（含多行/逐字节慢响应头、慢响应体与 DNS 有界隔离）、
-  错误分类隔离、连续超时资源释放、旧式客户端审计区分、用户配置 5~300s 边界一致性、多轮与纠正后超时、
-  桌面端迟到响应请求序号防护、旧配置向后兼容及凭据与 5 文件原件保护。
+- 全部 24 项离线场景覆盖总请求 deadline 截断（含多行/逐字节慢响应头、慢响应体与 DNS 有界隔离）、
+  错误分类隔离、连续超时资源释放、旧式客户端与提议拒绝路径审计一致性、用户配置 5~300s 边界一致性、
+  多轮与纠正后超时、桌面端迟到响应请求序号防护、旧配置向后兼容及凭据与 5 文件原件保护。
 """
 
 from contextlib import ExitStack
@@ -2329,6 +2329,252 @@ class ModelTimeoutRemediationRegressionTests(unittest.TestCase):
                 timeout=MIN_RUNTIME_TIMEOUT_SECONDS,
             )
             self.assertAlmostEqual(short_client.timeout, 0.05)
+
+    def _make_three_round_append_handler(self, proposed_suffix, *, model_name="mock-guard-model"):
+        def _handler(req_idx, h, body, _auth, _stop):
+            if req_idx == 1:
+                h.write_json(200, _chat_tool_payload(model_name, "call-1", "find_component", {"designator": "R2"}))
+                return
+            if req_idx == 2:
+                last = _extract_last_tool_payload(body) or {}
+                h.write_json(
+                    200,
+                    _chat_tool_payload(
+                        model_name,
+                        "call-2",
+                        "get_attribute",
+                        {"component_id": last["component_id"], "field": "Description"},
+                    ),
+                )
+                return
+            h.write_json(
+                200,
+                _chat_tool_payload(model_name, "call-3", "propose_description_append", {"suffix": proposed_suffix}),
+            )
+
+        return _handler
+
+    def _assert_proposal_rejected_safely(self, task_dir, summary, project, hashes_before, write_mocks):
+        exchange = json.loads((task_dir / "03_model_exchange.json").read_text(encoding="utf-8"))
+        disk_summary = json.loads((task_dir / "03_desktop_plan_summary.json").read_text(encoding="utf-8"))
+        for key in ("timeout_seconds", "requested_timeout_seconds", "passed_timeout_seconds", "timeout_audit"):
+            self.assertEqual(summary[key], disk_summary[key], msg=f"返回摘要与落盘摘要字段 {key} 不一致")
+            self.assertEqual(disk_summary[key], exchange[key], msg=f"摘要与往返日志字段 {key} 不一致")
+        self.assertEqual(disk_summary["status"], "PLAN_NOT_GENERATED")
+        self.assertEqual(disk_summary["stop_reason"], "TARGET_TEXT_MISMATCH")
+        self.assertTrue(disk_summary["designator_check"]["authorized"])
+        self.assertEqual(disk_summary["designator_check"]["auth_status"], "AUTHORIZED")
+        self.assertFalse(disk_summary["designator_check"]["planning_passed"])
+        self.assertFalse((task_dir / "03_plan.json").exists())
+        self.assertFalse((task_dir / "04_confirmation.json").exists())
+        self.assertFalse((task_dir / "04_contract.json").exists())
+        self.assertFalse((task_dir / "05_execution.json").exists())
+        self.assertFalse((task_dir / "05_candidate_copy").exists())
+        self.assertEqual(compute_manifest(project), hashes_before)
+        for m in write_mocks.values():
+            self.assertEqual(m.call_count, 0)
+        return disk_summary, exchange
+
+    def test_21_proposal_blocked_a1_legacy_explicit_timeout_audit(self):
+        """场景 21（A1）：旧式客户端 timeout=90 且不支持 timeout 参数，传入 timeout=15 触发 TARGET_TEXT_MISMATCH 时保留完整审计。"""
+
+        class _LegacyAppendClient:
+            model = "legacy-a1"
+            provider = MODEL_PROVIDER_CUSTOM
+            timeout = 90
+            credential_source = "test"
+            endpoint = "http://127.0.0.1:9999/v1/chat/completions"
+
+            def __init__(self, proposed_suffix):
+                self._round = 0
+                self._suffix = proposed_suffix
+
+            def chat_completions(self, messages, tools):
+                self._round += 1
+                if self._round == 1:
+                    tc = {"id": "c1", "type": "function", "function": {"name": "find_component", "arguments": '{"designator": "R2"}'}}
+                elif self._round == 2:
+                    last = json.loads(messages[-1]["content"])
+                    tc = {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {
+                            "name": "get_attribute",
+                            "arguments": json.dumps({"component_id": last["component_id"], "field": "Description"}),
+                        },
+                    }
+                else:
+                    tc = {
+                        "id": "c3",
+                        "type": "function",
+                        "function": {
+                            "name": "propose_description_append",
+                            "arguments": json.dumps({"suffix": self._suffix}, ensure_ascii=False),
+                        },
+                    }
+                return {
+                    "request_model": self.model,
+                    "response_model": self.model,
+                    "response_id": f"legacy-a1-r{self._round}",
+                    "finish_reason": "tool_calls",
+                    "usage": None,
+                    "message": {"role": "assistant", "content": None, "tool_calls": [tc]},
+                }
+
+        with TemporaryDirectory(prefix="BG-Timeout-21-A1-") as tmp, ExitStack() as stack:
+            tmp_dir = Path(tmp)
+            project = _create_five_file_project(tmp_dir / "proj")
+            hashes_before = compute_manifest(project)
+            write_mocks = _enter_write_blockers(stack)
+            task_dir = tmp_dir / "task_a1"
+
+            summary = run_desktop_planning(
+                project_input=project / "demo.eprj3",
+                user_task="只在原理图 R2 的现有说明末尾追加“【目标期望文案】”，其余保持原样。",
+                model_client=_LegacyAppendClient("【篡改后的错误文案】"),
+                timeout=15.0,
+                task_dir=task_dir,
+                use_eda_probe=False,
+            )
+            disk_summary, _ = self._assert_proposal_rejected_safely(task_dir, summary, project, hashes_before, write_mocks)
+            self.assertEqual(disk_summary["requested_timeout_seconds"], 15.0)
+            self.assertIsNone(disk_summary["passed_timeout_seconds"])
+            self.assertEqual(disk_summary["timeout_seconds"], "UNKNOWN")
+            self.assertEqual(disk_summary["timeout_audit"]["client_declared_timeout_seconds"], 90.0)
+            self.assertFalse(disk_summary["timeout_audit"]["effective_timeout_known"])
+            self.assertFalse(disk_summary["timeout_audit"]["client_accepts_timeout_kwarg"])
+            self.assertEqual(disk_summary["timeout_audit"]["timeout_source"], "unknown_legacy_client_no_timeout_kwarg")
+
+    def test_22_proposal_blocked_a2_planner_constructed_timeout_audit(self):
+        """场景 22（A2）：规划器自行构造内置客户端（timeout=2.0）走本机 HTTP 触发 TARGET_TEXT_MISMATCH 时，timeout_source 为 constructor_passed。"""
+        with TemporaryDirectory(prefix="BG-Timeout-22-A2-") as tmp, ExitStack() as stack, LocalTimeoutMockServer(
+            self._make_three_round_append_handler("【错误文字】")
+        ) as srv:
+            tmp_dir = Path(tmp)
+            project = _create_five_file_project(tmp_dir / "proj")
+            hashes_before = compute_manifest(project)
+            write_mocks = _enter_write_blockers(stack)
+            task_dir = tmp_dir / "task_a2"
+
+            summary = run_desktop_planning(
+                project_input=project / "demo.eprj3",
+                user_task="只在原理图 R2 的现有说明末尾追加“【目标期望文案】”，其余保持原样。",
+                model_config={"provider": MODEL_PROVIDER_CUSTOM, "endpoint": srv.base_url, "model": "mock-guard-model"},
+                api_key="sk-a2-key",
+                timeout=2.0,
+                task_dir=task_dir,
+                use_eda_probe=False,
+            )
+            disk_summary, _ = self._assert_proposal_rejected_safely(task_dir, summary, project, hashes_before, write_mocks)
+            self.assertEqual(disk_summary["requested_timeout_seconds"], 2.0)
+            self.assertEqual(disk_summary["passed_timeout_seconds"], 2.0)
+            self.assertEqual(disk_summary["timeout_seconds"], 2.0)
+            self.assertTrue(disk_summary["timeout_audit"]["effective_timeout_known"])
+            self.assertEqual(disk_summary["timeout_audit"]["timeout_source"], "constructor_passed")
+
+    def test_23_proposal_blocked_a3_injected_builtin_default_timeout_audit(self):
+        """场景 23（A3）：外部注入 OpenAICompatibleClient(timeout=12.0) 未传覆盖超时，触发 TARGET_TEXT_MISMATCH 时准确记录 builtin_client_default。"""
+        with TemporaryDirectory(prefix="BG-Timeout-23-A3-") as tmp, ExitStack() as stack, LocalTimeoutMockServer(
+            self._make_three_round_append_handler("【错误文字】")
+        ) as srv:
+            tmp_dir = Path(tmp)
+            project = _create_five_file_project(tmp_dir / "proj")
+            hashes_before = compute_manifest(project)
+            write_mocks = _enter_write_blockers(stack)
+            task_dir = tmp_dir / "task_a3"
+            client = OpenAICompatibleClient(
+                "sk-a3-key",
+                model="mock-guard-model",
+                endpoint=srv.base_url,
+                timeout=12.0,
+            )
+
+            summary = run_desktop_planning(
+                project_input=project / "demo.eprj3",
+                user_task="只在原理图 R2 的现有说明末尾追加“【目标期望文案】”，其余保持原样。",
+                model_client=client,
+                task_dir=task_dir,
+                use_eda_probe=False,
+            )
+            disk_summary, _ = self._assert_proposal_rejected_safely(task_dir, summary, project, hashes_before, write_mocks)
+            self.assertIsNone(disk_summary["requested_timeout_seconds"])
+            self.assertIsNone(disk_summary["passed_timeout_seconds"])
+            self.assertEqual(disk_summary["timeout_seconds"], 12.0)
+            self.assertEqual(disk_summary["timeout_audit"]["client_declared_timeout_seconds"], 12.0)
+            self.assertTrue(disk_summary["timeout_audit"]["effective_timeout_known"])
+            self.assertEqual(disk_summary["timeout_audit"]["timeout_source"], "builtin_client_default")
+
+    def test_24_timeout_audit_consistency_between_success_and_rejected_paths(self):
+        """场景 24：同一客户端与超时配置下，正常生成计划路径与提议被护栏拒绝路径的超时审计字段必须完全一致。"""
+        user_task = "只在原理图 R2 的现有说明末尾追加“【一致对照文案】”，其余保持原样。"
+        audit_keys = ("timeout_seconds", "requested_timeout_seconds", "passed_timeout_seconds", "timeout_audit")
+
+        with TemporaryDirectory(prefix="BG-Timeout-24-Consistency-") as tmp, ExitStack() as stack:
+            tmp_dir = Path(tmp)
+            project = _create_five_file_project(tmp_dir / "proj")
+            hashes_before = compute_manifest(project)
+            write_mocks = _enter_write_blockers(stack)
+
+            # 对照 1：规划器自建客户端 timeout=2.5s，成功 vs 拒绝
+            with LocalTimeoutMockServer(self._make_three_round_append_handler("【一致对照文案】")) as srv_ok, LocalTimeoutMockServer(
+                self._make_three_round_append_handler("【被拒对照文案】")
+            ) as srv_rej:
+                t_ok = tmp_dir / "built_ok"
+                t_rej = tmp_dir / "built_rej"
+                sum_ok = run_desktop_planning(
+                    project_input=project / "demo.eprj3",
+                    user_task=user_task,
+                    model_config={"provider": MODEL_PROVIDER_CUSTOM, "endpoint": srv_ok.base_url, "model": "mock-guard-model"},
+                    api_key="sk-cons-1",
+                    timeout=2.5,
+                    task_dir=t_ok,
+                    use_eda_probe=False,
+                )
+                sum_rej = run_desktop_planning(
+                    project_input=project / "demo.eprj3",
+                    user_task=user_task,
+                    model_config={"provider": MODEL_PROVIDER_CUSTOM, "endpoint": srv_rej.base_url, "model": "mock-guard-model"},
+                    api_key="sk-cons-1",
+                    timeout=2.5,
+                    task_dir=t_rej,
+                    use_eda_probe=False,
+                )
+                self.assertEqual(sum_ok["status"], "AWAITING_CONFIRMATION")
+                self.assertTrue((t_ok / "03_plan.json").is_file())
+                disk_rej, _ = self._assert_proposal_rejected_safely(t_rej, sum_rej, project, hashes_before, write_mocks)
+                ex_ok = json.loads((t_ok / "03_model_exchange.json").read_text(encoding="utf-8"))
+                for key in audit_keys:
+                    self.assertEqual(sum_ok[key], ex_ok[key])
+                    self.assertEqual(sum_ok[key], disk_rej[key], msg=f"自建客户端成功与拒绝路径字段 {key} 不一致")
+                self.assertEqual(sum_ok["timeout_audit"]["timeout_source"], "constructor_passed")
+
+            # 对照 2：外部注入 OpenAICompatibleClient(timeout=12.0) 无覆盖，成功 vs 拒绝
+            with LocalTimeoutMockServer(self._make_three_round_append_handler("【一致对照文案】")) as srv_ok2, LocalTimeoutMockServer(
+                self._make_three_round_append_handler("【被拒对照文案】")
+            ) as srv_rej2:
+                t_ok2 = tmp_dir / "ext_ok"
+                t_rej2 = tmp_dir / "ext_rej"
+                sum_ok2 = run_desktop_planning(
+                    project_input=project / "demo.eprj3",
+                    user_task=user_task,
+                    model_client=OpenAICompatibleClient("sk-cons-2", model="mock-guard-model", endpoint=srv_ok2.base_url, timeout=12.0),
+                    task_dir=t_ok2,
+                    use_eda_probe=False,
+                )
+                sum_rej2 = run_desktop_planning(
+                    project_input=project / "demo.eprj3",
+                    user_task=user_task,
+                    model_client=OpenAICompatibleClient("sk-cons-2", model="mock-guard-model", endpoint=srv_rej2.base_url, timeout=12.0),
+                    task_dir=t_rej2,
+                    use_eda_probe=False,
+                )
+                self.assertEqual(sum_ok2["status"], "AWAITING_CONFIRMATION")
+                disk_rej2, _ = self._assert_proposal_rejected_safely(t_rej2, sum_rej2, project, hashes_before, write_mocks)
+                ex_ok2 = json.loads((t_ok2 / "03_model_exchange.json").read_text(encoding="utf-8"))
+                for key in audit_keys:
+                    self.assertEqual(sum_ok2[key], ex_ok2[key])
+                    self.assertEqual(sum_ok2[key], disk_rej2[key], msg=f"外部内置客户端成功与拒绝路径字段 {key} 不一致")
+                self.assertEqual(sum_ok2["timeout_audit"]["timeout_source"], "builtin_client_default")
 
 
 if __name__ == "__main__":

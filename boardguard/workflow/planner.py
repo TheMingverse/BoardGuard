@@ -1221,6 +1221,7 @@ def run_desktop_planning(
                             planning_correction=correction_state,
                             max_rounds=max_rounds,
                             timeout_seconds=planning_timeout,
+                            timeout_audit=timeout_audit,
                         )
 
                 if is_append_tool:
