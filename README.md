@@ -1,8 +1,10 @@
 # BoardGuard
 
-BoardGuard 是面向嘉立创 EDA 已有工程的 AI 改版与自动验收工作台。AI 根据你的要求提出计划和验收条件，你确认后，BoardGuard 调用嘉立创修改工程副本，再重开核对目标是否达成、改动是否越界。
+**BoardGuard · 嘉立创 EDA 智能硬件工程助手与自动验收工作台**
 
-当前 Windows 桌面版支持单板单页 `.eprj3` 工程的器件说明改版与已有改版审查。产品后续按实际验收逐步扩展到换料、局部原理图调整、PCB 同步和指定网络布线。 [Windows 安装说明](packaging/windows/README.md)
+面向嘉立创 EDA 已有工程，围绕读懂电路、受控改版、独立审查和编辑器协作四个场景开发。用户可以让 AI 规划改版，也可以交给 BoardGuard 审查人工或其他 Agent 生成的工程。用户确认后，BoardGuard 在副本上执行允许的操作，重开工程独立核对目标和越权变化。
+
+当前 Windows 桌面版支持单板单页 `.eprj3` 工程的器件说明改版与已有改版审查。产品后续按实际验收逐步扩展到选中器件问答、报告定位、换料、局部原理图调整、PCB 同步和指定网络布线。 [Windows 安装说明](packaging/windows/README.md)
 
 参赛话题 `#嘉立创EDA AI生态热身赛`
 
