@@ -3,10 +3,17 @@
 import os
 
 from boardguard.adapters.openai_compatible import (
+    DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS,
+    DEFAULT_PLANNING_TIMEOUT_SECONDS,
     DEFAULT_TIMEOUT_SECONDS,
+    MAX_TIMEOUT_SECONDS,
+    MIN_RUNTIME_TIMEOUT_SECONDS,
+    MIN_TIMEOUT_SECONDS,
     MODEL_PROVIDER_DEEPSEEK,
     OpenAICompatibleClient,
+    SHORT_TIMEOUT_BASELINE_SECONDS,
     no_redirect_urlopen,
+    validate_timeout_seconds,
 )
 from boardguard.core.errors import BoardGuardError
 
@@ -50,7 +57,8 @@ class DeepSeekClient(OpenAICompatibleClient):
         *,
         model=DEEPSEEK_MODEL,
         endpoint=DEEPSEEK_API_URL,
-        timeout=DEFAULT_TIMEOUT_SECONDS,
+        timeout=DEFAULT_PLANNING_TIMEOUT_SECONDS,
+        connection_timeout=None,
         credential_source="window_input",
     ):
         super().__init__(
@@ -58,7 +66,8 @@ class DeepSeekClient(OpenAICompatibleClient):
             model=model,
             endpoint=endpoint,
             timeout=timeout,
+            connection_timeout=connection_timeout,
             credential_source=credential_source,
             extra_body={"thinking": {"type": "disabled"}},
-            urlopen_fn=lambda req, timeout=DEFAULT_TIMEOUT_SECONDS: urlopen(req, timeout=timeout),
+            urlopen_fn=lambda req, timeout=DEFAULT_PLANNING_TIMEOUT_SECONDS: urlopen(req, timeout=timeout),
         )

@@ -10,11 +10,17 @@ import os
 from pathlib import Path
 
 from boardguard.adapters.openai_compatible import (
+    DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS,
+    DEFAULT_PLANNING_TIMEOUT_SECONDS,
+    MAX_TIMEOUT_SECONDS,
+    MIN_TIMEOUT_SECONDS,
     MODEL_PROVIDER_CUSTOM,
     MODEL_PROVIDER_DEEPSEEK,
     VALID_MODEL_PROVIDERS,
     normalize_openai_endpoint,
+    validate_timeout_seconds,
 )
+from boardguard.core.errors import BoardGuardError
 
 DEEPSEEK_CREDENTIAL_TARGET = "BoardGuard/DeepSeek"
 CUSTOM_CREDENTIAL_PREFIX = "BoardGuard/OpenAICompat"
@@ -40,10 +46,38 @@ def default_model_settings():
         "provider": MODEL_PROVIDER_DEEPSEEK,
         "custom_endpoint": "",
         "custom_model": "",
+        "planning_timeout_seconds": DEFAULT_PLANNING_TIMEOUT_SECONDS,
+        "connection_test_timeout_seconds": DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS,
     }
 
 
-def _sanitize_settings(raw):
+def _resolve_timeout_setting(raw, key, *, default_value, field_label, strict):
+    if key not in raw:
+        return default_value
+    val = raw.get(key)
+    if strict:
+        return validate_timeout_seconds(
+            val,
+            default=None,
+            min_seconds=MIN_TIMEOUT_SECONDS,
+            max_seconds=MAX_TIMEOUT_SECONDS,
+            field_label=field_label,
+        )
+    if val is None:
+        return default_value
+    try:
+        return validate_timeout_seconds(
+            val,
+            default=None,
+            min_seconds=MIN_TIMEOUT_SECONDS,
+            max_seconds=MAX_TIMEOUT_SECONDS,
+            field_label=field_label,
+        )
+    except BoardGuardError:
+        return default_value
+
+
+def _sanitize_settings(raw, *, strict_timeouts=False):
     base = default_model_settings()
     if not isinstance(raw, dict):
         return base
@@ -56,6 +90,20 @@ def _sanitize_settings(raw):
     model = raw.get("custom_model")
     if isinstance(model, str):
         base["custom_model"] = model.strip()
+    base["planning_timeout_seconds"] = _resolve_timeout_setting(
+        raw,
+        "planning_timeout_seconds",
+        default_value=DEFAULT_PLANNING_TIMEOUT_SECONDS,
+        field_label="模型规划请求超时",
+        strict=strict_timeouts,
+    )
+    base["connection_test_timeout_seconds"] = _resolve_timeout_setting(
+        raw,
+        "connection_test_timeout_seconds",
+        default_value=DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS,
+        field_label="模型连接测试超时",
+        strict=strict_timeouts,
+    )
     return base
 
 
@@ -72,7 +120,7 @@ class ModelSettingsStore:
         return _sanitize_settings(data)
 
     def save(self, settings):
-        cleaned = _sanitize_settings(settings)
+        cleaned = _sanitize_settings(settings, strict_timeouts=True)
         if cleaned["custom_endpoint"]:
             # 写入前强制核验自定义服务地址，禁止将含查询参数、账号密码或格式错误的地址落盘。
             normalize_openai_endpoint(cleaned["custom_endpoint"])
@@ -86,13 +134,13 @@ class InMemoryModelSettingsStore:
     """仅用于离线测试隔离的内存设置存储，不读写本机用户目录。"""
 
     def __init__(self, initial=None):
-        self._data = _sanitize_settings(initial)
+        self._data = _sanitize_settings(initial, strict_timeouts=False)
 
     def load(self):
         return dict(self._data)
 
     def save(self, settings):
-        cleaned = _sanitize_settings(settings)
+        cleaned = _sanitize_settings(settings, strict_timeouts=True)
         if cleaned["custom_endpoint"]:
             normalize_openai_endpoint(cleaned["custom_endpoint"])
         self._data = cleaned

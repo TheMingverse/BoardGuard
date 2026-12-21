@@ -1,7 +1,9 @@
 """B 阶段桌面端多轮工具调用计划编排器（仅查询与提议计划，不执行确认与写入）。"""
 
 from datetime import datetime, timezone
+import inspect
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -12,6 +14,9 @@ from boardguard.adapters.deepseek import (
     resolve_deepseek_api_key,
 )
 from boardguard.adapters.openai_compatible import (
+    DEFAULT_PLANNING_TIMEOUT_SECONDS,
+    MAX_TIMEOUT_SECONDS,
+    MIN_RUNTIME_TIMEOUT_SECONDS,
     MODEL_PROVIDER_CUSTOM,
     MODEL_PROVIDER_DEEPSEEK,
     OpenAICompatibleClient,
@@ -20,6 +25,7 @@ from boardguard.adapters.openai_compatible import (
     normalize_openai_endpoint,
     resolve_custom_api_key,
     sanitize_secret,
+    validate_timeout_seconds,
 )
 from boardguard.core.contract import (
     EDIT_MODE_APPEND,
@@ -320,6 +326,35 @@ def _finalize_designator_check(record, *, status, stop_reason, plan_generated):
     return finalized
 
 
+def _accepts_kwarg(fn, name):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _extract_client_timeout_seconds(client, default=DEFAULT_PLANNING_TIMEOUT_SECONDS):
+    raw = getattr(client, "timeout", None)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return float(default)
+    try:
+        parsed = float(raw)
+    except OverflowError:
+        return float(default)
+    if not math.isfinite(parsed) or parsed <= 0:
+        return float(default)
+    return parsed
+
+
 def _persist_exchange_and_summary(
     *,
     task_root,
@@ -339,6 +374,7 @@ def _persist_exchange_and_summary(
     planning_correction=None,
     error=None,
     max_rounds=MAX_MODEL_ROUNDS,
+    timeout_seconds=None,
 ):
     original_hashes_after = compute_manifest(project_dir)
     original_preserved = original_hashes_after == original_hashes_before
@@ -378,6 +414,12 @@ def _persist_exchange_and_summary(
         plan_generated=plan_generated_flag,
     )
 
+    resolved_timeout_seconds = (
+        float(timeout_seconds)
+        if timeout_seconds is not None
+        else _extract_client_timeout_seconds(client)
+    )
+
     exchange = {
         "recorded_at": _utc_now(),
         "provider": getattr(client, "provider", "deepseek"),
@@ -387,6 +429,7 @@ def _persist_exchange_and_summary(
         "credential_source": getattr(client, "credential_source", "unspecified"),
         "edit_mode": edit_mode,
         "max_rounds": max_rounds,
+        "timeout_seconds": resolved_timeout_seconds,
         "outcome": status,
         "stop_reason": stop_reason,
         "stop_summary": stop_summary,
@@ -416,6 +459,7 @@ def _persist_exchange_and_summary(
         "request_model": exchange["request_model"],
         "response_models": response_models,
         "credential_source": exchange["credential_source"],
+        "timeout_seconds": exchange["timeout_seconds"],
         "round_count": len(rounds),
         "original_hashes_before": original_hashes_before,
         "original_hashes_after": original_hashes_after,
@@ -449,6 +493,7 @@ def run_desktop_planning(
     use_eda_probe=True,
     max_rounds=MAX_MODEL_ROUNDS,
     max_corrections=MAX_PLANNING_CORRECTIONS,
+    timeout=None,
     on_progress=None,
 ):
     """运行桌面端 B 第一步编排：本地初始化任务 + 模型多轮工具查询 + 本地生成待确认计划。
@@ -473,10 +518,36 @@ def run_desktop_planning(
             exit_code=2,
         )
 
+    cfg = model_config if isinstance(model_config, dict) else {}
+    explicit_timeout = None
+    if timeout is not None:
+        explicit_timeout = validate_timeout_seconds(
+            timeout,
+            min_seconds=MIN_RUNTIME_TIMEOUT_SECONDS,
+            max_seconds=MAX_TIMEOUT_SECONDS,
+            field_label="模型规划请求超时",
+        )
+    elif "planning_timeout_seconds" in cfg and cfg["planning_timeout_seconds"] is not None:
+        explicit_timeout = validate_timeout_seconds(
+            cfg["planning_timeout_seconds"],
+            min_seconds=MIN_RUNTIME_TIMEOUT_SECONDS,
+            max_seconds=MAX_TIMEOUT_SECONDS,
+            field_label="模型规划请求超时",
+        )
+    elif "timeout" in cfg and cfg["timeout"] is not None:
+        explicit_timeout = validate_timeout_seconds(
+            cfg["timeout"],
+            min_seconds=MIN_RUNTIME_TIMEOUT_SECONDS,
+            max_seconds=MAX_TIMEOUT_SECONDS,
+            field_label="模型规划请求超时",
+        )
+
     project_dir = resolve_project_directory(project_input)
 
     if model_client is None:
-        cfg = model_config if isinstance(model_config, dict) else {}
+        planning_timeout = (
+            explicit_timeout if explicit_timeout is not None else DEFAULT_PLANNING_TIMEOUT_SECONDS
+        )
         provider = normalize_model_provider(cfg.get("provider", MODEL_PROVIDER_DEEPSEEK))
         if provider == MODEL_PROVIDER_CUSTOM:
             endpoint = normalize_openai_endpoint(cfg.get("endpoint", ""))
@@ -488,6 +559,7 @@ def run_desktop_planning(
                 resolved_key,
                 model=model_name.strip(),
                 endpoint=endpoint,
+                timeout=planning_timeout,
                 credential_source=cred_source,
             )
         else:
@@ -496,10 +568,16 @@ def run_desktop_planning(
                 resolved_key,
                 model=DEEPSEEK_MODEL,
                 endpoint=DEEPSEEK_API_URL,
+                timeout=planning_timeout,
                 credential_source=cred_source,
             )
     else:
         client = model_client
+        planning_timeout = (
+            explicit_timeout
+            if explicit_timeout is not None
+            else _extract_client_timeout_seconds(client)
+        )
 
     if task_dir is None:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -582,9 +660,21 @@ def run_desktop_planning(
 
     try:
         client_secret = getattr(client, "_api_key", None)
+        pass_explicit_timeout = (
+            model_client is not None
+            and explicit_timeout is not None
+            and _accepts_kwarg(client.chat_completions, "timeout")
+        )
         for round_index in range(1, max_rounds + 1):
             _notify(on_progress, "connecting_model", f"连接模型（第 {round_index}/{max_rounds} 轮）...")
-            response = client.chat_completions(messages=messages, tools=active_tools)
+            if pass_explicit_timeout:
+                response = client.chat_completions(
+                    messages=messages,
+                    tools=active_tools,
+                    timeout=explicit_timeout,
+                )
+            else:
+                response = client.chat_completions(messages=messages, tools=active_tools)
             if client_secret:
                 _raise_if_credential_echoed(
                     client_secret,
@@ -750,6 +840,7 @@ def run_desktop_planning(
                     clarification=clarification,
                     planning_correction=correction_state,
                     max_rounds=max_rounds,
+                    timeout_seconds=planning_timeout,
                 )
 
             # 每轮只允许一个合法的工具调用。
@@ -1031,6 +1122,7 @@ def run_desktop_planning(
                             clarification=stop_summary,
                             planning_correction=correction_state,
                             max_rounds=max_rounds,
+                            timeout_seconds=planning_timeout,
                         )
 
                 if is_append_tool:
@@ -1092,6 +1184,7 @@ def run_desktop_planning(
                     plan=plan,
                     planning_correction=correction_state,
                     max_rounds=max_rounds,
+                    timeout_seconds=planning_timeout,
                 )
 
         correction_state["reached_max_rounds"] = True
@@ -1150,6 +1243,7 @@ def run_desktop_planning(
             planning_correction=correction_state,
             error=safe_exc.to_dict(),
             max_rounds=max_rounds,
+            timeout_seconds=planning_timeout,
         )
         raise BoardGuardError(
             safe_exc.code,

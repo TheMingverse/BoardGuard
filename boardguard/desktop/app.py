@@ -9,6 +9,7 @@ import copy
 import ctypes
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -34,13 +35,19 @@ from boardguard.adapters.model_settings import (
     default_model_settings,
 )
 from boardguard.adapters.openai_compatible import (
+    DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS,
+    DEFAULT_PLANNING_TIMEOUT_SECONDS,
+    MAX_TIMEOUT_SECONDS,
+    MIN_RUNTIME_TIMEOUT_SECONDS,
     MODEL_PROVIDER_CUSTOM,
     MODEL_PROVIDER_DEEPSEEK,
     MODEL_PROVIDER_LABELS,
     OpenAICompatibleClient,
+    _format_timeout_seconds,
     list_openai_models,
     normalize_openai_endpoint,
     resolve_custom_api_key,
+    validate_timeout_seconds,
 )
 from boardguard.adapters.windows_credentials import WindowsCredentialStore
 from boardguard.core.contract import (
@@ -199,7 +206,12 @@ class BoardGuardDesktopApp:
         except (OSError, ValueError, json.JSONDecodeError):
             loaded_settings = default_model_settings()
             self._model_feedback = "本地模型设置无法读取，已恢复默认 DeepSeek。"
-        self._persisted_settings = dict(loaded_settings)
+        if not isinstance(loaded_settings, dict):
+            loaded_settings = default_model_settings()
+        merged_settings = default_model_settings()
+        merged_settings.update(loaded_settings)
+        self._persisted_settings = dict(merged_settings)
+        loaded_settings = self._persisted_settings
 
         displayed_custom_endpoint = loaded_settings["custom_endpoint"]
         if displayed_custom_endpoint:
@@ -213,6 +225,16 @@ class BoardGuardDesktopApp:
         self._events = queue.Queue()
         self._running = False
         self._poll_job = None
+        self._plan_request_seq = 0
+        self._active_plan_seq = 0
+        self._completed_plan_seqs = set()
+        self._conn_test_seq = 0
+        self._active_conn_test_seq = 0
+        self._completed_conn_test_seqs = set()
+        self._model_fetch_seq = 0
+        self._active_model_fetch_seq = 0
+        self._completed_model_fetch_seqs = set()
+        self._ignored_stale_events = 0
         self._current_task_dir = ""
         self._pending_plan = None
         self._active_request_signature = None
@@ -1002,12 +1024,38 @@ class BoardGuardDesktopApp:
             if report_error:
                 self._model_feedback = "无法读取已保存的密钥，请重新输入。"
 
+    def _get_planning_timeout_seconds(self):
+        raw = self._persisted_settings.get("planning_timeout_seconds", DEFAULT_PLANNING_TIMEOUT_SECONDS)
+        try:
+            return validate_timeout_seconds(
+                raw,
+                min_seconds=MIN_RUNTIME_TIMEOUT_SECONDS,
+                max_seconds=MAX_TIMEOUT_SECONDS,
+                field_label="模型规划请求超时",
+            )
+        except BoardGuardError:
+            return DEFAULT_PLANNING_TIMEOUT_SECONDS
+
+    def _get_connection_test_timeout_seconds(self):
+        raw = self._persisted_settings.get("connection_test_timeout_seconds", DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS)
+        try:
+            return validate_timeout_seconds(
+                raw,
+                min_seconds=MIN_RUNTIME_TIMEOUT_SECONDS,
+                max_seconds=MAX_TIMEOUT_SECONDS,
+                field_label="模型连接测试超时",
+            )
+        except BoardGuardError:
+            return DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS
+
     def _current_model_settings_snapshot(self):
         return {
             "settings_version": 1,
             "provider": self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK,
             "custom_endpoint": self.custom_endpoint_var.get().strip(),
             "custom_model": self.custom_model_var.get().strip(),
+            "planning_timeout_seconds": self._get_planning_timeout_seconds(),
+            "connection_test_timeout_seconds": self._get_connection_test_timeout_seconds(),
         }
 
     def _sync_model_controls(self):
@@ -1149,6 +1197,8 @@ class BoardGuardDesktopApp:
                 "provider": MODEL_PROVIDER_CUSTOM,
                 "custom_endpoint": profile["raw_endpoint"],
                 "custom_model": profile["model_name"],
+                "planning_timeout_seconds": self._get_planning_timeout_seconds(),
+                "connection_test_timeout_seconds": self._get_connection_test_timeout_seconds(),
             }
             try:
                 self._persisted_settings = self._settings_store.save(new_settings)
@@ -1195,6 +1245,8 @@ class BoardGuardDesktopApp:
             "provider": MODEL_PROVIDER_DEEPSEEK,
             "custom_endpoint": preserved_custom_endpoint,
             "custom_model": self._persisted_settings.get("custom_model", ""),
+            "planning_timeout_seconds": self._get_planning_timeout_seconds(),
+            "connection_test_timeout_seconds": self._get_connection_test_timeout_seconds(),
         }
         try:
             self._persisted_settings = self._settings_store.save(new_settings)
@@ -1248,20 +1300,33 @@ class BoardGuardDesktopApp:
             self._sync_model_controls()
             return False
 
+        self._model_fetch_seq += 1
+        fetch_seq = self._model_fetch_seq
+        self._active_model_fetch_seq = fetch_seq
+        connection_timeout = self._get_connection_test_timeout_seconds()
         self._fetching_models = True
         self._model_feedback = "正在获取模型…"
         self._sync_model_controls()
         threading.Thread(
             target=self._run_model_discovery,
-            args=(profile["normalized_endpoint"], profile["resolved_key"]),
+            args=(profile["normalized_endpoint"], profile["resolved_key"], fetch_seq, connection_timeout),
             daemon=True,
         ).start()
         return True
 
-    def _run_model_discovery(self, endpoint, key):
+    def _run_model_discovery(
+        self,
+        endpoint,
+        key,
+        request_seq=None,
+        connection_timeout=DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS,
+    ):
         models = []
         try:
-            models = list_openai_models(endpoint, key)
+            if connection_timeout != DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS:
+                models = list_openai_models(endpoint, key, timeout=connection_timeout)
+            else:
+                models = list_openai_models(endpoint, key)
         except BoardGuardError as exc:
             if exc.details.get("http_status") in (404, 405, 501):
                 message = "当前服务未提供模型列表，请手动输入模型名称。"
@@ -1273,7 +1338,10 @@ class BoardGuardDesktopApp:
             message = "获取模型未完成，请重试或手动输入模型名称。"
         else:
             message = f"已获取 {len(models)} 个模型，请从下拉列表选择。" if models else "服务返回空模型列表，可手动输入。"
-        self._events.put(("model_discovery_done", endpoint, models, message))
+        if request_seq is None:
+            self._events.put(("model_discovery_done", endpoint, models, message))
+        else:
+            self._events.put(("model_discovery_done", endpoint, models, message, request_seq))
 
     def start_connection_test(self):
         if self._running or self._connection_testing or self._fetching_models:
@@ -1291,6 +1359,10 @@ class BoardGuardDesktopApp:
             self._sync_model_controls()
             return False
 
+        self._conn_test_seq += 1
+        conn_seq = self._conn_test_seq
+        self._active_conn_test_seq = conn_seq
+        connection_timeout = self._get_connection_test_timeout_seconds()
         self._connection_testing = True
         self._model_feedback = "正在测试连接…"
         self._sync_model_controls()
@@ -1301,30 +1373,62 @@ class BoardGuardDesktopApp:
                 profile["resolved_key"],
                 profile["normalized_endpoint"] if profile["provider"] == MODEL_PROVIDER_CUSTOM else None,
                 profile["model_name"],
+                conn_seq,
+                connection_timeout,
             ),
             daemon=True,
         ).start()
         return True
 
-    def _run_connection_test(self, provider, key, endpoint, model_name):
+    def _run_connection_test(
+        self,
+        provider,
+        key,
+        endpoint,
+        model_name,
+        request_seq=None,
+        connection_timeout=DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS,
+    ):
         try:
             if provider == MODEL_PROVIDER_CUSTOM:
-                OpenAICompatibleClient(key, model=model_name, endpoint=endpoint).test_connection()
+                if connection_timeout != DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS:
+                    OpenAICompatibleClient(
+                        key,
+                        model=model_name,
+                        endpoint=endpoint,
+                        connection_timeout=connection_timeout,
+                    ).test_connection()
+                else:
+                    OpenAICompatibleClient(key, model=model_name, endpoint=endpoint).test_connection()
             else:
-                DeepSeekClient(key).test_connection()
+                if connection_timeout != DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS:
+                    DeepSeekClient(key, connection_timeout=connection_timeout).test_connection()
+                else:
+                    DeepSeekClient(key).test_connection()
         except BoardGuardError as exc:
-            message = {
-                "MODEL_AUTH_FAILED": "密钥验证失败，请重新输入或更换密钥。",
-                "MODEL_REDIRECT_BLOCKED": "服务返回了重定向，已停止请求，请核对服务地址是否正确。",
-                "MODEL_RESPONSE_CONTAINS_CREDENTIAL": "检测到服务响应回显了当前密钥，出于安全保护已拦截，请核对服务地址与服务行为。",
-                "MODEL_RATE_LIMITED": "请求太频繁，请稍后重试。",
-                "MODEL_TIMEOUT": "连接超时，请检查网络或服务地址后重试。",
-                "MODEL_PROBE_TRUNCATED": exc.message,
-                "MODEL_NETWORK_ERROR": "无法连接，请检查网络或服务地址后重试。",
-                "MODEL_SERVICE_ERROR": "模型服务暂不可用，请稍后重试。",
-                "MODEL_RESPONSE_INVALID": "模型返回格式异常，请核对接口是否兼容 OpenAI Chat Completions。",
-                "MODEL_HTTP_ERROR": "接口返回错误，请核对服务地址、模型名称或服务状态。",
-            }.get(exc.code, "测试未通过，请检查模型服务配置或稍后重试。")
+            if exc.code == "MODEL_TIMEOUT":
+                raw_timeout = exc.details.get("timeout_seconds", connection_timeout)
+                timeout_val = connection_timeout
+                if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
+                    try:
+                        parsed_timeout = float(raw_timeout)
+                    except OverflowError:
+                        parsed_timeout = None
+                    if parsed_timeout is not None and math.isfinite(parsed_timeout) and parsed_timeout > 0:
+                        timeout_val = parsed_timeout
+                message = f"连接超时（超过 {_format_timeout_seconds(timeout_val)} 秒），请检查网络或服务地址后重试。"
+            else:
+                message = {
+                    "MODEL_AUTH_FAILED": "密钥验证失败，请重新输入或更换密钥。",
+                    "MODEL_REDIRECT_BLOCKED": "服务返回了重定向，已停止请求，请核对服务地址是否正确。",
+                    "MODEL_RESPONSE_CONTAINS_CREDENTIAL": "检测到服务响应回显了当前密钥，出于安全保护已拦截，请核对服务地址与服务行为。",
+                    "MODEL_RATE_LIMITED": "请求太频繁，请稍后重试。",
+                    "MODEL_PROBE_TRUNCATED": exc.message,
+                    "MODEL_NETWORK_ERROR": "无法连接，请检查网络或服务地址后重试。",
+                    "MODEL_SERVICE_ERROR": "模型服务暂不可用，请稍后重试。",
+                    "MODEL_RESPONSE_INVALID": "模型返回格式异常，请核对接口是否兼容 OpenAI Chat Completions。",
+                    "MODEL_HTTP_ERROR": "接口返回错误，请核对服务地址、模型名称或服务状态。",
+                }.get(exc.code, "测试未通过，请检查模型服务配置或稍后重试。")
         except Exception:
             message = "测试未完成，请重试。"
         else:
@@ -1332,7 +1436,10 @@ class BoardGuardDesktopApp:
                 message = f"连接成功，{model_name} 已返回测试消息。"
             else:
                 message = "连接成功，DeepSeek 已返回测试消息。"
-        self._events.put(("connection_test_done", message))
+        if request_seq is None:
+            self._events.put(("connection_test_done", message))
+        else:
+            self._events.put(("connection_test_done", message, request_seq))
 
     def _set_controls_busy(self, busy):
         self._running = busy
@@ -1376,6 +1483,7 @@ class BoardGuardDesktopApp:
             self._clear_plan_view(status_text="未生成计划")
             return False
 
+        planning_timeout = self._get_planning_timeout_seconds()
         if provider == MODEL_PROVIDER_CUSTOM:
             try:
                 profile = self._resolve_model_profile_for_action(require_key=True, require_model=True)
@@ -1391,6 +1499,7 @@ class BoardGuardDesktopApp:
                 "provider": MODEL_PROVIDER_CUSTOM,
                 "endpoint": profile["normalized_endpoint"],
                 "model": profile["model_name"],
+                "planning_timeout_seconds": planning_timeout,
             }
         else:
             profile = self._resolve_model_profile_for_action(require_key=False, require_model=False)
@@ -1398,23 +1507,39 @@ class BoardGuardDesktopApp:
             saved_key_for_run = profile["saved_key"]
             model_config = {
                 "provider": MODEL_PROVIDER_DEEPSEEK,
+                "planning_timeout_seconds": planning_timeout,
             }
 
+        self._plan_request_seq += 1
+        plan_seq = self._plan_request_seq
+        self._active_plan_seq = plan_seq
         self._active_request_signature = (project_input, user_task, edit_mode)
         self._set_controls_busy(True)
         self._set_stage("initializing", "正在初始化任务并核对工程...")
 
         worker = threading.Thread(
             target=self._run_planning_worker,
-            args=(project_input, user_task, edit_mode, model_config, ui_api_key, saved_key_for_run),
+            args=(project_input, user_task, edit_mode, model_config, ui_api_key, saved_key_for_run, plan_seq),
             daemon=True,
         )
         worker.start()
         return True
 
-    def _run_planning_worker(self, project_input, user_task, edit_mode, model_config, ui_api_key, saved_api_key):
+    def _run_planning_worker(
+        self,
+        project_input,
+        user_task,
+        edit_mode,
+        model_config,
+        ui_api_key,
+        saved_api_key,
+        request_seq=None,
+    ):
         def _on_progress(stage, text):
-            self._events.put(("progress", stage, text))
+            if request_seq is None:
+                self._events.put(("progress", stage, text))
+            else:
+                self._events.put(("progress", stage, text, request_seq))
 
         try:
             planner_kwargs = {
@@ -1432,11 +1557,21 @@ class BoardGuardDesktopApp:
             if saved_api_key and _accepts_kwarg(self.planner_fn, "saved_api_key"):
                 planner_kwargs["saved_api_key"] = saved_api_key
             summary = self.planner_fn(**planner_kwargs)
-            self._events.put(("plan_done", summary))
+            if request_seq is None:
+                self._events.put(("plan_done", summary))
+            else:
+                self._events.put(("plan_done", summary, request_seq))
         except BoardGuardError as exc:
-            self._events.put(("plan_error", exc.code, exc.message, exc.details.get("task_dir", "")))
+            task_dir = exc.details.get("task_dir", "")
+            if request_seq is None:
+                self._events.put(("plan_error", exc.code, exc.message, task_dir))
+            else:
+                self._events.put(("plan_error", exc.code, exc.message, task_dir, request_seq))
         except Exception as exc:
-            self._events.put(("plan_error", "UNEXPECTED_ERROR", f"发生未预期错误：{exc}", ""))
+            if request_seq is None:
+                self._events.put(("plan_error", "UNEXPECTED_ERROR", f"发生未预期错误：{exc}", ""))
+            else:
+                self._events.put(("plan_error", "UNEXPECTED_ERROR", f"发生未预期错误：{exc}", "", request_seq))
 
     def confirm_and_execute(self):
         """批准当前屏幕上待确认的计划，并在后台执行冻结、副本修改与独立重开验收（不再调用模型）。"""
@@ -1554,12 +1689,27 @@ class BoardGuardDesktopApp:
     def _handle_event(self, event):
         kind = event[0]
         if kind == "connection_test_done":
+            message = event[1]
+            seq = event[2] if len(event) >= 3 else None
+            if seq is not None and (seq != self._active_conn_test_seq or seq in self._completed_conn_test_seqs):
+                self._ignored_stale_events += 1
+                return
+            if seq is not None:
+                self._completed_conn_test_seqs.add(seq)
             self._connection_testing = False
-            self._model_feedback = event[1]
+            self._model_feedback = message
             self._sync_model_controls()
             return
         if kind == "model_discovery_done":
-            _, endpoint, models, message = event
+            endpoint = event[1]
+            models = event[2]
+            message = event[3]
+            seq = event[4] if len(event) >= 5 else None
+            if seq is not None and (seq != self._active_model_fetch_seq or seq in self._completed_model_fetch_seqs):
+                self._ignored_stale_events += 1
+                return
+            if seq is not None:
+                self._completed_model_fetch_seqs.add(seq)
             self._fetching_models = False
             if self._active_key_binding_scope() == (MODEL_PROVIDER_CUSTOM, endpoint):
                 self.custom_model_entry.configure(values=models)
@@ -1569,18 +1719,39 @@ class BoardGuardDesktopApp:
             return
 
         if kind == "progress":
-            _, stage, text = event
+            stage = event[1]
+            text = event[2]
+            seq = event[3] if len(event) >= 4 else None
+            if seq is not None and (seq != self._active_plan_seq or seq in self._completed_plan_seqs):
+                self._ignored_stale_events += 1
+                return
             self._set_stage(stage, text)
             return
 
         if kind == "plan_done":
             summary = event[1]
+            seq = event[2] if len(event) >= 3 else None
+            if seq is not None and (seq != self._active_plan_seq or seq in self._completed_plan_seqs):
+                self._ignored_stale_events += 1
+                return
+            if seq is not None:
+                self._completed_plan_seqs.add(seq)
             self._render_plan_summary(summary)
+            self._active_request_signature = None
             self._set_controls_busy(False)
             return
 
         if kind == "plan_error":
-            _, code, message, task_dir = event
+            code = event[1]
+            message = event[2]
+            task_dir = event[3]
+            seq = event[4] if len(event) >= 5 else None
+            if seq is not None and (seq != self._active_plan_seq or seq in self._completed_plan_seqs):
+                self._ignored_stale_events += 1
+                return
+            if seq is not None:
+                self._completed_plan_seqs.add(seq)
+            self._active_request_signature = None
             self._set_stage("failed", f"错误 [{code}]：{message}")
             self._clear_plan_view(status_text="未生成计划（任务失败）")
             if task_dir:

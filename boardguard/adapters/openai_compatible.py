@@ -1,15 +1,26 @@
 """标准 OpenAI Chat Completions 兼容客户端（Python 标准库，禁止自动跟随重定向）。"""
 
+import http.client
+import io
 import ipaddress
 import json
+import math
 import socket
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from boardguard.core.errors import BoardGuardError
 
-DEFAULT_TIMEOUT_SECONDS = 30.0
+SHORT_TIMEOUT_BASELINE_SECONDS = 30.0
+DEFAULT_PLANNING_TIMEOUT_SECONDS = 90.0
+DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS = 30.0
+DEFAULT_TIMEOUT_SECONDS = DEFAULT_PLANNING_TIMEOUT_SECONDS
+MIN_TIMEOUT_SECONDS = 5.0
+MAX_TIMEOUT_SECONDS = 300.0
+MIN_RUNTIME_TIMEOUT_SECONDS = 0.05
+_RESPONSE_READ_CHUNK_BYTES = 65536
 MODEL_PROVIDER_DEEPSEEK = "deepseek"
 MODEL_PROVIDER_CUSTOM = "openai_compatible"
 VALID_MODEL_PROVIDERS = frozenset({MODEL_PROVIDER_DEEPSEEK, MODEL_PROVIDER_CUSTOM})
@@ -62,6 +73,154 @@ _NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler())
 
 def no_redirect_urlopen(request, timeout=DEFAULT_TIMEOUT_SECONDS):
     return _NO_REDIRECT_OPENER.open(request, timeout=timeout)
+
+
+def _format_timeout_seconds(seconds):
+    value = float(seconds)
+    if value.is_integer():
+        return str(int(round(value)))
+    formatted = f"{value:.3f}".rstrip("0").rstrip(".")
+    return formatted if formatted and formatted != "0" else f"{value:g}"
+
+
+def validate_timeout_seconds(
+    value,
+    *,
+    default=None,
+    min_seconds=MIN_TIMEOUT_SECONDS,
+    max_seconds=MAX_TIMEOUT_SECONDS,
+    field_label="模型请求超时",
+) -> float:
+    """校验模型请求超时秒数（拒绝空值、bool、非数字、NaN/Inf、<=0 及越界值）。"""
+    min_val = float(min_seconds)
+    max_val = float(max_seconds)
+    if value is None:
+        if default is not None:
+            return validate_timeout_seconds(
+                default,
+                default=None,
+                min_seconds=min_val,
+                max_seconds=max_val,
+                field_label=field_label,
+            )
+        raise BoardGuardError(
+            "INVALID_TIMEOUT",
+            f"{field_label}不能为空，必须在 {_format_timeout_seconds(min_val)}~{_format_timeout_seconds(max_val)} 秒之间",
+            details={"field": field_label, "min_seconds": min_val, "max_seconds": max_val},
+            exit_code=2,
+        )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise BoardGuardError(
+            "INVALID_TIMEOUT",
+            f"{field_label}必须为有效数字（{_format_timeout_seconds(min_val)}~{_format_timeout_seconds(max_val)} 秒）",
+            details={
+                "field": field_label,
+                "received_type": type(value).__name__,
+                "min_seconds": min_val,
+                "max_seconds": max_val,
+            },
+            exit_code=2,
+        )
+    try:
+        parsed = float(value)
+    except OverflowError as exc:
+        raise BoardGuardError(
+            "INVALID_TIMEOUT",
+            f"{field_label}超出有效范围，必须在 {_format_timeout_seconds(min_val)}~{_format_timeout_seconds(max_val)} 秒之间",
+            details={"field": field_label, "min_seconds": min_val, "max_seconds": max_val},
+            exit_code=2,
+        ) from exc
+    if not math.isfinite(parsed):
+        raise BoardGuardError(
+            "INVALID_TIMEOUT",
+            f"{field_label}必须为有限数字（{_format_timeout_seconds(min_val)}~{_format_timeout_seconds(max_val)} 秒）",
+            details={"field": field_label, "min_seconds": min_val, "max_seconds": max_val},
+            exit_code=2,
+        )
+    if parsed <= 0 or parsed < min_val or parsed > max_val:
+        raise BoardGuardError(
+            "INVALID_TIMEOUT",
+            f"{field_label}必须在 {_format_timeout_seconds(min_val)}~{_format_timeout_seconds(max_val)} 秒之间"
+            f"（当前为 {_format_timeout_seconds(parsed)} 秒）",
+            details={"field": field_label, "value": parsed, "min_seconds": min_val, "max_seconds": max_val},
+            exit_code=2,
+        )
+    return parsed
+
+
+def _build_timeout_error(provider_label, timeout_seconds):
+    formatted = _format_timeout_seconds(timeout_seconds)
+    return BoardGuardError(
+        "MODEL_TIMEOUT",
+        f"请求{provider_label}超时（超过 {formatted} 秒），请检查网络或服务地址后重试",
+        details={"timeout_seconds": float(timeout_seconds)},
+        exit_code=2,
+    )
+
+
+def _extract_response_socket(response):
+    """尽力提取底层 socket 对象，以便在分块读取响应体期间持续收紧剩余超时。"""
+    visited = set()
+    queue_objs = [response]
+    while queue_objs:
+        obj = queue_objs.pop(0)
+        if obj is None or id(obj) in visited:
+            continue
+        visited.add(id(obj))
+        if isinstance(obj, socket.socket):
+            return obj
+        for attr in ("_sock", "sock"):
+            candidate = getattr(obj, attr, None)
+            if candidate is not None and callable(getattr(candidate, "settimeout", None)):
+                return candidate
+        for attr in ("fp", "raw"):
+            nxt = getattr(obj, attr, None)
+            if nxt is not None and id(nxt) not in visited:
+                queue_objs.append(nxt)
+    return None
+
+
+def _read_body_with_deadline(response, deadline):
+    """在单次请求总时长截止线内读取完整响应体，防止慢速分片绕过单次 socket timeout。"""
+    if isinstance(response, (http.client.HTTPResponse, io.IOBase)):
+        sock = _extract_response_socket(response)
+        read_fn = getattr(response, "read1", None)
+        if not callable(read_fn):
+            read_fn = response.read
+        chunks = []
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("model response exceeded total timeout")
+            if sock is not None:
+                try:
+                    sock.settimeout(max(remaining, 0.001))
+                except OSError:
+                    pass
+            chunk = read_fn(_RESPONSE_READ_CHUNK_BYTES)
+            if time.monotonic() > deadline:
+                raise TimeoutError("model response exceeded total timeout")
+            if not chunk:
+                if (
+                    isinstance(response, http.client.HTTPResponse)
+                    and not response.chunked
+                    and isinstance(response.length, int)
+                    and response.length > 0
+                ):
+                    raise http.client.IncompleteRead(b"".join(chunks), response.length)
+                break
+            chunks.append(chunk)
+            if isinstance(response, http.client.HTTPResponse) and response.fp is None:
+                break
+        return b"".join(chunks)
+
+    # 非 HTTPResponse/IOBase 的测试替身（如 MagicMock / _FakeResponse）：仅单次调用 read() 并在前后核对 deadline。
+    if deadline - time.monotonic() <= 0:
+        raise TimeoutError("model response exceeded total timeout")
+    raw_bytes = response.read()
+    if time.monotonic() > deadline:
+        raise TimeoutError("model response exceeded total timeout")
+    return raw_bytes
 
 
 def sanitize_secret(text, secret):
@@ -373,8 +532,15 @@ def parse_chat_completion_response(raw_body, request_model, secret, *, provider_
 
 
 def _read_model_response(request, *, api_key, provider_label, timeout, urlopen_fn=None, tools_sent=False):
+    total_timeout = validate_timeout_seconds(
+        timeout,
+        min_seconds=MIN_RUNTIME_TIMEOUT_SECONDS,
+        max_seconds=MAX_TIMEOUT_SECONDS,
+        field_label="模型请求超时",
+    )
+    deadline = time.monotonic() + total_timeout
     try:
-        with (urlopen_fn or no_redirect_urlopen)(request, timeout=timeout) as response:
+        with (urlopen_fn or no_redirect_urlopen)(request, timeout=total_timeout) as response:
             status = getattr(response, "status", 200)
             if isinstance(status, int) and 300 <= status < 400:
                 raise BoardGuardError(
@@ -383,15 +549,30 @@ def _read_model_response(request, *, api_key, provider_label, timeout, urlopen_f
                     details={"http_status": status},
                     exit_code=2,
                 )
-            raw_text = response.read().decode("utf-8")
+            raw_bytes = _read_body_with_deadline(response, deadline)
+            raw_text = raw_bytes.decode("utf-8") if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
     except BoardGuardError:
         raise
     except HTTPError as exc:
         err_body = ""
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")
+            err_fp = getattr(exc, "fp", None)
+            if isinstance(err_fp, (http.client.HTTPResponse, io.IOBase)):
+                err_deadline = min(deadline, time.monotonic() + 2.0)
+                raw_err = _read_body_with_deadline(err_fp, err_deadline)
+            else:
+                raw_err = exc.read()
+            if isinstance(raw_err, (bytes, bytearray)):
+                err_body = raw_err.decode("utf-8", errors="replace")
+            elif raw_err is not None:
+                err_body = str(raw_err)
         except Exception:
             pass
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         detail_msg = extract_http_error_message(err_body, api_key)
         status = exc.code
         if 300 <= status < 400:
@@ -445,23 +626,19 @@ def _read_model_response(request, *, api_key, provider_label, timeout, urlopen_f
             exit_code=2,
         ) from exc
     except (TimeoutError, socket.timeout) as exc:
-        raise BoardGuardError(
-            "MODEL_TIMEOUT",
-            f"请求{provider_label}超时（超过 {int(timeout)} 秒），请检查网络或服务地址后重试",
-            details={"timeout_seconds": timeout},
-            exit_code=2,
-        ) from exc
+        raise _build_timeout_error(provider_label, total_timeout) from exc
     except URLError as exc:
         if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-            raise BoardGuardError(
-                "MODEL_TIMEOUT",
-                f"请求{provider_label}超时（超过 {int(timeout)} 秒），请检查网络或服务地址后重试",
-                details={"timeout_seconds": timeout},
-                exit_code=2,
-            ) from exc
+            raise _build_timeout_error(provider_label, total_timeout) from exc
         raise BoardGuardError(
             "MODEL_NETWORK_ERROR",
             f"无法连接{provider_label}接口：{sanitize_secret(exc.reason, api_key)}",
+            exit_code=2,
+        ) from exc
+    except (http.client.IncompleteRead, http.client.RemoteDisconnected, http.client.HTTPException) as exc:
+        raise BoardGuardError(
+            "MODEL_NETWORK_ERROR",
+            f"读取{provider_label}响应时连接异常中断：{sanitize_secret(exc, api_key)}",
             exit_code=2,
         ) from exc
     except OSError as exc:
@@ -480,8 +657,14 @@ def _read_model_response(request, *, api_key, provider_label, timeout, urlopen_f
     return raw_text
 
 
-def list_openai_models(endpoint, api_key, *, timeout=DEFAULT_TIMEOUT_SECONDS):
+def list_openai_models(endpoint, api_key, *, timeout=DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS):
     """从同一服务的模型列表入口读取模型 ID，无需指定模型。"""
+    effective_timeout = validate_timeout_seconds(
+        timeout,
+        min_seconds=MIN_RUNTIME_TIMEOUT_SECONDS,
+        max_seconds=MAX_TIMEOUT_SECONDS,
+        field_label="模型列表请求超时",
+    )
     completion_url = normalize_openai_endpoint(endpoint)
     models_url = completion_url.removesuffix("/chat/completions") + "/models"
     key, _ = resolve_custom_api_key(api_key)
@@ -494,7 +677,7 @@ def list_openai_models(endpoint, api_key, *, timeout=DEFAULT_TIMEOUT_SECONDS):
         },
         method="GET",
     )
-    raw_text = _read_model_response(request, api_key=key, provider_label="模型服务", timeout=timeout)
+    raw_text = _read_model_response(request, api_key=key, provider_label="模型服务", timeout=effective_timeout)
     _raise_if_credential_echoed(key, raw_body=raw_text)
     try:
         payload = json.loads(raw_text)
@@ -528,7 +711,8 @@ class OpenAICompatibleClient:
         *,
         model,
         endpoint,
-        timeout=DEFAULT_TIMEOUT_SECONDS,
+        timeout=DEFAULT_PLANNING_TIMEOUT_SECONDS,
+        connection_timeout=None,
         credential_source="window_input",
         extra_body=None,
         urlopen_fn=None,
@@ -540,12 +724,36 @@ class OpenAICompatibleClient:
         self._api_key = api_key.strip()
         self.model = model.strip()
         self.endpoint = normalize_openai_endpoint(endpoint)
-        self.timeout = float(timeout)
+        self.timeout = validate_timeout_seconds(
+            timeout,
+            min_seconds=MIN_RUNTIME_TIMEOUT_SECONDS,
+            max_seconds=MAX_TIMEOUT_SECONDS,
+            field_label="模型规划请求超时",
+        )
+        if connection_timeout is None:
+            self.connection_timeout = min(self.timeout, DEFAULT_CONNECTION_TEST_TIMEOUT_SECONDS)
+        else:
+            self.connection_timeout = validate_timeout_seconds(
+                connection_timeout,
+                min_seconds=MIN_RUNTIME_TIMEOUT_SECONDS,
+                max_seconds=MAX_TIMEOUT_SECONDS,
+                field_label="模型连接测试超时",
+            )
         self.credential_source = credential_source
         self._extra_body = dict(extra_body) if extra_body else {}
         self._urlopen_fn = urlopen_fn
 
-    def chat_completions(self, messages, tools, *, max_tokens=None):
+    def chat_completions(self, messages, tools, *, max_tokens=None, timeout=None):
+        effective_timeout = (
+            self.timeout
+            if timeout is None
+            else validate_timeout_seconds(
+                timeout,
+                min_seconds=MIN_RUNTIME_TIMEOUT_SECONDS,
+                max_seconds=MAX_TIMEOUT_SECONDS,
+                field_label="模型请求超时",
+            )
+        )
         body_dict = {
             "model": self.model,
             "messages": messages,
@@ -574,7 +782,7 @@ class OpenAICompatibleClient:
             request,
             api_key=self._api_key,
             provider_label=self.provider_label,
-            timeout=self.timeout,
+            timeout=effective_timeout,
             urlopen_fn=self._urlopen_fn,
             tools_sent=tools is not None,
         )
@@ -590,6 +798,7 @@ class OpenAICompatibleClient:
             messages=[{"role": "user", "content": "只回复 OK。"}],
             tools=None,
             max_tokens=self._connection_test_max_tokens,
+            timeout=self.connection_timeout,
         )
         message = result["message"]
         has_text = bool((message["content"] or "").strip())
