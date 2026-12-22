@@ -365,18 +365,23 @@ _SEP_NEGATION_MARKER_RE = re.compile(
     r"不(?:再)?(?:需要|添加|增加|加|留|带|插|补|用)|无(?:需|须|前导))"
 )
 _SEP_NEG_SCOPE_TERMINATOR_RE = re.compile(
-    r"(?:而是|但是|但|不过|可是|然而|反而|改用|改为|换成|同时|直接|请直接|然后|接着|随后|"
-    r"(?:修改|改动|删改|删除|覆盖|动|碰)(?:原(?:有|来|先)?(?:的)?(?:说明|内容|文本|文字|描述|工程|其他|其余)|[A-Za-z]{1,4}\d{1,5})\s*(?:并|并且|且|再)?)"
+    r"(?:而是|但是|但|不过|可是|然而|反而|改用|改为|换成|"
+    r"(?:修改|改动|删改|删除|覆盖|动|碰)(?:原(?:有|来|先)?(?:的)?(?:说明|内容|文本|文字|描述|工程|其他|其余)|[A-Za-z]{1,4}\d{1,5})\s*(?:并|并且|且|再|然后|接着|随后|同时)?)"
 )
-# 区分描述旧说明/原值的背景子句与真实追加动作指令
+# 区分描述旧说明/原值的背景子句与真实追加动作指令（肯定、直接约束本次追加的动作才允许引入前置字符）
 _SEP_BACKGROUND_STATE_CLAUSE_RE = re.compile(
-    r"(?:原(?:有|来|先|始)?|当前|现有|目前|旧|原本)(?:的)?(?:说明|备注|描述|内容|文本|文字|参数|格式|字段|Description)"
-    r"(?:里|中|内)?\s*(?:是|为|目前|当前|原本|原来|本来|采用|使用|用|以|由|按|带|含|有)"
+    r"(?:(?:原(?:有|来|先|始)?|当前|现有|目前|旧|原本)(?:的)?(?:说明|备注|描述|内容|文本|文字|参数|格式|字段|Description))"
+    r"|(?:(?:说明|备注|描述|内容|文本|文字|参数|格式|字段|Description)(?:里|中|内)?\s*"
+    r"(?:目前|当前|现在|原本|原来|本来|原先|本身|默认|已有|已经|是|为|有|含|包含|一共|总共|共(?:计|有)))"
+)
+_SEP_DECLARATIVE_SUBJECT_PREFIX_RE = re.compile(
+    r"^(?!.*(?:请(?:给|把|将|对|先|用|以)|(?:帮我|帮忙|麻烦)?(?:给|把|将|对))).*(?:说明|备注|描述|内容|文本|文字|参数|格式|字段|Description)"
 )
 _SEP_CONTRAST_SUBSPLIT_RE = re.compile(r"(?=(?:但是|但|不过|可是|然而))")
 _SEP_ACTIVE_EDIT_ACTION_RE = re.compile(
-    r"(?:追加|附加|拼接|补充|写入|填写|填入|先加|先添|先补|先插|先换|先空|另起一行|新起一行|新开一行|"
-    r"前置|与原|和原|之间(?:加|添|留|用|以)|(?:末尾|后面|开头|最前面)(?:先)?(?:加|添|补|插|留|打))"
+    r"(?:^(?:给|把|将|对)|请(?:给|把|将|对|先|用|以)|(?:帮我|帮忙|麻烦)(?:给|把|将|对|先|用|以)|"
+    r"追加|附加|拼接|补充|写入|填写|填入|先加|先添|先补|先插|先换|先空|另起一行|新起一行|新开一行|"
+    r"前置|额外|另外|保证|确保|与原|和原|之间(?:加|添|留|用|以)|(?:末尾|后面|开头|最前面)(?:先)?(?:加|添|补|插|留|打))"
 )
 _SEP_COND_TAIL_FALLBACK_RE = re.compile(r"(?:的时候|的情况下|的前提下|时)?((?:才|再|就|则).*)$")
 
@@ -398,7 +403,7 @@ _SEP_UNIT_MOD_PAT = (
 )
 _SEP_PRE_POS_PAT = rf"(?:先|(?:前面|最前面|开头|末尾|后面|之间|原文后|原说明后|说明后)(?:先)?|{_SEP_EXTRA_CUE_PAT})"
 _SEP_ADD_VERB_PAT = r"(?:添?加|补充?|插入?|留|打|(?<![追附增])加(?:上)?)"
-_SEP_TOTAL_VERB_PAT = rf"(?:(?:保证|确保|保持|保留|使|让)?(?:前导|开头|前面)?(?:{_SEP_TOTAL_CUE_PAT})(?:保留|保持|为|有|添?加|含)?)"
+_SEP_TOTAL_VERB_PAT = rf"(?:(?:保证|确保|保持|保留|使|让|控制(?:在|为)?|设为|设置为|调整为|统一为)(?:前导|开头|前面)?(?:{_SEP_TOTAL_CUE_PAT})(?:保留|保持|为|有|添?加|含)?)"
 _SEP_APPEND_FOLLOW_RE = re.compile(r"^\s*(?:后再?|再|然后|接着)\s*(?:追加|附加|拼接|补充|写入|填写|填入|加上)")
 _SEP_CN_NUMERAL_MAP = {
     "单": 1,
@@ -1135,8 +1140,8 @@ def _extract_precondition(raw_text, placeholder_text, spans, project_designators
 def _is_negated_in_clause(clause, pos):
     """基于子句内语法支配关系判断位置 `pos` 的分隔符动作是否处于否定指令作用域内。
 
-    不在固定字符窗口截断；仅当否定词与动作之间出现明确转折/动作切换边界（如“而是/但/改用/同时/直接”或
-    已完成的独立非分隔编辑动作）时，否定作用域才终止。
+    不在固定字符窗口截断；副词（如“直接”“同时”）不会单独终止否定，仅当否定词与动作之间出现明确
+    转折/替换连词（如“而是/但/改用”）或已完成独立非分隔编辑动作时，否定作用域才终止。
     """
     before = clause[:pos]
     neg_matches = list(_SEP_NEGATION_MARKER_RE.finditer(before))
@@ -1156,12 +1161,17 @@ def _is_attributive_separator_match(clause, match_end):
 
 
 def _is_background_description_clause(clause):
-    """判断子句是否仅描述原说明/旧值的现有格式或背景（不含任何主动追加/分隔动作）。"""
+    """判断子句是否仅描述原说明/旧值的现有格式、字符统计或背景（不含肯定、直接约束本次追加的指令动作）。"""
     if not clause:
         return False
     if _SEP_ACTIVE_EDIT_ACTION_RE.search(clause):
         return False
-    return bool(_SEP_BACKGROUND_STATE_CLAUSE_RE.search(clause))
+    if _SEP_BACKGROUND_STATE_CLAUSE_RE.search(clause):
+        return True
+    # 裸陈述句（主语为“<位号>的说明”，无祈使/对象介词“请/给/把/将/对”，且不含“分隔后/隔开后”等追加衔接）视为既有格式描述
+    if _SEP_DECLARATIVE_SUBJECT_PREFIX_RE.search(clause) and not re.search(r"(?:分隔|隔开|分开|连接|衔接)后", clause):
+        return True
+    return False
 
 
 def _is_short_separator_literal(val):
@@ -1265,7 +1275,15 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
         # 3. 检查并列同时要求多种分隔符（如“用空格和分号分隔”“先加空格与换行”）
         conj_m = _SEP_CONFLICT_CONJ_RE.search(clause)
         if conj_m and not _is_attributive_separator_match(clause, conj_m.end()):
-            if not _is_negated_in_clause(clause, conj_m.start()):
+            if _is_negated_in_clause(clause, conj_m.start()):
+                matched_conj = conj_m.group(0)
+                if "空格" in matched_conj:
+                    forbidden_kinds.add("space")
+                if "换行" in matched_conj:
+                    forbidden_kinds.add("newline")
+                if "分号" in matched_conj:
+                    forbidden_kinds.add("semicolon")
+            else:
                 conflict_detail = conflict_detail or "conflicting_explicit_separators"
                 continue
 
@@ -1590,7 +1608,7 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
 
 
 def _leading_separator_overlaps_body(sep_spec, body_val):
-    """检测外层分隔符要求是否与引号正文前缀存在同族、部分或跨全半角重叠（覆盖 CE_4A / CE_4B 等）。"""
+    """检测外层分隔符要求是否与引号正文前缀存在同族、部分、多字符或跨全半角重叠（覆盖 CE_4A / CE_4B / NCE_4A 等）。"""
     if not body_val or not sep_spec or not sep_spec.separator:
         return False
     sep = sep_spec.separator
@@ -1603,8 +1621,18 @@ def _leading_separator_overlaps_body(sep_spec, body_val):
         return True
     if sep_spec.kind == "semicolon" and first in (";", "；"):
         return True
-    if sep_spec.kind == "quoted_literal" and sep and first == sep[-1]:
-        return True
+    if sep_spec.kind == "quoted_literal" and sep:
+        sep_stripped = sep.strip()
+        boundary_chars = {sep[0], sep[-1]}
+        if sep_stripped:
+            boundary_chars.add(sep_stripped[0])
+            boundary_chars.add(sep_stripped[-1])
+        if first in boundary_chars:
+            return True
+        if first in (";", "；") and any(ch in (";", "；") for ch in boundary_chars):
+            return True
+        if first in (" ", "\u3000") and any(ch in (" ", "\u3000") for ch in boundary_chars):
+            return True
     return False
 
 

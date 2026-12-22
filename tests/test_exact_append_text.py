@@ -1339,6 +1339,223 @@ class ExplicitSeparatorGeneralizationTests(unittest.TestCase):
                             self.assertTrue(res["planning_correction"]["triggered"])
                             self.assertEqual(res["planning_correction"]["count"], 1)
 
+    def test_nce_blocking_cases_and_minimal_triplets_both_paths(self):
+        """验证 NCE_1A/1B/2A/2B 阻塞项、NCE_1C 及同位号同正文「肯定/否定/背景」跨位号最小三元组双路径对照。"""
+        cases = [
+            # 阻塞项 NCE_1A/1B/2A/2B 与同源 NCE_1C
+            (
+                "NCE_1C_D5_NEG_SIMULTANEOUS_CONJ",
+                "D5",
+                "肖特基二极管",
+                "请给 D5 的说明不要同时用空格和分号分隔，直接追加“复核通过”。",
+                "复核通过",
+                [" 复核通过", ";复核通过"],
+            ),
+        ]
+        # 最小三元组对照 1（分号族）：同位号同正文，仅改变「肯定 / 否定 / 背景」，并在 D5 与 Q7 两个位号验证
+        for ref, orig in (("D5", "肖特基二极管"), ("Q7", "开关三极管")):
+            cases.extend(
+                [
+                    (
+                        f"TRIPLET_SEMI_{ref}_AFFIRMATIVE",
+                        ref,
+                        orig,
+                        f"请给 {ref} 的说明用分号分隔，再追加“复核通过”。",
+                        ";复核通过",
+                        ["复核通过", " 复核通过", ";;复核通过"],
+                    ),
+                    (
+                        f"TRIPLET_SEMI_{ref}_NEGATIVE_DIRECT",
+                        ref,
+                        orig,
+                        f"请给 {ref} 的说明不要直接用分号分隔，请直接追加“复核通过”。",
+                        "复核通过",
+                        [";复核通过", " 复核通过"],
+                    ),
+                    (
+                        f"TRIPLET_SEMI_{ref}_BACKGROUND_POST_NOUN",
+                        ref,
+                        orig,
+                        f"{ref} 的说明目前用分号分隔，请在末尾直接追加“复核通过”。",
+                        "复核通过",
+                        [";复核通过", " 复核通过"],
+                    ),
+                    (
+                        f"TRIPLET_SEMI_{ref}_BACKGROUND_NOTICE_PREFIX",
+                        ref,
+                        orig,
+                        f"请注意 {ref} 的说明目前用分号分隔，请在末尾直接追加“复核通过”。",
+                        "复核通过",
+                        [";复核通过"],
+                    ),
+                ]
+            )
+        # 最小三元组对照 2（空格与计数族）：同位号同正文，仅改变「肯定 / 否定 / 背景统计」，并在 D5 与 J3 验证
+        for ref, orig in (("D5", "原说明 A B"), ("J3", "排针 2x5 A B")):
+            cases.extend(
+                [
+                    (
+                        f"TRIPLET_SPACE_{ref}_AFFIRMATIVE_TWO",
+                        ref,
+                        orig,
+                        f"请给 {ref} 的说明先加 2 个空格，再追加“已归档”。",
+                        "  已归档",
+                        ["已归档", " 已归档", "   已归档"],
+                    ),
+                    (
+                        f"TRIPLET_SPACE_{ref}_NEGATIVE_DIRECT",
+                        ref,
+                        orig,
+                        f"请给 {ref} 的说明不要在末尾直接加一个空格分隔，请追加“已归档”。",
+                        "已归档",
+                        [" 已归档", "  已归档"],
+                    ),
+                    (
+                        f"TRIPLET_SPACE_{ref}_BACKGROUND_TOTAL_COUNT",
+                        ref,
+                        orig,
+                        f"{ref} 原说明中一共有 2 个空格，请在末尾直接追加“已归档”。",
+                        "已归档",
+                        ["  已归档", " 已归档"],
+                    ),
+                ]
+            )
+
+        for cid, des, orig, task, exact_suf, bad_suffixes in cases:
+            for with_corr in (False, True):
+                with self.subTest(case_id=f"{cid}:exact", with_correction=with_corr):
+                    res = run_append_case(
+                        {
+                            "id": f"{cid}_exact",
+                            "title": f"{cid}（精确）",
+                            "designator": des,
+                            "original_description": orig,
+                            "user_task": task,
+                            "model_suffix": exact_suf,
+                            "use_eda_probe": False,
+                        },
+                        with_correction=with_corr,
+                    )
+                    assert_engineering_safety(self, res, f"{cid}:exact:{with_corr}")
+                    self.assertTrue(res["plan_generated"], f"{cid} 应放行，实际 {res['stop_reason']}")
+                    self.assertEqual(res["actual_append_text"], exact_suf)
+                    self.assertEqual(res["actual_new_value"], orig + exact_suf)
+                    if with_corr:
+                        self.assertTrue(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 1)
+                for b_idx, bad_suf in enumerate(bad_suffixes):
+                    with self.subTest(case_id=f"{cid}:bad_{b_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"{cid}_bad_{b_idx}",
+                                "title": f"{cid}（负例{b_idx}）",
+                                "designator": des,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": bad_suf,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"{cid}:bad_{b_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertFalse(res["plan_file_exists"])
+                        self.assertEqual(res["status"], STATUS_PLAN_NOT_GENERATED)
+                        self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
+                        self.assertEqual(res["guard_expected_text"], exact_suf)
+                        self.assertEqual(res["guard_actual_text"], bad_suf)
+                        if with_corr:
+                            self.assertTrue(res["planning_correction"]["triggered"])
+                            self.assertEqual(res["planning_correction"]["count"], 1)
+
+    def test_multi_char_quoted_separator_overlap_clarification_vs_explicit_extra_both_paths(self):
+        """验证 NCE_4A 多字符引号分隔符与正文前缀重叠时澄清（不吞正文），无重叠及明确额外添加按要求放行。"""
+        for ref, orig in (("J3", "连接器"), ("Q7", "三极管")):
+            task = f"请给 {ref} 的说明用“; ”分隔，再追加“;已核对”。"
+            for p_idx, prop in enumerate(("; ;已核对", "; 已核对")):
+                for with_corr in (False, True):
+                    with self.subTest(case_id=f"NCE4A_{ref}_p{p_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"NCE4A_{ref}_p{p_idx}",
+                                "title": f"NCE_4A 重叠澄清（{ref}）",
+                                "designator": ref,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": prop,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"NCE4A_{ref}_p{p_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertFalse(res["plan_file_exists"])
+                        self.assertEqual(res["status"], STATUS_NEEDS_CLARIFICATION)
+                        self.assertEqual(res["stop_reason"], STOP_REASON_CLARIFICATION_REQUIRED)
+                        self.assertFalse(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 0)
+
+        allow_controls = [
+            (
+                "NCE4A_CLEAN_NO_OVERLAP_J3",
+                "J3",
+                "连接器",
+                "请给 J3 的说明用“; ”分隔，再追加“已核对”。",
+                "; 已核对",
+                ["已核对", ";已核对", "; ;已核对"],
+            ),
+            (
+                "NCE4A_EXPLICIT_EXTRA_Q7",
+                "Q7",
+                "三极管",
+                "请给 Q7 的说明额外用“; ”分隔，再追加“;已核对”。",
+                "; ;已核对",
+                ["; 已核对", ";已核对"],
+            ),
+        ]
+        for cid, des, orig, task, exact_suf, bad_suffixes in allow_controls:
+            for with_corr in (False, True):
+                with self.subTest(case_id=f"{cid}:exact", with_correction=with_corr):
+                    res = run_append_case(
+                        {
+                            "id": f"{cid}_exact",
+                            "title": f"{cid}（精确）",
+                            "designator": des,
+                            "original_description": orig,
+                            "user_task": task,
+                            "model_suffix": exact_suf,
+                            "use_eda_probe": False,
+                        },
+                        with_correction=with_corr,
+                    )
+                    assert_engineering_safety(self, res, f"{cid}:exact:{with_corr}")
+                    self.assertTrue(res["plan_generated"])
+                    self.assertEqual(res["actual_append_text"], exact_suf)
+                    self.assertEqual(res["actual_new_value"], orig + exact_suf)
+                    if with_corr:
+                        self.assertTrue(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 1)
+                for b_idx, bad_suf in enumerate(bad_suffixes):
+                    with self.subTest(case_id=f"{cid}:bad_{b_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"{cid}_bad_{b_idx}",
+                                "title": f"{cid}（负例{b_idx}）",
+                                "designator": des,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": bad_suf,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"{cid}:bad_{b_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
+                        if with_corr:
+                            self.assertTrue(res["planning_correction"]["triggered"])
+                            self.assertEqual(res["planning_correction"]["count"], 1)
+
 
 class ExactAppendSafetyGuardEffectivenessTests(unittest.TestCase):
     """测试有效性证明（无 expectedFailure）：证明安全回退或非预期异常必然真实报错，不会被 expectedFailure 吞掉。"""
