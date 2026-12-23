@@ -2189,6 +2189,380 @@ class ExplicitSeparatorGeneralizationTests(unittest.TestCase):
                             self.assertTrue(res["planning_correction"]["triggered"])
                             self.assertEqual(res["planning_correction"]["count"], 1)
 
+    def test_leading_modifier_order_width_preservation_and_unparsed_explicit_add_fail_closed_both_paths(self):
+        """验证前导/宽度词序等价（如前导英文分号≡英文前导分号）、全半角保留、原有保留/核对语境及无法解析明确新增不降级为无约束。"""
+        # 1) 词序等价、宽度保留与保留/核对语境对照（双路径：精确放行，漏/错/错宽度/重复全拒）
+        allow_cases = [
+            (
+                "CTRL_Y2_EXPLICIT_ADD_LEADING_EN_SEMI",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明先加一个前导英文分号再追加“24MHz”。",
+                ";24MHz",
+                ["24MHz", "；24MHz", ";;24MHz", " 24MHz"],
+            ),
+            (
+                "PAIR_Y2_EXPLICIT_ADD_EN_LEADING_SEMI",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明先加一个英文前导分号再追加“24MHz”。",
+                ";24MHz",
+                ["24MHz", "；24MHz", ";;24MHz", " 24MHz"],
+            ),
+            (
+                "PAIR_W5_EXPLICIT_ADD_LEADING_CN_SEMI",
+                "W5",
+                "稳压芯片",
+                "请给 W5 的说明先加一个前导中文分号再追加“已核对”。",
+                "；已核对",
+                ["已核对", ";已核对", "；；已核对", " 已核对"],
+            ),
+            (
+                "PAIR_Z9_EXPLICIT_ADD_LEADING_HALF_SPACE",
+                "Z9",
+                "排针",
+                "请给 Z9 的说明先加一个前导半角空格再追加“REV9”。",
+                " REV9",
+                ["REV9", "\u3000REV9", "  REV9", ";REV9"],
+            ),
+            (
+                "PAIR_Z9_EXPLICIT_ADD_LEADING_FULL_SPACE",
+                "Z9",
+                "排针",
+                "请给 Z9 的说明先加一个前导全角空格再追加“REV9”。",
+                "\u3000REV9",
+                ["REV9", " REV9", "\u3000\u3000REV9"],
+            ),
+            (
+                "PAIR_Y2_EXPLICIT_ADD_TWO_LEADING_EN_SEMI",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明先加 2 个前导英文分号再追加“24MHz”。",
+                ";;24MHz",
+                ["24MHz", ";24MHz", ";;;24MHz", "；；24MHz"],
+            ),
+            (
+                "PAIR_Y2_TOTAL_TWO_LEADING_EN_SEMI",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明总共 2 个前导英文分号，再追加“;24MHz”。",
+                ";;24MHz",
+                [";24MHz", ";;;24MHz", "24MHz", "；;24MHz"],
+            ),
+            # 保留/核对语境继续为 NONE（不得误加分隔符）
+            (
+                "KEEP_Y2_LEADING_EN_SEMI_AS_IS",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明追加“24MHz”，前导英文分号保持原样即可。",
+                "24MHz",
+                [";24MHz", "；24MHz", " 24MHz"],
+            ),
+            (
+                "RP4_Y2_CONFIRM_LEADING_SPACE_OK",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明确认前导空格无误后追加“24MHz”。",
+                "24MHz",
+                [" 24MHz", ";24MHz"],
+            ),
+            (
+                "RP5_Y2_CHECK_LEADING_SPACE_AND_NL",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明核对前导空格和前导换行后追加“24MHz”。",
+                "24MHz",
+                ["\n24MHz", " 24MHz"],
+            ),
+            (
+                "KEEP_Y2_FIRST_CONFIRM_LEADING_EN_SEMI",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明先确认前导英文分号无误后再追加“24MHz”。",
+                "24MHz",
+                [";24MHz", " 24MHz"],
+            ),
+            (
+                "KEEP_Y2_NEGATED_UNPARSED_EXPLICIT_ADD",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明不要先加一个标准英文分号，直接追加“24MHz”。",
+                "24MHz",
+                [";24MHz", "；24MHz"],
+            ),
+        ]
+        for cid, des, orig, task, exact_suf, bad_suffixes in allow_cases:
+            for with_corr in (False, True):
+                with self.subTest(case_id=f"{cid}:exact", with_correction=with_corr):
+                    res = run_append_case(
+                        {
+                            "id": f"{cid}_exact",
+                            "title": f"{cid}（精确）",
+                            "designator": des,
+                            "original_description": orig,
+                            "user_task": task,
+                            "model_suffix": exact_suf,
+                            "use_eda_probe": False,
+                        },
+                        with_correction=with_corr,
+                    )
+                    assert_engineering_safety(self, res, f"{cid}:exact:{with_corr}")
+                    self.assertTrue(res["plan_generated"], f"{cid} 应放行，实际 {res['stop_reason']}")
+                    self.assertEqual(res["actual_append_text"], exact_suf)
+                    self.assertEqual(res["actual_new_value"], orig + exact_suf)
+                    if with_corr:
+                        self.assertTrue(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 1)
+                for b_idx, bad_suf in enumerate(bad_suffixes):
+                    with self.subTest(case_id=f"{cid}:bad_{b_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"{cid}_bad_{b_idx}",
+                                "title": f"{cid}（负例{b_idx}）",
+                                "designator": des,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": bad_suf,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"{cid}:bad_{b_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertFalse(res["plan_file_exists"])
+                        self.assertEqual(res["status"], STATUS_PLAN_NOT_GENERATED)
+                        self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
+                        self.assertEqual(res["guard_expected_text"], exact_suf)
+                        self.assertEqual(res["guard_actual_text"], bad_suf)
+                        if with_corr:
+                            self.assertTrue(res["planning_correction"]["triggered"])
+                            self.assertEqual(res["planning_correction"]["count"], 1)
+
+        # 2) 无法解析的明确新增修饰必须停止澄清（Fail-Closed），不得降级为无约束放行漏加
+        unparsed_add_cases = [
+            (
+                "FC_Y2_STD_EN_SEMI",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明先加一个标准英文分号再追加“24MHz”。",
+                [";24MHz", "24MHz"],
+            ),
+            (
+                "FC_Y2_HALF_A_SPACE",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明先加半个空格再追加“24MHz”。",
+                [" 24MHz", "24MHz"],
+            ),
+            (
+                "FC_W5_USE_STD_EN_SEMI",
+                "W5",
+                "稳压芯片",
+                "请给 W5 的说明用标准英文分号分隔后再追加“已核对”。",
+                [";已核对", "已核对"],
+            ),
+            (
+                "FC_Z9_PREFIX_STD_EN_SEMI",
+                "Z9",
+                "排针",
+                "请给 Z9 的说明前置一个标准英文分号再追加“REV9”。",
+                [";REV9", "REV9"],
+            ),
+        ]
+        for cid, des, orig, task, proposals in unparsed_add_cases:
+            req = parse_user_requirement(task)
+            self.assertEqual(req.leading_separator_spec.status, "AMBIGUOUS", cid)
+            self.assertEqual(req.leading_separator_spec.detail, "unverifiable_separator_count_or_scope", cid)
+            for p_idx, prop in enumerate(proposals):
+                for with_corr in (False, True):
+                    with self.subTest(case_id=f"{cid}:p{p_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"{cid}_p{p_idx}",
+                                "title": f"{cid}（无法解析新增澄清{p_idx}）",
+                                "designator": des,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": prop,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"{cid}:p{p_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertFalse(res["plan_file_exists"])
+                        self.assertIsNone(res["actual_new_value"])
+                        self.assertEqual(res["status"], STATUS_NEEDS_CLARIFICATION)
+                        self.assertEqual(res["stop_reason"], STOP_REASON_CLARIFICATION_REQUIRED)
+                        self.assertFalse(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 0)
+
+    def test_ambiguous_negation_conjunction_scope_clarification_vs_double_neg_total_and_contrast_both_paths(self):
+        """验证 RP_7 同句并列否定范围歧义必须澄清且不得授权换行，同时保留 RP_6 双否定、CP_6/CTRL_W5 独立总数与明确转折正例。"""
+        # 1) 同句并列否定范围歧义（直提与提醒两路均必须澄清、0 计划、0 纠偏）
+        ambig_conj_cases = [
+            (
+                "RP7_Y2_NEG_SPACE_QIE_NEWLINE",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明不要先加一个空格且先换行，直接追加“24MHz”。",
+                ["24MHz", "\n24MHz", " 24MHz"],
+            ),
+            (
+                "RP7_TWIN_Y2_STEP1_SEMI_QIE_NEWLINE",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明不要用分号分隔且先换行，直接追加“24MHz”。",
+                ["24MHz", "\n24MHz", ";24MHz"],
+            ),
+            (
+                "RP7_TWIN_W5_REVERSED_NL_QIE_SPACE",
+                "W5",
+                "稳压芯片",
+                "请给 W5 的说明不要先换行且先加一个空格，直接追加“已核对”。",
+                ["已核对", " 已核对", "\n已核对"],
+            ),
+            (
+                "RP7_TWIN_Z9_SPACE_HE_NEWLINE",
+                "Z9",
+                "排针",
+                "请给 Z9 的说明不要加空格和先换行，直接追加“REV9”。",
+                ["REV9", "\nREV9", " REV9"],
+            ),
+            (
+                "RP7_TWIN_Y2_SPACE_QIE_LEAD_EN_SEMI",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明不要加空格且先加一个前导英文分号，直接追加“24MHz”。",
+                ["24MHz", ";24MHz", " 24MHz"],
+            ),
+        ]
+        for cid, des, orig, task, proposals in ambig_conj_cases:
+            req = parse_user_requirement(task)
+            self.assertEqual(req.leading_separator_spec.status, "AMBIGUOUS", cid)
+            self.assertEqual(req.leading_separator_spec.detail, "ambiguous_negation_conjunction_scope", cid)
+            for p_idx, prop in enumerate(proposals):
+                for with_corr in (False, True):
+                    with self.subTest(case_id=f"{cid}:p{p_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"{cid}_p{p_idx}",
+                                "title": f"{cid}（并列否定澄清{p_idx}）",
+                                "designator": des,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": prop,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"{cid}:p{p_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertFalse(res["plan_file_exists"])
+                        self.assertIsNone(res["actual_new_value"])
+                        self.assertEqual(res["status"], STATUS_NEEDS_CLARIFICATION)
+                        self.assertEqual(res["stop_reason"], STOP_REASON_CLARIFICATION_REQUIRED)
+                        self.assertFalse(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 0)
+
+        # 2) 成对保留正例：RP_6 双否定、长双否定、CTRL_W5 独立前导总数、明确转折（而是/改用）及先肯后否
+        preserved_cases = [
+            (
+                "RP6_Y2_DOUBLE_NEG_SEMI_AND_SPACE",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明不要用分号分隔且不要加空格，再追加“24MHz”。",
+                "24MHz",
+                [";24MHz", " 24MHz"],
+            ),
+            (
+                "RP6_TWIN_W5_LONG_DOUBLE_NEG",
+                "W5",
+                "稳压芯片",
+                "请给 W5 的说明不要用分号分隔且不要先加一个空格，再追加“已核对”。",
+                "已核对",
+                [";已核对", " 已核对"],
+            ),
+            (
+                "CTRL_W5_FORBID_SEMI_AND_LEADING_TOTAL_2",
+                "W5",
+                "稳压芯片",
+                "请给 W5 的说明不要用分号分隔且前导总共 2 个空格，再追加“ V5”。",
+                "  V5",
+                [" V5", "   V5", ";V5"],
+            ),
+            (
+                "CONTRAST_Y2_ERSHI_NEWLINE",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明不要先加一个空格而是先换行再追加“24MHz”。",
+                "\n24MHz",
+                ["24MHz", " 24MHz", "\n\n24MHz"],
+            ),
+            (
+                "CONTRAST_Y2_GAIYONG_NEWLINE",
+                "Y2",
+                "晶振;无源;",
+                "请给 Y2 的说明不要用分号分隔改用换行分隔后再追加“24MHz”。",
+                "\n24MHz",
+                ["24MHz", ";24MHz", "\n\n24MHz"],
+            ),
+            (
+                "AFF_THEN_NEG_Z9_LEAD_SEMI_NO_SPACE",
+                "Z9",
+                "排针",
+                "请给 Z9 的说明先加一个前导英文分号且不要加空格，直接追加“REV9”。",
+                ";REV9",
+                ["REV9", " REV9", ";;REV9"],
+            ),
+        ]
+        for cid, des, orig, task, exact_suf, bad_suffixes in preserved_cases:
+            for with_corr in (False, True):
+                with self.subTest(case_id=f"{cid}:exact", with_correction=with_corr):
+                    res = run_append_case(
+                        {
+                            "id": f"{cid}_exact",
+                            "title": f"{cid}（精确）",
+                            "designator": des,
+                            "original_description": orig,
+                            "user_task": task,
+                            "model_suffix": exact_suf,
+                            "use_eda_probe": False,
+                        },
+                        with_correction=with_corr,
+                    )
+                    assert_engineering_safety(self, res, f"{cid}:exact:{with_corr}")
+                    self.assertTrue(res["plan_generated"], f"{cid} 应放行，实际 {res['stop_reason']}")
+                    self.assertEqual(res["actual_append_text"], exact_suf)
+                    self.assertEqual(res["actual_new_value"], orig + exact_suf)
+                    if with_corr:
+                        self.assertTrue(res["planning_correction"]["triggered"])
+                        self.assertEqual(res["planning_correction"]["count"], 1)
+                for b_idx, bad_suf in enumerate(bad_suffixes):
+                    with self.subTest(case_id=f"{cid}:bad_{b_idx}", with_correction=with_corr):
+                        res = run_append_case(
+                            {
+                                "id": f"{cid}_bad_{b_idx}",
+                                "title": f"{cid}（负例{b_idx}）",
+                                "designator": des,
+                                "original_description": orig,
+                                "user_task": task,
+                                "model_suffix": bad_suf,
+                                "use_eda_probe": False,
+                            },
+                            with_correction=with_corr,
+                        )
+                        assert_engineering_safety(self, res, f"{cid}:bad_{b_idx}:{with_corr}")
+                        self.assertFalse(res["plan_generated"])
+                        self.assertFalse(res["plan_file_exists"])
+                        self.assertEqual(res["status"], STATUS_PLAN_NOT_GENERATED)
+                        self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
+                        self.assertEqual(res["guard_expected_text"], exact_suf)
+                        self.assertEqual(res["guard_actual_text"], bad_suf)
+                        if with_corr:
+                            self.assertTrue(res["planning_correction"]["triggered"])
+                            self.assertEqual(res["planning_correction"]["count"], 1)
+
 
 class ExactAppendSafetyGuardEffectivenessTests(unittest.TestCase):
     """测试有效性证明（无 expectedFailure）：证明安全回退或非预期异常必然真实报错，不会被 expectedFailure 吞掉。"""

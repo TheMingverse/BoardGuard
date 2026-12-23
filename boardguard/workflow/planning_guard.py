@@ -367,8 +367,11 @@ _SEP_NEGATION_MARKER_RE = re.compile(
 )
 _SEP_NEG_SCOPE_TERMINATOR_RE = re.compile(
     r"(?:而是|但是|但|不过|可是|然而|反而|改用|改为|换成|"
-    r"(?:修改|改动|删改|删除|覆盖|替换|动|碰)(?:原(?:有|来|先)?(?:的)?(?:说明|内容|文本|文字|描述|工程|其他|其余)|[A-Za-z]{1,4}\d{1,5})\s*(?:并|并且|且|再|然后|接着|随后|同时)?|"
-    r"(?:空格|分号|换行符?|分隔符)(?:分隔|隔开|分开|连接|衔接)?\s*(?:并且|且))"
+    r"(?:修改|改动|删改|删除|覆盖|替换|动|碰)(?:原(?:有|来|先)?(?:的)?(?:说明|内容|文本|文字|描述|工程|其他|其余)|[A-Za-z]{1,4}\d{1,5})\s*(?:并|并且|且|再|然后|接着|随后|同时)?)"
+)
+# 已完成否定分隔符短语后紧跟并列连词（无明确转折词、无第二次否定）：独立总数/区间约束可开启新约束，普通分隔动作则否定范围歧义须澄清
+_SEP_COMPLETED_SEP_CONJ_RE = re.compile(
+    r"(?:空格|分号|换行符?|分隔符)(?:分隔|隔开|分开|连接|衔接)?\s*(?:并且|且|并|同时)"
 )
 # 三分语义证据：区分「明确既有背景」「强顺序/位置/总数新增动作」「祈使/处置框架」与「混合/省略不确定」
 _SEP_BG_STATE_EVIDENCE_RE = re.compile(
@@ -405,11 +408,13 @@ _SEP_VAGUE_NUM_PAT = (
 _SEP_EXTRA_PREFIX_RE = re.compile(rf"(?:{_SEP_EXTRA_CUE_PAT})\s*$")
 _SEP_EXTRA_INLINE_RE = re.compile(rf"(?:{_SEP_EXTRA_CUE_PAT})")
 _SEP_TOTAL_INLINE_RE = re.compile(rf"(?:{_SEP_TOTAL_CUE_PAT})")
+_SEP_OPT_LEAD_ADJ_PAT = r"(?:\s*前导(?:的)?)"
 _SEP_UNIT_MOD_PAT = (
     rf"(?:\s*(?:{_SEP_TOTAL_CUE_PAT}|{_SEP_EXTRA_CUE_PAT}))?"
+    rf"{_SEP_OPT_LEAD_ADJ_PAT}?"
     rf"(?:"
-    rf"\s*{_SEP_COUNT_OPT_PAT}(?:\s*{_SEP_WIDTH_MOD_PAT})?"
-    rf"|\s*{_SEP_WIDTH_MOD_PAT}(?:\s*的)?(?:\s*{_SEP_COUNT_OPT_PAT})?"
+    rf"\s*{_SEP_COUNT_OPT_PAT}{_SEP_OPT_LEAD_ADJ_PAT}?(?:\s*{_SEP_WIDTH_MOD_PAT}(?:\s*的)?)?{_SEP_OPT_LEAD_ADJ_PAT}?"
+    rf"|\s*{_SEP_WIDTH_MOD_PAT}(?:\s*的)?{_SEP_OPT_LEAD_ADJ_PAT}?(?:\s*{_SEP_COUNT_OPT_PAT})?{_SEP_OPT_LEAD_ADJ_PAT}?"
     rf")?"
 )
 _SEP_PRE_POS_PAT = rf"(?:先|(?:前面|最前面|开头|末尾|后面|之间|原文后|原说明后|说明后)(?:先)?|{_SEP_EXTRA_CUE_PAT})"
@@ -436,6 +441,21 @@ _SEP_STRONG_ADD_ACTION_RE = re.compile(
 _SEP_UNRESOLVED_TOTAL_OR_LEADING_RE = re.compile(
     rf"(?:(?:{_SEP_TOTAL_CUE_PAT})\s*(?:保留|保持|为|有|添?加|含)?\s*(?:(?:{_SEP_VAGUE_NUM_PAT})\s*个?|{_SEP_COUNT_OPT_PAT})?\s*(?:{_SEP_WIDTH_MOD_PAT})?\s*(?:前导|前置)?\s*(?:空格|分号|换行符?|分隔符))"
     rf"|(?:(?:前导|前置)\s*(?:{_SEP_TOTAL_CUE_PAT})?\s*(?:保留|保持|为|有|添?加|含)?\s*(?:(?:{_SEP_VAGUE_NUM_PAT})\s*个?|{_SEP_COUNT_OPT_PAT})\s*(?:{_SEP_WIDTH_MOD_PAT})?\s*(?:空格|分号|换行符?|分隔符))"
+)
+_SEP_UNRESOLVED_MOD_CHAR_PAT = (
+    r"(?:(?!(?:<<SPAN|追加|附加|拼接|补充|写入|填写|填入|检查|核对|查看|确认|保持|保留|原样|"
+    r"说明|描述|备注|内容|文字|文本|不要|不得|严禁|禁止|切勿|不能|不可|勿|无需|不用|不必|无须|"
+    r"且|并且|但是|但|不过|而是))[^，,。！？；;\r\n])"
+)
+_SEP_UNRESOLVED_EXPLICIT_ADD_RE = re.compile(
+    rf"(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}{_SEP_UNRESOLVED_MOD_CHAR_PAT}{{0,16}}(?:空格|分号|换行符?|分隔符))"
+    rf"|(?:前置(?:{_SEP_ADD_VERB_PAT})?{_SEP_UNRESOLVED_MOD_CHAR_PAT}{{0,16}}(?:空格|分号|换行符?|分隔符))"
+    rf"|(?:(?<![追附增])(?:添?加|加上|加|插入?){_SEP_UNRESOLVED_MOD_CHAR_PAT}{{0,16}}(?:空格|分号|换行符?|分隔符)(?=\s*(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着)))"
+    rf"|(?:(?:用|以|使用|通过){_SEP_UNRESOLVED_MOD_CHAR_PAT}{{0,16}}(?:空格|分号|换行符?|分隔符)(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?))"
+)
+_SEP_UNRESOLVED_MOD5_PREFIX_RE = re.compile(
+    rf"(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}|前置|用|以|使用|通过|(?<![追附增])(?:添?加|加上|加|插入?))"
+    rf"{_SEP_UNRESOLVED_MOD_CHAR_PAT}{{1,12}}$"
 )
 _SEP_CN_NUMERAL_MAP = {
     "零": 0,
@@ -486,39 +506,39 @@ _QUOTED_SEP_RE = re.compile(
     rf"(?:{_SEP_PRE_POS_PAT})(?:添?加|补充?|插入?|(?<![追附增])加(?:上)?)|"
     rf"前置|(?<![追附增填改换更修])(?:添加|加上|加|补|插入?))"
     rf"\s*(?P<count>{_SEP_COUNT_OPT_PAT})?"
-    rf"\s*(?P<label>(?:{_SEP_WIDTH_MOD_PAT})?(?:分号|空格|换行符?|分隔符))?"
+    rf"\s*(?P<label>{_SEP_OPT_LEAD_ADJ_PAT}?(?:\s*{_SEP_WIDTH_MOD_PAT}(?:\s*的)?)?{_SEP_OPT_LEAD_ADJ_PAT}?(?:分号|空格|换行符?|分隔符))?"
     r"\s*<<SPAN_(?P<sid>\d+)>>"
     r"(?:\s*(?P<tail>分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?|后再?|再|然后|接着))?"
 )
 _SPACE_SEP_RE = re.compile(
-    rf"(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}(?P<mod1>{_SEP_UNIT_MOD_PAT})\s*(?:前导\s*)?空格)"
+    rf"(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}(?P<mod1>{_SEP_UNIT_MOD_PAT})\s*空格)"
     rf"|(?:{_SEP_TOTAL_ACTION_PAT}(?P<mod_tot>{_SEP_UNIT_MOD_PAT})\s*空格)"
-    rf"|(?:{_SEP_TOTAL_PRE_UNIT_PAT}(?P<mod_tot2>{_SEP_UNIT_MOD_PAT})\s*(?:前导|前置)\s*空格)"
+    rf"|(?:{_SEP_TOTAL_PRE_UNIT_PAT}(?P<mod_tot2>{_SEP_UNIT_MOD_PAT}\s*(?:前导|前置)(?:的)?(?:\s*{_SEP_WIDTH_MOD_PAT}(?:\s*的)?)?)\s*空格)"
     rf"|(?:前置(?P<mod1b>{_SEP_UNIT_MOD_PAT})\s*空格)"
     rf"|(?:(?:{_SEP_PRE_POS_PAT})空\s*(?P<kcnt>{_SEP_COUNT_OPT_PAT})\s*格)"
     rf"|(?:(?:用|以|使用|通过)(?P<mod3>{_SEP_UNIT_MOD_PAT})\s*空格(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?)(?P<post3>后)?)"
-    rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<mod4>{_SEP_UNIT_MOD_PAT})\s*(?:前导\s*)?空格(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
+    rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<mod4>{_SEP_UNIT_MOD_PAT})\s*空格(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
     rf"|(?:(?P<mod5>{_SEP_UNIT_MOD_PAT})\s*空格(?:分隔|隔开)(?P<post5>后再?|再|后)?)"
 )
 _NEWLINE_SEP_RE = re.compile(
     rf"(?:(?:{_SEP_PRE_POS_PAT})(?:换(?:一|1|个)?行|另起一行|新起一行|新开一行))"
     r"|(?:(?:另起一行|新起一行|新开一行|起新行))"
     r"|(?:换(?:一|1)?行(?:后再?|再|然后|接着)(?:追加|附加|拼接|补充|写入|填写|填入|添加|加上|写|填|加))"
-    rf"|(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}(?P<mod1>{_SEP_UNIT_MOD_PAT})\s*(?:前导\s*)?换行符?)"
+    rf"|(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}(?P<mod1>{_SEP_UNIT_MOD_PAT})\s*换行符?)"
     rf"|(?:{_SEP_TOTAL_ACTION_PAT}(?P<mod_tot>{_SEP_UNIT_MOD_PAT})\s*换行符?)"
-    rf"|(?:{_SEP_TOTAL_PRE_UNIT_PAT}(?P<mod_tot2>{_SEP_UNIT_MOD_PAT})\s*(?:前导|前置)\s*换行符?)"
+    rf"|(?:{_SEP_TOTAL_PRE_UNIT_PAT}(?P<mod_tot2>{_SEP_UNIT_MOD_PAT}\s*(?:前导|前置)(?:的)?)\s*换行符?)"
     rf"|(?:前置(?P<mod1b>{_SEP_UNIT_MOD_PAT})\s*换行符?)"
     rf"|(?:(?:用|以|使用|通过)(?P<mod3>{_SEP_UNIT_MOD_PAT})\s*换行符?(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?)(?P<post3>后)?)"
-    rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<mod4>{_SEP_UNIT_MOD_PAT})\s*(?:前导\s*)?换行符?(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
+    rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<mod4>{_SEP_UNIT_MOD_PAT})\s*换行符?(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
     rf"|(?:(?P<mod5>{_SEP_UNIT_MOD_PAT})\s*换行符?(?:分隔|隔开)(?P<post5>后再?|再|后)?)"
 )
 _SEMICOLON_SEP_RE = re.compile(
-    rf"(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}(?P<mod1>{_SEP_UNIT_MOD_PAT})\s*(?:前导\s*)?分号)"
+    rf"(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}(?P<mod1>{_SEP_UNIT_MOD_PAT})\s*分号)"
     rf"|(?:{_SEP_TOTAL_ACTION_PAT}(?P<mod_tot>{_SEP_UNIT_MOD_PAT})\s*分号)"
-    rf"|(?:{_SEP_TOTAL_PRE_UNIT_PAT}(?P<mod_tot2>{_SEP_UNIT_MOD_PAT})\s*(?:前导|前置)\s*分号)"
+    rf"|(?:{_SEP_TOTAL_PRE_UNIT_PAT}(?P<mod_tot2>{_SEP_UNIT_MOD_PAT}\s*(?:前导|前置)(?:的)?(?:\s*{_SEP_WIDTH_MOD_PAT}(?:\s*的)?)?)\s*分号)"
     rf"|(?:前置(?P<mod1b>{_SEP_UNIT_MOD_PAT})\s*分号)"
     rf"|(?:(?:用|以|使用|通过)(?P<mod3>{_SEP_UNIT_MOD_PAT})\s*分号(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?)(?P<post3>后)?)"
-    rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<mod4>{_SEP_UNIT_MOD_PAT})\s*(?:前导\s*)?分号(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
+    rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<mod4>{_SEP_UNIT_MOD_PAT})\s*分号(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
     rf"|(?:(?P<mod5>{_SEP_UNIT_MOD_PAT})\s*分号(?:分隔|隔开)(?P<post5>后再?|再|后)?)"
 )
 
@@ -1174,21 +1194,42 @@ def _extract_precondition(raw_text, placeholder_text, spans, project_designators
     )
 
 
-def _is_negated_in_clause(clause, pos):
-    """基于子句内语法支配关系判断位置 `pos` 的分隔符动作是否处于否定指令作用域内。
+def _classify_negation_scope(raw_clause, neg_ref_clause, pos, *, allow_conj_new_constraint=False):
+    """基于子句内语法支配关系判断位置 `pos` 的分隔符动作与否定词的作用域关系。
 
-    不在固定字符窗口截断；副词（如“直接”“同时”）不会单独终止否定，仅当否定词与动作之间出现明确
-    转折/替换连词（如“而是/但/改用”）或已完成独立非分隔编辑动作时，否定作用域才终止。
+    返回：
+    - "NEGATED": 处于子句内明确否定作用域下，未遇转折终止或已完成分隔符后的并列连词；
+    - "AMBIGUOUS_CONJ": 同句前段否定分隔符、后段经“且/并且/并/同时”直接衔接另一分隔动作，
+      缺少明确转折词（如“而是/但/改用”）也缺少第二次否定，否定范围无法唯一判定，须澄清；
+    - "AFFIRMATIVE": 不处于否定作用域内（无前置否定、已遇转折终止，或允许并列连词后开启独立总数/区间约束）。
     """
-    before = clause[:pos]
-    neg_matches = list(_SEP_NEGATION_MARKER_RE.finditer(before))
-    if not neg_matches:
-        return False
-    last_neg = neg_matches[-1]
-    between = before[last_neg.end() :]
-    if _SEP_NEG_SCOPE_TERMINATOR_RE.search(between):
-        return False
-    return True
+
+    def _inspect(text):
+        before = text[:pos]
+        neg_matches = list(_SEP_NEGATION_MARKER_RE.finditer(before))
+        if not neg_matches:
+            return "NONE"
+        between = before[neg_matches[-1].end() :]
+        if _SEP_NEG_SCOPE_TERMINATOR_RE.search(between) or (between.endswith("改") and text[pos : pos + 1] == "用"):
+            return "TERMINATED"
+        if _SEP_COMPLETED_SEP_CONJ_RE.search(between):
+            return "CONJ_AFTER_SEP"
+        return "NEGATED"
+
+    ref_state = _inspect(neg_ref_clause)
+    if ref_state == "NEGATED":
+        return "NEGATED"
+    if ref_state == "CONJ_AFTER_SEP":
+        return "AFFIRMATIVE" if allow_conj_new_constraint else "AMBIGUOUS_CONJ"
+    if not allow_conj_new_constraint and raw_clause != neg_ref_clause:
+        if _inspect(raw_clause) in ("CONJ_AFTER_SEP", "NEGATED"):
+            return "AMBIGUOUS_CONJ"
+    return "AFFIRMATIVE"
+
+
+def _is_negated_in_clause(clause, pos):
+    """兼容辅助函数：判断位置 `pos` 是否处于单句明确否定作用域内。"""
+    return _classify_negation_scope(clause, clause, pos) == "NEGATED"
 
 
 def _is_attributive_separator_match(clause, match_end):
@@ -1361,7 +1402,8 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
             if _is_attributive_separator_match(working_clause, choice_m.end()):
                 continue
             choice_spans_to_mask.append(choice_m.span())
-            if _is_negated_in_clause(neg_ref_clause, choice_m.start()):
+            choice_neg = _classify_negation_scope(clause, neg_ref_clause, choice_m.start(), allow_conj_new_constraint=False)
+            if choice_neg == "NEGATED":
                 matched_choice = choice_m.group(0)
                 if "空格" in matched_choice:
                     forbidden_kinds.add("space")
@@ -1371,6 +1413,8 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
                     forbidden_kinds.add("semicolon")
                 if "分隔符" in matched_choice:
                     forbidden_kinds.add("any")
+            elif choice_neg == "AMBIGUOUS_CONJ":
+                ambiguous_detail = ambiguous_detail or "ambiguous_negation_conjunction_scope"
             else:
                 ambiguous_detail = ambiguous_detail or "ambiguous_separator_choice"
         if choice_spans_to_mask:
@@ -1382,7 +1426,8 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
             if _is_attributive_separator_match(working_clause, conj_m.end()):
                 continue
             conj_spans_to_mask.append(conj_m.span())
-            if _is_negated_in_clause(neg_ref_clause, conj_m.start()):
+            conj_neg = _classify_negation_scope(clause, neg_ref_clause, conj_m.start(), allow_conj_new_constraint=False)
+            if conj_neg == "NEGATED":
                 matched_conj = conj_m.group(0)
                 if "空格" in matched_conj:
                     forbidden_kinds.add("space")
@@ -1390,6 +1435,8 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
                     forbidden_kinds.add("newline")
                 if "分号" in matched_conj:
                     forbidden_kinds.add("semicolon")
+            elif conj_neg == "AMBIGUOUS_CONJ":
+                ambiguous_detail = ambiguous_detail or "ambiguous_negation_conjunction_scope"
             else:
                 conflict_detail = conflict_detail or "conflicting_explicit_separators"
         if conj_spans_to_mask:
@@ -1431,7 +1478,8 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
             if not is_sep_usage:
                 continue
 
-            if _is_negated_in_clause(neg_ref_clause, qm.start()):
+            q_neg = _classify_negation_scope(clause, neg_ref_clause, qm.start(), allow_conj_new_constraint=False)
+            if q_neg == "NEGATED":
                 sp.role = "forbidden_value"
                 if sp.inner in (";", "；") or "分号" in label:
                     forbidden_kinds.add("semicolon")
@@ -1442,6 +1490,11 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
                 else:
                     forbidden_kinds.add(f"literal:{sp.inner}")
                 quoted_spans_to_mask.append((qm.start(), qm.end()))
+                continue
+            if q_neg == "AMBIGUOUS_CONJ":
+                sp.role = "separator_value"
+                quoted_spans_to_mask.append((qm.start(), qm.end()))
+                ambiguous_detail = ambiguous_detail or "ambiguous_negation_conjunction_scope"
                 continue
 
             prefix_before = working_clause[: qm.start()]
@@ -1517,7 +1570,7 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
             if _is_attributive_separator_match(working_clause, vague_m.end()):
                 continue
             vague_spans_to_mask.append(vague_m.span())
-            if not _is_negated_in_clause(neg_ref_clause, vague_m.start()):
+            if _classify_negation_scope(clause, neg_ref_clause, vague_m.start(), allow_conj_new_constraint=True) != "NEGATED":
                 ambiguous_detail = ambiguous_detail or "unspecified_or_vague_separator"
         if vague_spans_to_mask:
             working_clause = _mask_spans_with_spaces(working_clause, vague_spans_to_mask)
@@ -1526,6 +1579,8 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
         resolved_sep_spans = []
         for sm in _SPACE_SEP_RE.finditer(working_clause):
             if _is_attributive_separator_match(working_clause, sm.end()):
+                continue
+            if sm.group("mod5") is not None and _SEP_UNRESOLVED_MOD5_PREFIX_RE.search(working_clause[: sm.start()]):
                 continue
             mod_tot = sm.group("mod_tot")
             mod_tot2 = sm.group("mod_tot2")
@@ -1546,8 +1601,14 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
                 )
             )
             resolved_sep_spans.append(sm.span())
-            if _is_negated_in_clause(neg_ref_clause, sm.start()):
+            space_neg = _classify_negation_scope(
+                clause, neg_ref_clause, sm.start(), allow_conj_new_constraint=is_total_branch
+            )
+            if space_neg == "NEGATED":
                 forbidden_kinds.add("space")
+                continue
+            if space_neg == "AMBIGUOUS_CONJ":
+                ambiguous_detail = ambiguous_detail or "ambiguous_negation_conjunction_scope"
                 continue
             is_strong_m = bool(
                 sm.group("mod1") is not None
@@ -1600,6 +1661,8 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
         for nm in _NEWLINE_SEP_RE.finditer(working_clause):
             if _is_attributive_separator_match(working_clause, nm.end()):
                 continue
+            if nm.group("mod5") is not None and _SEP_UNRESOLVED_MOD5_PREFIX_RE.search(working_clause[: nm.start()]):
+                continue
             mod_tot = nm.group("mod_tot")
             mod_tot2 = nm.group("mod_tot2")
             mod1b = nm.group("mod1b")
@@ -1625,8 +1688,14 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
             if is_bare_newline_verb and _is_non_add_newline_noun_prefix(working_clause, nm.start()):
                 continue
             resolved_sep_spans.append(nm.span())
-            if _is_negated_in_clause(neg_ref_clause, nm.start()):
+            nl_neg = _classify_negation_scope(
+                clause, neg_ref_clause, nm.start(), allow_conj_new_constraint=is_total_branch
+            )
+            if nl_neg == "NEGATED":
                 forbidden_kinds.add("newline")
+                continue
+            if nl_neg == "AMBIGUOUS_CONJ":
+                ambiguous_detail = ambiguous_detail or "ambiguous_negation_conjunction_scope"
                 continue
             is_strong_m = bool(
                 (
@@ -1676,6 +1745,8 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
         for cm in _SEMICOLON_SEP_RE.finditer(working_clause):
             if _is_attributive_separator_match(working_clause, cm.end()):
                 continue
+            if cm.group("mod5") is not None and _SEP_UNRESOLVED_MOD5_PREFIX_RE.search(working_clause[: cm.start()]):
+                continue
             mod_tot = cm.group("mod_tot")
             mod_tot2 = cm.group("mod_tot2")
             mod1b = cm.group("mod1b")
@@ -1690,8 +1761,14 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
                 )
             )
             resolved_sep_spans.append(cm.span())
-            if _is_negated_in_clause(neg_ref_clause, cm.start()):
+            semi_neg = _classify_negation_scope(
+                clause, neg_ref_clause, cm.start(), allow_conj_new_constraint=is_total_branch
+            )
+            if semi_neg == "NEGATED":
                 forbidden_kinds.add("semicolon")
+                continue
+            if semi_neg == "AMBIGUOUS_CONJ":
+                ambiguous_detail = ambiguous_detail or "ambiguous_negation_conjunction_scope"
                 continue
             is_strong_m = bool(
                 cm.group("mod1") is not None
@@ -1744,11 +1821,31 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
             working_clause = _mask_spans_with_spaces(working_clause, resolved_sep_spans)
 
         # 6b. 整体收口兜底（Fail-Closed）：无条件检查子句中已屏蔽已消解约束后的剩余文本，
-        #     禁止因已解析一项约束而跳过同句其他未消解的总数/前导数量限制。
+        #     禁止因已解析一项约束而跳过同句其他未消解的总数/前导数量限制，也禁止无法解析的明确新增静默降级为无约束。
         for unres_m in _SEP_UNRESOLVED_TOTAL_OR_LEADING_RE.finditer(working_clause):
             if _is_attributive_separator_match(working_clause, unres_m.end()):
                 continue
-            if _is_negated_in_clause(neg_ref_clause, unres_m.start()):
+            if _classify_negation_scope(clause, neg_ref_clause, unres_m.start(), allow_conj_new_constraint=True) == "NEGATED":
+                continue
+            ambiguous_detail = ambiguous_detail or "unverifiable_separator_count_or_scope"
+
+        for unres_add_m in _SEP_UNRESOLVED_EXPLICIT_ADD_RE.finditer(working_clause):
+            if _is_attributive_separator_match(working_clause, unres_add_m.end()):
+                continue
+            add_neg = _classify_negation_scope(clause, neg_ref_clause, unres_add_m.start(), allow_conj_new_constraint=False)
+            if add_neg == "NEGATED":
+                matched_add = unres_add_m.group(0)
+                if "空格" in matched_add:
+                    forbidden_kinds.add("space")
+                if "分号" in matched_add:
+                    forbidden_kinds.add("semicolon")
+                if "换行" in matched_add:
+                    forbidden_kinds.add("newline")
+                if "分隔符" in matched_add:
+                    forbidden_kinds.add("any")
+                continue
+            if add_neg == "AMBIGUOUS_CONJ":
+                ambiguous_detail = ambiguous_detail or "ambiguous_negation_conjunction_scope"
                 continue
             ambiguous_detail = ambiguous_detail or "unverifiable_separator_count_or_scope"
 
@@ -3118,7 +3215,8 @@ def assess_planning_readiness(
                 "empty_quoted_separator": "任务中引号指定的分隔符为空，无法确定是否需要前置分隔符",
                 "leading_separator_overlaps_quoted_prefix": "指令要求添加前置分隔符，但引号内正文开头已包含同族/重叠分隔字符；为避免重复添加或删减正文，请明确最终总数或是否额外添加",
                 "ambiguous_separator_background_or_directive": "任务中提及了分隔符，但当前表述无法可靠区分是对原有说明格式的背景描述，还是要求在本次追加前新添加该分隔符；请明确是否需要在追加内容前新加分隔符以及具体符号",
-                "unverifiable_separator_count_or_scope": "任务中提及了分隔符数量或总数约束，但当前表述无法可靠确定具体数量或是否仅约束本次追加的前导部分；请明确写清前导分隔符的精确数量或直接写出完整追加文字",
+                "unverifiable_separator_count_or_scope": "任务中提及了分隔符数量、修饰语或总数约束，但当前表述无法可靠确定唯一字符或作用范围；请明确写清前导分隔符的具体字符与数量，或直接写出完整追加文字",
+                "ambiguous_negation_conjunction_scope": "任务在同一分句中将否定分隔符与另一分隔动作通过并列连词相连，当前无法唯一判断后一项动作属于禁止范围还是需要新增；请拆句或使用“而是/改用/也不要”明确表达后重试",
             }
             reason_desc = ambig_hints.get(sep_spec.detail, "当前任务中的前置分隔符要求不够明确，需要澄清")
             return {
