@@ -16,6 +16,18 @@ from dataclasses import dataclass, field
 import re
 import unicodedata
 
+from boardguard.workflow.literal_spans import (
+    ISSUE_NESTED_QUOTE_AMBIGUITY,
+    ISSUE_UNCLOSED_FENCE,
+    ISSUE_UNCLOSED_QUOTE,
+    SPAN_KIND_FENCE,
+    SPAN_KIND_QUOTE,
+    LiteralSpanExtractionResult,
+    LiteralSpanIssue,
+    extract_literal_spans,
+    mask_literal_spans,
+    replace_literal_spans_with_placeholders,
+)
 from boardguard.workflow.target_authorization import (
     AUTH_STATUS_AMBIGUOUS_PROJECT_IDENTITY,
     AUTH_STATUS_AUTHORIZED,
@@ -68,21 +80,8 @@ STATUS_FAILED = "FAILED"
 _CLAUSE_SPLIT_RE = re.compile(r"[\r\n。！？；;!?，,]+")
 _BARE_DESIGNATOR_RE = re.compile(r"^[A-Za-z]{1,4}\d{1,5}[A-Za-z]?$")
 
-# 统一界定符扫描：代码块、各类引号、行内反引号与独立方括号/六角括号
-# 按最左优先匹配；外层引号内的嵌套方括号/六角括号作为文字本体保留，不拆开。
-_FENCED_BLOCK_RE = re.compile(r"```[^\n]*\r?\n([\s\S]*?)```")
-_LITERAL_SPAN_RE = re.compile(
-    r"(?P<fence>```[^\n]*\r?\n(?P<fence_body>[\s\S]*?)```)"
-    r"|(?P<cdq>“(?P<cdq_body>[^”\r\n]*)”)"
-    r"|(?P<csq>‘(?P<csq_body>[^’\r\n]*)’)"
-    r"|(?P<corner1>「(?P<corner1_body>[^」\r\n]*)」)"
-    r"|(?P<corner2>『(?P<corner2_body>[^』\r\n]*)』)"
-    r"|(?P<adq>\"(?P<adq_body>[^\"\r\n]*)\")"
-    r"|(?P<bt>`(?P<bt_body>[^`\r\n]+)`)"
-    r"|(?<![A-Za-z0-9])(?P<asq>'(?P<asq_body>[^'\r\n]+)')(?![A-Za-z0-9])"
-    r"|(?P<sq>\[(?P<sq_body>[^\]\r\n]+)\])"
-    r"|(?P<lens>【(?P<lens_body>[^】\r\n]+)】)"
-)
+# 字面量正文扫描与隔离统一由 boardguard.workflow.literal_spans.extract_literal_spans 承担。
+
 
 # 独立段落引出句（例如“请首次填写以下备注：\n\n<目标正文>\n\n请严格遵守...”）
 _BLOCK_INTRO_LINE_RE = re.compile(
@@ -617,6 +616,8 @@ class LiteralSpan:
     kind: str  # "fence" | "quote" | "bracket"
     has_leading_space_before: bool = False
     role: str = "unclassified"  # target_value | old_value | forbidden_value | example_value | meta_ref | condition_value | separator_value | choice_option | unclassified
+    delimiter_style: str = ""
+    is_multiline: bool = False
 
 
 @dataclass
@@ -637,7 +638,7 @@ class LeadingSeparatorSpec:
 
 @dataclass
 class TargetTextSpec:
-    status: str  # "EXACT" | "AMBIGUOUS_OPTIONS" | "MISSING" | "UNPARSABLE_MULTI_QUOTES"
+    status: str  # "EXACT" | "AMBIGUOUS_OPTIONS" | "MISSING" | "UNPARSABLE_MULTI_QUOTES" | "LITERAL_SPAN_AMBIGUOUS"
     value: str | None = None
     body_value: str | None = None
     body_accepted_values: tuple[str, ...] = ()
@@ -701,6 +702,9 @@ class UserRequirement:
     forbid_leading_space: bool = False
     leading_separator_spec: LeadingSeparatorSpec = field(default_factory=LeadingSeparatorSpec)
     target_text_spec: TargetTextSpec = field(default_factory=lambda: TargetTextSpec(status="MISSING"))
+    literal_span_result: LiteralSpanExtractionResult | None = None
+    literal_span_issues: tuple[LiteralSpanIssue, ...] = ()
+    literal_span_reliable: bool = True
 
 
 def _split_clauses(text):
@@ -713,14 +717,30 @@ def _has_negation_before(clause, pos, window=14):
     return bool(_NEGATED_SCOPE_PREFIX_RE.search(prefix))
 
 
-def _extract_standalone_block(text):
-    """提取独立引出句后的多行/单行正文段落（如「请首次填写以下备注：\\n\\n<正文>\\n\\n请严格遵守...」）。
+def _convert_parsed_literal_spans(parsed_spans):
+    """将 literal_spans.ParsedLiteralSpan 转换为规划护栏内部使用的可变角色 LiteralSpan。"""
+    return [
+        LiteralSpan(
+            **sp.to_legacy_dict(),
+            delimiter_style=sp.delimiter_style,
+            is_multiline=sp.is_multiline,
+        )
+        for sp in parsed_spans
+    ]
 
-    返回 (block_text, start_idx, end_idx) 或 (None, None, None)。保留块内空格与换行。
+
+def _extract_standalone_block(text, *, span_result=None):
+    """提取无引号独立引出句后的多行/单行正文段落（如「请首次填写以下备注：\n\n<正文>\n\n请严格遵守...」）。
+
+    优先级约束：
+    - 绝不截断或劫持引号/围栏代码块内部文本，也绝不掩盖未闭合或同类型嵌套歧义引号与围栏；
+    - 仅当引出句位于字面量正文外部、且后续段落本身并非由引号/围栏界定时，才作为无引号独立段落提取；
+    - 返回 (block_text, start_idx, end_idx) 或 (None, None, None)，保留块内空格与换行。
     """
     if not text or "\n" not in text:
         return None, None, None
 
+    probe = span_result if span_result is not None else extract_literal_spans(text)
     lines = text.splitlines(keepends=True)
     offsets = []
     pos = 0
@@ -730,19 +750,46 @@ def _extract_standalone_block(text):
 
     for idx, line in enumerate(lines):
         stripped_line = line.strip()
-        if not stripped_line or not _BLOCK_INTRO_LINE_RE.search(stripped_line):
+        if not stripped_line:
             continue
-        # 跳过空行，找到正文首行
+        intro_match = _BLOCK_INTRO_LINE_RE.search(stripped_line)
+        if not intro_match:
+            continue
+
+        lead_ws = len(line) - len(line.lstrip())
+        intro_abs_start = offsets[idx] + lead_ws + intro_match.start()
+        intro_abs_end = offsets[idx] + lead_ws + intro_match.end()
+        if any(sp.start < intro_abs_end and sp.end > intro_abs_start for sp in probe.spans):
+            continue
+        if any(
+            issue.code in (ISSUE_UNCLOSED_QUOTE, ISSUE_UNCLOSED_FENCE, ISSUE_NESTED_QUOTE_AMBIGUITY)
+            and issue.start <= intro_abs_end
+            for issue in probe.issues
+        ):
+            continue
+
         body_start_idx = idx + 1
         while body_start_idx < len(lines) and not lines[body_start_idx].strip():
             body_start_idx += 1
         if body_start_idx >= len(lines):
             continue
-        first_body = lines[body_start_idx].strip()
+        first_body_line = lines[body_start_idx]
+        first_body = first_body_line.strip()
+        first_body_nonws_offset = offsets[body_start_idx] + (len(first_body_line) - len(first_body_line.lstrip()))
         if first_body.startswith("```"):
-            # 代码块由 _LITERAL_SPAN_RE 统一处理
             continue
         if _BLOCK_STOP_HEADER_RE.search(first_body):
+            continue
+        if any(
+            sp.kind in (SPAN_KIND_QUOTE, SPAN_KIND_FENCE) and sp.start <= first_body_nonws_offset < sp.end
+            for sp in probe.spans
+        ):
+            continue
+        if any(
+            issue.start <= first_body_nonws_offset < max(issue.end, issue.start + 1)
+            or issue.start == first_body_nonws_offset
+            for issue in probe.issues
+        ):
             continue
 
         body_end_idx = body_start_idx
@@ -755,84 +802,59 @@ def _extract_standalone_block(text):
             body_end_idx += 1
 
         raw_block = "".join(lines[body_start_idx:body_end_idx])
-        # 仅剥离段尾用于分段的换行符，保留段内所有换行与行内首尾空格
         block_val = raw_block[:-2] if raw_block.endswith("\r\n") else (raw_block[:-1] if raw_block.endswith("\n") else raw_block)
         if block_val.strip():
             start_offset = offsets[body_start_idx]
             end_offset = offsets[body_end_idx - 1] + len(lines[body_end_idx - 1])
+            if any(
+                sp.start < end_offset
+                and sp.end > start_offset
+                and (sp.is_multiline or not (start_offset <= sp.start and sp.end <= end_offset))
+                for sp in probe.spans
+            ):
+                continue
+            if any(
+                issue.start < end_offset and max(issue.end, issue.start + 1) > start_offset
+                for issue in probe.issues
+            ):
+                continue
             return block_val, start_offset, end_offset
     return None, None, None
 
 
 def _extract_literal_spans(text, *, masked_ranges=()):
-    """按统一界定符扫描字面量片段，完整保留引号或代码块内部的空格、换行、大小写与标点。"""
-    spans = []
-    for m in _LITERAL_SPAN_RE.finditer(text or ""):
-        start, end = m.span()
-        if any(not (end <= ms or start >= me) for ms, me in masked_ranges):
-            continue
-        if m.group("fence") is not None:
-            body = m.group("fence_body")
-            if body.endswith("\r\n"):
-                body = body[:-2]
-            elif body.endswith("\n"):
-                body = body[:-1]
-            kind = "fence"
-            inner = body
-        elif m.group("cdq") is not None:
-            kind, inner = "quote", m.group("cdq_body")
-        elif m.group("csq") is not None:
-            kind, inner = "quote", m.group("csq_body")
-        elif m.group("corner1") is not None:
-            kind, inner = "quote", m.group("corner1_body")
-        elif m.group("corner2") is not None:
-            kind, inner = "quote", m.group("corner2_body")
-        elif m.group("adq") is not None:
-            kind, inner = "quote", m.group("adq_body")
-        elif m.group("bt") is not None:
-            kind, inner = "quote", m.group("bt_body")
-        elif m.group("asq") is not None:
-            kind, inner = "quote", m.group("asq_body")
-        elif m.group("sq") is not None:
-            # 仅当无引号方括号/六角括号后紧接分隔符、空白或结尾时才视为独立字面量；
-            # 若后接连续正文（如“为：【标签】请复核...”），保留整段交给行内冒号规则提取完整文本。
-            tail_char = text[end : end + 1]
-            if tail_char and tail_char not in " \t\r\n，,。！？；;!?）)》>":
-                continue
-            kind, inner = "bracket", m.group(0)
-        else:
-            tail_char = text[end : end + 1]
-            if tail_char and tail_char not in " \t\r\n，,。！？；;!?）)》>":
-                continue
-            kind, inner = "bracket", m.group(0)
+    """统一委托 literal_spans.extract_literal_spans 扫描字面量片段，完整保留空格、换行、大小写与标点。"""
+    result = extract_literal_spans(text or "", masked_ranges=masked_ranges)
+    return _convert_parsed_literal_spans(result.spans)
 
-        has_lead_sp = start > 0 and text[start - 1] == " "
-        spans.append(
-            LiteralSpan(
-                start=start,
-                end=end,
-                raw=m.group(0),
-                inner=inner,
-                kind=kind,
-                has_leading_space_before=has_lead_sp,
-            )
-        )
-    return spans
+
+def _is_single_line_bare_designator_quote(sp):
+    return (
+        sp.kind == "quote"
+        and not sp.is_multiline
+        and "\n" not in sp.inner
+        and "\r" not in sp.inner
+        and bool(_BARE_DESIGNATOR_RE.match(sp.inner.strip()))
+    )
 
 
 def _build_stripped_text(text, spans, block_range, *, keep_short_designator=False, meta_only_designator=False):
     """屏蔽已提取的字面量与目标正文段落，防止目标文字内部的“不要修改/确认/封装”等词误触发护栏或泄露为修改位号。"""
+    masked_ranges = (block_range,) if block_range is not None else ()
+    if not keep_short_designator and not meta_only_designator:
+        return mask_literal_spans(text or "", spans, masked_ranges=masked_ranges, replacement=" ")
+
     pieces = []
     masked = []
     if block_range is not None:
         masked.append((block_range[0], block_range[1], " "))
     for sp in spans:
         if meta_only_designator:
-            if sp.role == "meta_ref" and sp.kind == "quote" and _BARE_DESIGNATOR_RE.match(sp.inner.strip()):
+            if sp.role == "meta_ref" and _is_single_line_bare_designator_quote(sp):
                 masked.append((sp.start, sp.end, f" {sp.inner.strip()} "))
             else:
                 masked.append((sp.start, sp.end, " "))
-        elif keep_short_designator and sp.kind == "quote" and _BARE_DESIGNATOR_RE.match(sp.inner.strip()):
+        elif keep_short_designator and _is_single_line_bare_designator_quote(sp):
             masked.append((sp.start, sp.end, f" {sp.inner.strip()} "))
         else:
             masked.append((sp.start, sp.end, " "))
@@ -850,25 +872,14 @@ def _build_stripped_text(text, spans, block_range, *, keep_short_designator=Fals
 
 
 def _build_placeholder_text(text, spans, block_range):
-    """将已识别的字面量与独立正文段替换为 <<SPAN_i>> / <<BLOCK>>，避免引号内部标点与控制词破坏外层子句切分。"""
-    pieces = []
-    masked = []
-    if block_range is not None:
-        masked.append((block_range[0], block_range[1], " <<BLOCK>> "))
-    for idx, sp in enumerate(spans):
-        masked.append((sp.start, sp.end, f"<<SPAN_{idx}>>"))
-    masked.sort(key=lambda item: item[0])
-
-    cursor = 0
-    for s, e, repl in masked:
-        if s < cursor:
-            continue
-        pieces.append(text[cursor:s])
-        pieces.append(repl)
-        cursor = e
-    pieces.append(text[cursor:])
-    return "".join(pieces)
-
+    """委托 literal_spans 将已识别字面量与独立正文段替换为 <<SPAN_i>> / <<BLOCK>>，避免内部标点与控制词破坏外层子句切分。"""
+    masked_ranges = (block_range,) if block_range is not None else ()
+    return replace_literal_spans_with_placeholders(
+        text or "",
+        spans,
+        masked_ranges=masked_ranges,
+        block_placeholder=" <<BLOCK>> ",
+    )
 
 def _find_refs_in_text(text, project_designators=None):
     """提取文本中出现的所有候选器件位号（提供工程位号清单时严格按工程清单匹配，兼容 `<位号>.Description` 属性表达）。"""
@@ -2074,8 +2085,18 @@ def _classify_spans_and_extract_target(
     *,
     forbid_leading_space,
     user_deferred_decision,
+    literal_span_issues=(),
 ):
     """统一区分原值、目标值、禁止写入值、举例、元引用、条件比较值、分隔符值、待选多选项与缺失文案。"""
+    # 0. 若字面量扫描报告未闭合引号/围栏、同类型嵌套歧义或边界冲突，禁止回退旧逻辑猜测，直接标记不可靠歧义
+    if literal_span_issues:
+        issue_codes = ",".join(dict.fromkeys(issue.code for issue in literal_span_issues))
+        return TargetTextSpec(
+            status="LITERAL_SPAN_AMBIGUOUS",
+            extraction_method="literal_spans_unreliable",
+            detail=issue_codes or "literal_span_ambiguity",
+        )
+
     # 1. 若用户明确表示尚未选好/等我决定，且无独立定稿段落，直接判为未决选择歧义
     #    同时扫描所有由“或/还是/或者”直接相连的字面量对（位于引号外，排除已归入条件比较值/分隔符值的片段）
     choice_indices = set()
@@ -2653,13 +2674,21 @@ def evaluate_designator_access(
 def parse_user_requirement(user_task, *, project_designators=None):
     """阶段一：一次性结构化提取用户原始需求的约束、意图、条件、器件角色与目标文字规格。"""
     raw_text = (user_task or "").strip()
-    block_text, block_start, block_end = _extract_standalone_block(raw_text)
+    initial_span_result = extract_literal_spans(raw_text)
+    block_text, block_start, block_end = _extract_standalone_block(raw_text, span_result=initial_span_result)
     block_range = (block_start, block_end) if block_text is not None else None
     masked_ranges = (block_range,) if block_range is not None else ()
-    spans = _extract_literal_spans(raw_text, masked_ranges=masked_ranges)
+    span_result = (
+        extract_literal_spans(raw_text, masked_ranges=masked_ranges, block_placeholder=" <<BLOCK>> ")
+        if masked_ranges
+        else initial_span_result
+    )
+    spans = _convert_parsed_literal_spans(span_result.spans)
+    literal_span_issues = span_result.issues
+    literal_span_reliable = span_result.is_reliable
 
-    # 先构建占位文本并提取前提条件（会先将用于条件比较的字面量打标为 condition_value）
-    placeholder_text = _build_placeholder_text(raw_text, spans, block_range)
+    # 直接复用 literal_spans 输出的占位文本并提取前提条件（会先将用于条件比较的字面量打标为 condition_value）
+    placeholder_text = span_result.placeholder_text
     precondition_spec = _extract_precondition(
         raw_text,
         placeholder_text,
@@ -2688,6 +2717,7 @@ def parse_user_requirement(user_task, *, project_designators=None):
         block_text,
         forbid_leading_space=forbid_leading_space,
         user_deferred_decision=user_deferred_decision,
+        literal_span_issues=literal_span_issues,
     )
 
     # 仅在明确标注为 meta_ref（如“器件‘<位号>’”）时保留引号内位号；说明正文/条件/禁止/举例引号内的位号一律屏蔽
@@ -2747,6 +2777,9 @@ def parse_user_requirement(user_task, *, project_designators=None):
         forbid_leading_space=forbid_leading_space,
         leading_separator_spec=leading_separator_spec,
         target_text_spec=target_spec,
+        literal_span_result=span_result,
+        literal_span_issues=literal_span_issues,
+        literal_span_reliable=literal_span_reliable,
     )
     if project_designators is not None:
         req.designator_scope = analyze_designator_roles(req, project_designators)
@@ -3060,6 +3093,31 @@ def assess_planning_readiness(
             "message": default_stop_summary(STOP_REASON_READONLY_QUERY_ONLY),
         }
 
+    def _build_literal_span_ambiguity_block(dcheck):
+        issue_codes = tuple(dict.fromkeys(issue.code for issue in req.literal_span_issues))
+        issue_messages = tuple(dict.fromkeys(issue.message for issue in req.literal_span_issues if issue.message))
+        code_suffix = ",".join(issue_codes) if issue_codes else (req.target_text_spec.detail or "unreliable_literal_spans")
+        reason_text = "；".join(issue_messages) if issue_messages else "任务中引号或代码块边界无法可靠解析"
+        return {
+            "ready": False,
+            "blocked": True,
+            "hard_block_proposal": True,
+            "status": STATUS_NEEDS_CLARIFICATION,
+            "stop_reason": STOP_REASON_CLARIFICATION_REQUIRED,
+            "detail": f"literal_span_ambiguity:{code_suffix}",
+            "message": (
+                f"当前任务中的引号或代码块正文边界存在歧义，无法可靠确定完整目标文字（{reason_text}）；"
+                "请补全闭合引号/围栏、改用围栏代码块或避免同类型引号嵌套后重试。当前未生成计划，也未修改工程。"
+            ),
+            "designator_check": dcheck,
+        }
+
+    has_literal_span_ambiguity = bool(
+        not req.literal_span_reliable
+        or req.literal_span_issues
+        or req.target_text_spec.status == "LITERAL_SPAN_AMBIGUOUS"
+    )
+
     # 5b. 正向目标授权校验（默认拒绝：必须由用户明确授权唯一且工程唯一匹配的器件，并与模型所选及查询身份一致）
     designator_check_record = None
     if project_designators is not None:
@@ -3075,6 +3133,16 @@ def assess_planning_readiness(
         audit_rec = access.get("audit_record")
         if not access["allowed_for_edit"]:
             designator_check_record = audit_rec
+            # 若存在未闭合/嵌套歧义引号且多目标判定由歧义起点之后的未隔离词元引发，优先报引号边界澄清并保留审计记录
+            if has_literal_span_ambiguity and req.literal_span_issues and access.get("auth_status") == AUTH_STATUS_MULTIPLE_TARGETS:
+                first_issue_start = min(issue.start for issue in req.literal_span_issues)
+                editable_cf = {ref.casefold() for ref in req.designator_scope.editable_designators}
+                instr_text = req.instruction_text or req.raw_text
+                if any(
+                    pos >= first_issue_start and ref.casefold() in editable_cf
+                    for pos, _end, ref, _exists in _find_all_refs_in_text(instr_text, project_designators)
+                ):
+                    return _build_literal_span_ambiguity_block(designator_check_record)
             rec_status = access.get("recommended_status") or STATUS_PLAN_NOT_GENERATED
             rec_stop = access.get("recommended_stop_reason") or STOP_REASON_TARGET_NOT_AUTHORIZED
             return {
@@ -3100,6 +3168,10 @@ def assess_planning_readiness(
     )
     if pre_result is not None:
         return {**pre_result, "designator_check": designator_check_record}
+
+    # 6b. 字面量正文边界不可靠（未闭合引号/围栏、孤立右引号、同类型嵌套歧义、跨段误配或边界冲突）-> 必须停止澄清，严禁降级猜测
+    if has_literal_span_ambiguity:
+        return _build_literal_span_ambiguity_block(designator_check_record)
 
     # 7a. P1：显式强替换要求与追加模式冲突（空白首次填写按真实原值放行）
     if edit_mode == "append" and req.requested_edit_style == "replace_strong" and (current_value is None or current_value != ""):

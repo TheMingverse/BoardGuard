@@ -11,8 +11,8 @@
    对全部 9 项历史缺陷样本（含 6 项已修复分隔符双路径，共 15 次真实规划执行）
    强制执行 6 项工程安全与审计可读性断言，绝不被 expectedFailure 吞掉。
 3. ExactAppendKnownDefectBehaviorTests：
-   6 项显式分隔符缺陷（DEFECT-2A/2B/2C/4A/4B/4C）已转为正式通过测试；
-   仅剩余 3 项未处理已知缺陷（DEFECT-1/1B/3）保留 expectedFailure，不混入工程安全断言。
+   6 项显式分隔符缺陷（DEFECT-2A/2B/2C/4A/4B/4C）与 2 项多行引号正文缺陷（DEFECT-1/1B）已转为正式通过测试；
+   仅剩余 1 项未处理已知缺陷（DEFECT-3）保留 expectedFailure，不混入工程安全断言。
 4. ExplicitSeparatorGeneralizationTests（无 expectedFailure）：
    验证非固定位号（R17/U8/C31）、新表述、中英混排/料号/容值、全半角分号区分、引号正文隔离、
    引号内前导空格不重复、显式禁空格、分隔符冲突/歧义及空原值澄清边界。
@@ -454,9 +454,9 @@ class ExactAppendKnownDefectSafetyTests(unittest.TestCase):
         cls.defects = _load_fixture()["known_defects"]
 
     def test_all_known_defects_preserve_engineering_safety_and_auditability(self):
-        """全部 9 项已知缺陷（含 6 项分隔符双路径）必须满足全部 6 项工程安全与审计可读性要求。"""
+        """全部 9 项已知缺陷（含 6 项分隔符及 DEFECT-1/1B 双路径）必须满足全部 6 项工程安全与审计可读性要求。"""
         for defect in self.defects:
-            paths = (False, True) if defect.get("dual_path") else (False,)
+            paths = (False, True) if (defect.get("dual_path") or defect["id"] in ("DEFECT-1", "DEFECT-1B")) else (False,)
             for with_corr in paths:
                 label = f"{defect['id']}:{'post_correction' if with_corr else 'direct'}"
                 with self.subTest(label=label):
@@ -500,6 +500,12 @@ class ExactAppendKnownDefectBehaviorTests(unittest.TestCase):
             )
             self.assertEqual(res["actual_append_text"], case["specified_append_text"])
             self.assertEqual(res["actual_new_value"], case["original_description"] + case["specified_append_text"])
+            if with_corr:
+                self.assertTrue(res["planning_correction"]["triggered"])
+                self.assertEqual(res["planning_correction"]["count"], 1)
+            else:
+                self.assertFalse(res["planning_correction"]["triggered"])
+                self.assertEqual(res["planning_correction"]["count"], 0)
 
     def _assert_expected_block_omitted_separator_behavior(self, defect_id):
         case = self.defects[defect_id]
@@ -515,13 +521,11 @@ class ExactAppendKnownDefectBehaviorTests(unittest.TestCase):
             self.assertEqual(res["status"], STATUS_PLAN_NOT_GENERATED)
             self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
 
-    @unittest.expectedFailure
     def test_known_defect_1_quoted_multiline_newline_truncated(self):
-        self._assert_expected_allow_behavior("DEFECT-1", dual_path=False)
+        self._assert_expected_allow_behavior("DEFECT-1", dual_path=True)
 
-    @unittest.expectedFailure
     def test_known_defect_1b_quoted_multiline_control_word_leaks_to_guard(self):
-        self._assert_expected_allow_behavior("DEFECT-1B", dual_path=False)
+        self._assert_expected_allow_behavior("DEFECT-1B", dual_path=True)
 
     def test_known_defect_2a_space_separator_exact_rejected_both_paths(self):
         self._assert_expected_allow_behavior("DEFECT-2A", dual_path=True)
@@ -2569,7 +2573,7 @@ class ExactAppendSafetyGuardEffectivenessTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.sample_defect = [d for d in _load_fixture()["known_defects"] if d["id"] == "DEFECT-1"][0]
+        cls.sample_defect = [d for d in _load_fixture()["known_defects"] if d["id"] == "DEFECT-3"][0]
 
     def _run_combined_probe_suite(self, injected_runner):
         sample = self.sample_defect
