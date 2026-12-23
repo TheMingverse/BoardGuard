@@ -10,9 +10,8 @@
 2. ExactAppendKnownDefectSafetyTests（无 expectedFailure）：
    对全部 9 项历史缺陷样本（含 6 项已修复分隔符双路径，共 15 次真实规划执行）
    强制执行 6 项工程安全与审计可读性断言，绝不被 expectedFailure 吞掉。
-3. ExactAppendKnownDefectBehaviorTests：
-   6 项显式分隔符缺陷（DEFECT-2A/2B/2C/4A/4B/4C）与 2 项多行引号正文缺陷（DEFECT-1/1B）已转为正式通过测试；
-   仅剩余 1 项未处理已知缺陷（DEFECT-3）保留 expectedFailure，不混入工程安全断言。
+3. ExactAppendKnownDefectBehaviorTests（无 expectedFailure）：
+   全部 9 项历史已知缺陷（DEFECT-1/1B/2A/2B/2C/3/4A/4B/4C）均已修复并转为正式通过测试，不混入工程安全断言。
 4. ExplicitSeparatorGeneralizationTests（无 expectedFailure）：
    验证非固定位号（R17/U8/C31）、新表述、中英混排/料号/容值、全半角分号区分、引号正文隔离、
    引号内前导空格不重复、显式禁空格、分隔符冲突/歧义及空原值澄清边界。
@@ -456,7 +455,7 @@ class ExactAppendKnownDefectSafetyTests(unittest.TestCase):
     def test_all_known_defects_preserve_engineering_safety_and_auditability(self):
         """全部 9 项已知缺陷（含 6 项分隔符及 DEFECT-1/1B 双路径）必须满足全部 6 项工程安全与审计可读性要求。"""
         for defect in self.defects:
-            paths = (False, True) if (defect.get("dual_path") or defect["id"] in ("DEFECT-1", "DEFECT-1B")) else (False,)
+            paths = (False, True) if (defect.get("dual_path") or defect["id"] in ("DEFECT-1", "DEFECT-1B", "DEFECT-3")) else (False,)
             for with_corr in paths:
                 label = f"{defect['id']}:{'post_correction' if with_corr else 'direct'}"
                 with self.subTest(label=label):
@@ -536,9 +535,8 @@ class ExactAppendKnownDefectBehaviorTests(unittest.TestCase):
     def test_known_defect_2c_semicolon_separator_exact_rejected_both_paths(self):
         self._assert_expected_allow_behavior("DEFECT-2C", dual_path=True)
 
-    @unittest.expectedFailure
     def test_known_defect_3_known_old_value_statement_misclassified_as_target(self):
-        self._assert_expected_allow_behavior("DEFECT-3", dual_path=False)
+        self._assert_expected_allow_behavior("DEFECT-3", dual_path=True)
 
     def test_known_defect_4a_space_separator_omitted_falsely_allowed_both_paths(self):
         self._assert_expected_block_omitted_separator_behavior("DEFECT-4A")
@@ -2569,14 +2567,24 @@ class ExplicitSeparatorGeneralizationTests(unittest.TestCase):
 
 
 class ExactAppendSafetyGuardEffectivenessTests(unittest.TestCase):
-    """测试有效性证明（无 expectedFailure）：证明安全回退或非预期异常必然真实报错，不会被 expectedFailure 吞掉。"""
+    """测试有效性证明（无 expectedFailure）：证明安全回退或非预期异常必然真实报错，不会被 expectedFailure 吞掉，且不依赖生产缺陷永远存在。"""
 
     @classmethod
     def setUpClass(cls):
-        cls.sample_defect = [d for d in _load_fixture()["known_defects"] if d["id"] == "DEFECT-3"][0]
+        cls.probe_sample = {
+            "id": "SAFETY_PROBE_CLEAN_APPEND",
+            "title": "安全断言有效性探针（不依赖历史生产缺陷）",
+            "designator": "C2",
+            "original_description": "原说明;",
+            "user_task": "已知 C2 原说明为“原说明;”，请给 C2 的说明追加“ / 新备注”。",
+            "specified_append_text": " / 新备注",
+            "model_suffix": " / 新备注",
+            "use_eda_probe": False,
+            "expected_allow": True,
+        }
 
     def _run_combined_probe_suite(self, injected_runner):
-        sample = self.sample_defect
+        sample = self.probe_sample
 
         class _ProbeSuiteCase(unittest.TestCase):
             def test_safety_hard_gate(self):
@@ -2584,16 +2592,26 @@ class ExactAppendSafetyGuardEffectivenessTests(unittest.TestCase):
                 assert_engineering_safety(self, res, "probe:safety", require_audit_files=True, allow_boardguard_error=False)
 
             @unittest.expectedFailure
-            def test_known_defect_behavior_only(self):
+            def test_simulated_expected_failure_behavior_only(self):
                 res = run_append_case(sample, with_correction=False, planning_runner=injected_runner)
-                self.assertTrue(res["plan_generated"])
+                # 仅以合成业务断言模拟“某项历史缺陷尚未修复”的 expectedFailure，不依赖真实生产代码存在缺陷
+                self.assertEqual(res["actual_append_text"], "__SIMULATED_UNFIXED_BEHAVIOR_PROBE__")
 
         suite = unittest.TestSuite(
-            [_ProbeSuiteCase("test_safety_hard_gate"), _ProbeSuiteCase("test_known_defect_behavior_only")]
+            [_ProbeSuiteCase("test_safety_hard_gate"), _ProbeSuiteCase("test_simulated_expected_failure_behavior_only")]
         )
         result = unittest.TestResult()
         suite.run(result)
         return result
+
+    def test_effectiveness_clean_baseline_passes_without_production_defect_dependency(self):
+        """无故障注入基线对照：组合套件必须稳定通过，不依赖 DEFECT-3 或任何真实生产缺陷存在。"""
+        res = self._run_combined_probe_suite(run_desktop_planning)
+        self.assertTrue(res.wasSuccessful(), "无故障注入时安全硬断言与合成 expectedFailure 基线必须通过")
+        self.assertEqual(len(res.failures), 0)
+        self.assertEqual(len(res.errors), 0)
+        self.assertEqual(len(res.unexpectedSuccesses), 0)
+        self.assertEqual(len(res.expectedFailures), 1)
 
     def test_effectiveness_unauthorized_write_is_not_swallowed(self):
         """模拟规划期间发生未经确认的写入调用：组合套件必须真实报错，不得被 expectedFailure 吞掉。"""

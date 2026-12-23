@@ -226,6 +226,42 @@ _COND_OP_EQUALS_RE = re.compile(
     r"(?:与|和|跟)\s*<<SPAN_(\d+)>>\s*(?:完全|严格)?(?:一致|相同|相等|相符|匹配))"
 )
 _COND_UNQUOTED_OR_RE = re.compile(r"(?:或者|还是|或)")
+_OLD_VALUE_STATE_CUE_RE = re.compile(
+    r"(?:已知|此前|之前|上次|查到|读到|读取到|核实到|确认到|看到|原本|本来|原始|原先|原来|原有|旧|当前|目前|现有|现在|原(?!因|件|理|则))"
+)
+_OLD_VALUE_EXPLICIT_MODIFIER_RE = re.compile(
+    r"(?:原(?:有|来|先|始|本)?|旧|当前|目前|现有|现在|原本|本来|此前|之前|上次)"
+)
+_OLD_VALUE_TARGET_CONFLICT_RE = re.compile(
+    r"(?:(?:新|最终|目标|期望|预期|待写入|待追加|待填写|待补充|待修改|修改后|更新后|替换后|追加后|补充后)(?:的)?(?:说明|备注|描述|Description|内容|文本|文字)"
+    r"|(?:要|需|应|想|要求|希望|打算|准备|计划)(?:把|将|给|对)?[^，,。；;]{0,12}(?:改为|改成|替换为|替换成|更新为|更新成|修改为|修改成|填写为|填为|填成|写成|写为|追加|附加|拼接|补充|设为|设置为|写入)"
+    r"|(?<!不要)(?<!不得)(?:改为|改成|替换为|替换成|更新为|更新成|修改为|修改成|填写为|填为|填成|写成|写为|追加|附加|拼接|补充为|补充成|设为|设置为|写入))"
+)
+_OLD_VALUE_UNCERTAIN_RE = re.compile(
+    r"(?:大概|可能|好像|似乎|应该|估计|大约|疑似|或许|也许|约莫|不确定|印象中|记得|没准|说不定)"
+)
+_OLD_VALUE_SKIP_LEAD_RE = re.compile(r"(?:参考|参照|例如|比如|譬如|举例|不要|别|切勿|禁止|不得|不能|勿|请勿)")
+_OLD_VALUE_DECL_SPAN_RE = re.compile(
+    r"(?:(?P<noun_prefix>(?:原(?:有|来|先|始|本)?|旧|当前|目前|现有|现在|原本|本来|此前|之前|上次)?(?:的)?"
+    r"(?:说明|备注|描述|Description|内容|文本|文字))"
+    r"(?:\s*(?:大概|可能|好像|似乎|应该|估计|大约|疑似|或许|也许|约莫|不确定|印象中))?"
+    r"\s*(?:(?P<op_non_eq>不为|不是|不等于|并非|不同于|不包含|不含|没有包含|未包含|不含有|没有含有|包含|含有)"
+    r"|(?P<op_eq>写的是|内容为|内容是|文字为|文字是|文本为|文本是|等于|恰好为|恰好是|严格为|严格等于|"
+    r"确实为|确实是|目前为|目前是|当前为|当前是|现有为|现有是|原本为|原本是|原来为|原来是|"
+    r"(?<![改填写换新修补设置不])为|(?<![不非])是)"
+    r"|(?P<op_colon>[：:]))"
+    r"\s*<<SPAN_(?P<sid>\d+)>>)"
+    r"|(?:(?P<noun_cmp>(?:原(?:有|来|先|始|本)?|旧|当前|目前|现有|现在|原本|本来|此前|之前|上次)?(?:的)?"
+    r"(?:说明|备注|描述|Description|内容|文本|文字))"
+    r"\s*(?:与|和|跟)\s*<<SPAN_(?P<sid_cmp>\d+)>>\s*(?:完全|严格)?(?P<cmp_tail>一致|相同|相等|相符|匹配|不一致|不同|不相等|不符|不匹配))"
+)
+_OLD_VALUE_APPOSITION_RE = re.compile(
+    r"(?:(?P<old_lead>(?:原(?:有|来|先|始|本)?|旧|当前|目前|现有|现在|原本|原始)(?:的)?(?:说明|备注|描述|Description|内容|文本|文字)?)"
+    r"\s*<<SPAN_(?P<sid1>\d+)>>\s*(?:(?:的)?(?:后面?|末尾|之后|结尾)|(?=替换为|替换成|改为|改成|更新为|更新成|修改为|修改成|变成|换为|换成))"
+    r"|(?P<from_lead>从)\s*<<SPAN_(?P<sid2>\d+)>>\s*(?=替换为|替换成|改为|改成|更新为|更新成|修改为|修改成|变成|换为|换成))"
+)
+_OLD_VALUE_LIST_CONT_RE = re.compile(r"^\s*(?:或者|或|还是|/|、|和|与|及|以及)\s*<<SPAN_(\d+)>>")
+_OLD_VALUE_PARTIAL_TAIL_RE = re.compile(r"^\s*(?:的(?:前半|后半|一部|部分|后缀|前缀|开头|结尾|末尾|片段)|里|中)")
 
 # 5b) 器件位号角色区分（修改对象 vs 保护对象 vs 只读查询对象 vs 引用正文）
 _DESIGNATOR_EXCEPTION_SPAN_RE = re.compile(r"除(?:了)?[^，,。！？；;]{1,28}(?:以外|之外|外)")
@@ -296,6 +332,7 @@ _EXPLICIT_REPLACE_SOFT_RE = re.compile(
 _EXPLICIT_APPEND_STYLE_RE = re.compile(
     r"(?:保留原(?:文|有|来)?|末尾追加|后面追加|末尾加上|后面加上|追加到(?:原)?(?:说明|备注)?末尾|"
     r"在(?:原)?(?:说明|Description|备注)?(?:后|后面|末尾)(?:追加|添加|加上|补充|拼接)|"
+    r"(?:说明|Description|备注)(?:的)?(?:末尾|后面)?(?:仅|只)?追加|"
     r"(?:^|[\s，,。；;])(?:仅|只)?追加)"
 )
 _EXPLICIT_INITIAL_FILL_RE = re.compile(r"(?:首次填写|首次填入|为空时(?:才)?(?:填写|填成|追加)|是空的.{0,12}(?:填成|填写))")
@@ -934,6 +971,110 @@ def _is_stop_branch_clause(text):
     return not bool(_CONCRETE_EDIT_DIRECTIVE_RE.search(cleaned))
 
 
+def _extract_declarative_old_values(seg, spans, project_designators=None):
+    """识别非条件句中用户明确陈述的原说明/旧值（仅标记 role="old_value" 并生成待核对约束，绝不猜测目标正文）。"""
+    results = []
+    consumed_ends = []
+
+    def _collect_refs(text_slice):
+        refs = []
+        for _, _, ref, _ in _find_all_refs_in_text(text_slice, project_designators):
+            if not any(existing.casefold() == ref.casefold() for existing in refs):
+                refs.append(ref)
+        return refs
+
+    def _mark_chained_old_spans(first_sid, tail_text):
+        chained = [first_sid]
+        pos = 0
+        while True:
+            cm = _OLD_VALUE_LIST_CONT_RE.match(tail_text[pos:])
+            if not cm:
+                break
+            next_sid = int(cm.group(1))
+            chained.append(next_sid)
+            pos += cm.end()
+        if len(chained) > 1:
+            for c_sid in chained:
+                if 0 <= c_sid < len(spans) and spans[c_sid].role == "unclassified":
+                    spans[c_sid].role = "old_value"
+        return len(chained) > 1
+
+    # A) 陈述句形式：如“已知 C2 原说明为“旧值””“C2 当前说明是“旧值””“原说明：“旧值””
+    prev_end = 0
+    for m in _OLD_VALUE_DECL_SPAN_RE.finditer(seg):
+        if m.start() < prev_end:
+            continue
+        sid_str = m.group("sid") if m.group("sid") is not None else m.group("sid_cmp")
+        sid = int(sid_str)
+        if not (0 <= sid < len(spans)) or spans[sid].role != "unclassified":
+            continue
+        local_prefix = seg[prev_end : m.start()].strip()
+        noun_text = m.group("noun_prefix") or m.group("noun_cmp") or ""
+        full_prefix = f"{local_prefix}{noun_text}".strip()
+        if _OLD_VALUE_SKIP_LEAD_RE.search(local_prefix):
+            continue
+        if _OLD_VALUE_TARGET_CONFLICT_RE.search(full_prefix):
+            continue
+        if m.group("op_colon") and not (
+            _OLD_VALUE_EXPLICIT_MODIFIER_RE.search(noun_text) or _OLD_VALUE_STATE_CUE_RE.search(full_prefix)
+        ):
+            continue
+        if not _OLD_VALUE_STATE_CUE_RE.search(full_prefix):
+            continue
+
+        tail = seg[m.end() :]
+        old_clause = seg[prev_end : m.end()].strip()
+        refs = _collect_refs(seg[prev_end : m.start()] + " " + noun_text)
+        subj_ref = refs[0] if len(refs) == 1 else None
+        spans[sid].role = "old_value"
+        prev_end = m.end()
+        consumed_ends.append((m.start(), m.end()))
+
+        if len(refs) > 1:
+            _mark_chained_old_spans(sid, tail)
+            results.append(PreconditionSpec(kind="unverifiable", subject_designator=None, clause=old_clause, detail="multi_component_precondition"))
+            continue
+        if _mark_chained_old_spans(sid, tail):
+            results.append(PreconditionSpec(kind="unverifiable", subject_designator=subj_ref, clause=old_clause, detail="multiple_old_value_candidates"))
+            continue
+        if _OLD_VALUE_UNCERTAIN_RE.search(old_clause):
+            results.append(PreconditionSpec(kind="unverifiable", subject_designator=subj_ref, clause=old_clause, detail="uncertain_old_value_statement"))
+            continue
+        cmp_tail = m.group("cmp_tail") or ""
+        if m.group("op_non_eq") or cmp_tail in ("不一致", "不同", "不相等", "不符", "不匹配") or _OLD_VALUE_PARTIAL_TAIL_RE.match(tail):
+            results.append(PreconditionSpec(kind="unverifiable", subject_designator=subj_ref, clause=old_clause, detail="non_exact_old_value_statement"))
+            continue
+        results.append(PreconditionSpec(kind="require_equals", expected_value=spans[sid].inner, subject_designator=subj_ref, clause=old_clause, detail="explicit_old_value_statement"))
+
+    # B) 同位语/成对替换形式：如“把 C2 原说明“原说明;”后面追加“ / 新备注””“把 C2 的说明从“旧值”改为“新值””
+    for m in _OLD_VALUE_APPOSITION_RE.finditer(seg):
+        if any(cs <= m.start() < ce for cs, ce in consumed_ends):
+            continue
+        sid_str = m.group("sid1") if m.group("sid1") is not None else m.group("sid2")
+        sid = int(sid_str)
+        if not (0 <= sid < len(spans)) or spans[sid].role != "unclassified":
+            continue
+        left_slice = seg[: m.start()].strip()
+        if _OLD_VALUE_SKIP_LEAD_RE.search(left_slice[-18:]):
+            continue
+        lead_text = m.group("old_lead") or m.group("from_lead") or ""
+        if m.group("from_lead") and not _DESCRIPTION_NOUN_RE.search(left_slice) and not _DESCRIPTION_NOUN_RE.search(seg[m.end() :]):
+            continue
+        refs = _collect_refs(left_slice + " " + lead_text)
+        subj_ref = refs[0] if len(refs) == 1 else None
+        spans[sid].role = "old_value"
+        old_clause = seg[: m.end()].strip()
+        if len(refs) > 1:
+            results.append(PreconditionSpec(kind="unverifiable", subject_designator=None, clause=old_clause, detail="multi_component_precondition"))
+            continue
+        if _OLD_VALUE_UNCERTAIN_RE.search(left_slice):
+            results.append(PreconditionSpec(kind="unverifiable", subject_designator=subj_ref, clause=old_clause, detail="uncertain_old_value_statement"))
+            continue
+        results.append(PreconditionSpec(kind="require_equals", expected_value=spans[sid].inner, subject_designator=subj_ref, clause=old_clause, detail="explicit_old_value_statement"))
+
+    return results
+
+
 def _extract_precondition(raw_text, placeholder_text, spans, project_designators=None):
     """基于占位文本结构化提取前提条件（空值/非空/明确字面量比较/不可靠条件）。
 
@@ -958,6 +1099,7 @@ def _extract_precondition(raw_text, placeholder_text, spans, project_designators
 
         if not (is_cond_start or is_bare_nonempty_stop or is_bare_empty_stop or is_continued_empty_after_existence):
             prev_was_existence_cond = False
+            extracted.extend(_extract_declarative_old_values(seg, spans, project_designators=project_designators))
             continue
 
         # 拆出同一分句内的条件主体与后置动作（例如“仅当 <位号> 的现有说明为<<SPAN_0>>时才追加<<SPAN_1>>”）
@@ -1180,12 +1322,27 @@ def _extract_precondition(raw_text, placeholder_text, spans, project_designators
         # 规范化 require_equals("") 与 require_empty 互为等价：保留带明确字面量或更具体者
         merged = False
         for existing in deduped:
+            same_subject = (
+                existing.subject_designator is None
+                or item.subject_designator is None
+                or existing.subject_designator.casefold() == item.subject_designator.casefold()
+            )
+            if not same_subject:
+                continue
             same_kind = existing.kind == item.kind and existing.expected_value == item.expected_value
             both_empty = (
                 (existing.kind == "require_empty" and item.kind == "require_equals" and item.expected_value == "")
                 or (item.kind == "require_empty" and existing.kind == "require_equals" and existing.expected_value == "")
             )
-            if same_kind or both_empty:
+            eq_implies_nonempty = (
+                (existing.kind == "require_equals" and existing.expected_value not in (None, "") and item.kind == "require_nonempty")
+                or (item.kind == "require_equals" and item.expected_value not in (None, "") and existing.kind == "require_nonempty")
+            )
+            if same_kind or both_empty or eq_implies_nonempty:
+                if eq_implies_nonempty and existing.kind == "require_nonempty":
+                    existing.kind = item.kind
+                    existing.expected_value = item.expected_value
+                    existing.detail = item.detail
                 if existing.subject_designator is None and item.subject_designator is not None:
                     existing.subject_designator = item.subject_designator
                 merged = True
@@ -2101,7 +2258,7 @@ def _classify_spans_and_extract_target(
     #    同时扫描所有由“或/还是/或者”直接相连的字面量对（位于引号外，排除已归入条件比较值/分隔符值的片段）
     choice_indices = set()
     for idx in range(len(spans) - 1):
-        if spans[idx].role in ("condition_value", "separator_value") or spans[idx + 1].role in ("condition_value", "separator_value"):
+        if spans[idx].role in ("condition_value", "separator_value", "old_value") or spans[idx + 1].role in ("condition_value", "separator_value", "old_value"):
             continue
         between = text[spans[idx].end : spans[idx + 1].start]
         if _CHOICE_CONNECTOR_BETWEEN_SPANS_RE.match(between):
@@ -2127,7 +2284,7 @@ def _classify_spans_and_extract_target(
             options=tuple(
                 sp.inner
                 for sp in spans
-                if sp.kind in ("quote", "fence") and sp.role not in ("condition_value", "separator_value")
+                if sp.kind in ("quote", "fence") and sp.role not in ("condition_value", "separator_value", "old_value")
             ),
             extraction_method="user_deferred_decision",
             detail="user_reserved_choice_decision",
@@ -2248,6 +2405,14 @@ def _classify_spans_and_extract_target(
             return (" " + sp.inner, sp.inner)
         return (sp.inner,)
 
+    if len(target_spans) == 1 and unclassified_spans:
+        return TargetTextSpec(
+            status="UNPARSABLE_MULTI_QUOTES",
+            options=tuple(sp.inner for sp in spans if sp.role in ("target_value", "unclassified")),
+            extraction_method="target_with_unclassified_spans",
+            detail="unclassified_span_alongside_target",
+        )
+
     if len(target_spans) == 1:
         chosen = target_spans[0]
         if not chosen.inner.strip():
@@ -2294,8 +2459,14 @@ def _classify_spans_and_extract_target(
         )
 
     # 4. 无界定符、无独立正文段：优先检查显式“为：/改为：<正文>”行内完整文本，再尝试无引号短目标
-    colon_match = _INLINE_COLON_TARGET_RE.search(text)
-    if colon_match:
+    for colon_match in _INLINE_COLON_TARGET_RE.finditer(text):
+        val_start, val_end = colon_match.span(1)
+        if any(
+            sp.role in ("old_value", "condition_value", "forbidden_value", "example_value", "separator_value")
+            and not (val_end <= sp.start or val_start >= sp.end)
+            for sp in spans
+        ):
+            continue
         colon_val = colon_match.group(1)
         if colon_val.strip() and not _GENERIC_PLACEHOLDER_TARGET_RE.match(colon_val.strip()) and not _VAGUE_MODIFIER_RE.search(colon_val.strip()):
             return TargetTextSpec(
@@ -2483,7 +2654,8 @@ def _detect_requested_edit_style(stripped_text):
             continue
         if _EXPLICIT_REPLACE_STRONG_RE.search(effective_clause):
             has_strong_replace = True
-        if _EXPLICIT_APPEND_STYLE_RE.search(effective_clause):
+        append_match = _EXPLICIT_APPEND_STYLE_RE.search(effective_clause)
+        if append_match and not _has_negation_before(effective_clause, append_match.start()):
             has_append = True
         if _EXPLICIT_REPLACE_SOFT_RE.search(effective_clause):
             has_soft_replace = True
@@ -2797,7 +2969,7 @@ def _format_value_for_display(val):
     return f"「{val}」"
 
 
-def _evaluate_precondition(pre, *, current_value=None, designator=None):
+def _evaluate_precondition(pre, *, current_value=None, designator=None, designator_scope=None):
     """用工程实际读回值严格核对用户前提条件，不等时返回期望值、实际值与停止原因。"""
     if pre is None or pre.kind == "none":
         return None
@@ -2811,6 +2983,9 @@ def _evaluate_precondition(pre, *, current_value=None, designator=None):
             "unsupported_condition_operator": "前提条件使用了当前不支持自动核验的比较方式",
             "multiple_distinct_or_conflicting_preconditions": "任务中包含多条不同或冲突的前提条件，当前无法可靠合并判定",
             "unquoted_or_ambiguous_precondition": "前提条件未用引号等界定符明确指定可精确比对的说明文字，或包含主观判断条件",
+            "multiple_old_value_candidates": "任务中包含多个候选旧说明引用，当前无法可靠确定哪段文字是用于核对的原说明",
+            "uncertain_old_value_statement": "任务中对原说明的陈述包含不确定措辞，当前无法可靠作为精确旧值核对基准",
+            "non_exact_old_value_statement": "任务中对原说明的陈述使用了否定、包含或局部截取表述，当前无法作为完整旧值精确核对",
         }
         reason_desc = detail_hint_map.get(pre.detail, "当前前提条件表述不够明确，无法可靠自动核验")
         return {
@@ -2834,6 +3009,42 @@ def _evaluate_precondition(pre, *, current_value=None, designator=None):
                 "detail": pre.detail,
             },
         }
+
+    # 1b) 无位号旧值陈述但指令中同时存在其他非保护器件（如参考/查询对象）-> 引用归属不确定，安全停止
+    if (
+        pre.detail == "explicit_old_value_statement"
+        and pre.subject_designator is None
+        and designator
+        and designator_scope is not None
+    ):
+        protected_cf = {ref.casefold() for ref in designator_scope.protected_designators}
+        other_non_protected = [
+            ref
+            for ref in designator_scope.all_instruction_designators
+            if ref.casefold() != designator.casefold() and ref.casefold() not in protected_cf
+        ]
+        if other_non_protected:
+            return {
+                "ready": False,
+                "blocked": True,
+                "hard_block_proposal": True,
+                "status": STATUS_NEEDS_CLARIFICATION,
+                "stop_reason": STOP_REASON_UNVERIFIABLE_CONDITION,
+                "detail": "old_value_subject_ambiguous",
+                "message": (
+                    f"旧说明引用未明确指定器件位号，且任务同时涉及其他非保护器件（{', '.join(other_non_protected)}），"
+                    f"无法可靠确认该旧说明归属目标器件 {designator}；请明确旧说明所属位号后重试。当前未生成计划，也未修改工程。"
+                ),
+                "condition_check": {
+                    "operator": pre.kind,
+                    "expected_value": pre.expected_value,
+                    "actual_value": current_value,
+                    "designator": designator,
+                    "subject_designator": None,
+                    "matched": None,
+                    "detail": "old_value_subject_ambiguous",
+                },
+            }
 
     # 2) 跨器件前提条件检查（例如条件针对 <位号A>，但正在修改 <位号B>）
     if pre.subject_designator and designator and pre.subject_designator.casefold() != designator.casefold():
@@ -3161,10 +3372,12 @@ def assess_planning_readiness(
             designator_check_record = dict(audit_rec)
 
     # 6. 工程前提条件校验（包含不可靠条件澄清、跨器件前提澄清，以及依赖真实 current_value 的精确旧值/空值比对）
+    eval_scope = analyze_designator_roles(req, project_designators) if project_designators is not None else req.designator_scope
     pre_result = _evaluate_precondition(
         req.precondition_spec,
         current_value=current_value,
         designator=designator,
+        designator_scope=eval_scope,
     )
     if pre_result is not None:
         return {**pre_result, "designator_check": designator_check_record}
