@@ -232,6 +232,99 @@ def _is_clear_ascii_dq_closer_boundary(text: str, pos: int) -> bool:
     return (next_ch == "") or (next_ch in _CLOSE_RIGHT_PUNCT)
 
 
+def _is_escaped_quote(text: str, pos: int, limit_start: int = 0) -> bool:
+    """判断 pos 处的引号是否被紧邻的奇数个反斜杠转义（例如 \\\" 为转义，\\\\\" 为非转义）。"""
+    backslashes = 0
+    i = pos - 1
+    while i >= limit_start and text[i] == "\\":
+        backslashes += 1
+        i -= 1
+    return (backslashes % 2) == 1
+
+
+def _find_unescaped_dq(text: str, start: int, end: int) -> int:
+    """在 [start, end) 内查找首个未被反斜杠转义的英文双引号，找不到返回 -1。"""
+    cursor = start
+    while cursor < end:
+        idx = text.find('"', cursor, end)
+        if idx == -1:
+            return -1
+        if not _is_escaped_quote(text, idx, start):
+            return idx
+        cursor = idx + 1
+    return -1
+
+
+def _find_nested_ascii_dq_end(
+    text: str,
+    q1: int,
+    q2: int,
+    following: Sequence[int],
+) -> int:
+    """检查 (q1, q2) 与后续未转义双引号 following 是否构成不可靠的同类英文双引号嵌套。
+
+    若判定为嵌套歧义，返回应覆盖到的最外层闭合双引号位置 q_end；否则返回 -1。
+    """
+    if len(following) < 2:
+        return -1
+
+    q3 = following[0]
+    q4 = following[1]
+    between = text[q2 + 1 : q3]
+    if not between:
+        # 零间隔相邻引用（如 "A1\nA2""B1\nB2"）
+        return -1
+    stripped_between = between.strip()
+    if _ADJACENT_QUOTE_CONNECTOR_RE.match(stripped_between):
+        # 显式连接词（如 "A"和"B"、"原说明;"和" / 新备注"、"旧"改为"新"）
+        return -1
+    if _INLINE_QUOTE_INTRO_BEFORE_RE.search(between):
+        # 外部引出动词（如 "原说明;"后面追加" / 新备注"）
+        return -1
+
+    # 形态 1：清晰极性嵌套 [q1=OPEN, q2=STRICT_OPEN, q3=STRICT_CLOSE, ... q_end!=STRICT_OPEN]
+    if _is_strict_ascii_dq_opener(text, q2) and _is_strict_ascii_dq_closer(text, q3):
+        idx = 1
+        while idx < len(following):
+            cand = following[idx]
+            if not _is_strict_ascii_dq_opener(text, cand):
+                return cand
+            if idx + 2 < len(following) and _is_strict_ascii_dq_closer(text, following[idx + 1]):
+                idx += 2
+                continue
+            return -1
+        return -1
+
+    # 形态 2：非空格分隔的内嵌双引号（q2 不具备清晰闭合边界，且 q2..q3 为同行无子句边界的裸内嵌内容）
+    if _has_newline(text, q2 + 1, q3):
+        return -1
+    if _is_clear_ascii_dq_closer_boundary(text, q2):
+        # q2 右侧紧接空白或闭标点（如 "A" 和 "B"、"A"，改为"B"）
+        return -1
+    if _CLAUSE_BOUNDARY_CHAR_RE.search(between):
+        # q2..q3 含子句分隔标点（如 "A"后不要修改R2，保留"B"）
+        return -1
+
+    has_ws = any(c in _WHITESPACE_CHARS for c in between)
+    if has_ws and not _is_strict_ascii_dq_closer(text, q3):
+        return -1
+
+    if _is_strict_ascii_dq_opener(text, q4):
+        return -1
+
+    end_idx = 1
+    q_end = q4
+    while (
+        not _is_clear_ascii_dq_closer_boundary(text, q_end)
+        and end_idx + 2 < len(following)
+        and not _has_newline(text, q_end + 1, following[end_idx + 2])
+        and not _CLAUSE_BOUNDARY_CHAR_RE.search(text[q_end + 1 : following[end_idx + 1]])
+    ):
+        end_idx += 2
+        q_end = following[end_idx]
+    return q_end
+
+
 def _find_line_start_fence(text: str, start: int, end: int) -> int:
     """查找 [start, end) 内位于行首的围栏代码块起始位置，找不到返回 -1。"""
     cursor = start
@@ -272,7 +365,9 @@ def _has_unpaired_opener_ascii_dq_at_tail(body: str) -> bool:
     """检查多行中文引号末尾行是否存在未闭合的英文双引号（如 “行1\\n不要写成"草稿”）。"""
     if '"' not in body:
         return False
-    dq_indices = [i for i, ch in enumerate(body) if ch == '"']
+    dq_indices = [
+        i for i, ch in enumerate(body) if ch == '"' and not _is_escaped_quote(body, i, 0)
+    ]
     if len(dq_indices) % 2 == 0:
         return False
     last_dq = dq_indices[-1]
@@ -289,7 +384,7 @@ def _has_unpaired_opener_ascii_dq_at_tail(body: str) -> bool:
 
 
 def _collect_top_level_dqs_after(text: str, start: int, seg_end: int) -> list[int]:
-    """从 start 扫描至 seg_end，收集顶层英文双引号位置（跳过后续平衡围栏与平衡中文引号）。"""
+    """从 start 扫描至 seg_end，收集顶层未转义英文双引号位置（跳过后续平衡围栏与平衡中文引号）。"""
     positions: list[int] = []
     pos = start
     while pos < seg_end:
@@ -309,7 +404,7 @@ def _collect_top_level_dqs_after(text: str, start: int, seg_end: int) -> list[in
             if close_pos != -1 and next_open == -1:
                 pos = close_pos + 1
                 continue
-        if ch == '"':
+        if ch == '"' and not _is_escaped_quote(text, pos, start):
             positions.append(pos)
         pos += 1
     return positions
@@ -557,14 +652,14 @@ def _scan_segment(
             pos += 1
             continue
 
-        # 3) 英文双引号 "" —— 支持多行与单行，带极性与跨段误配防护
+        # 3) 英文双引号 "" —— 支持多行与单行，带转义、极性与跨段误配防护
         if ch == '"':
             fence_barrier = _find_line_start_fence(text, pos + 1, seg_end)
             search_limit = fence_barrier if fence_barrier != -1 else seg_end
-            next_dq = text.find('"', pos + 1, search_limit)
+            next_dq = _find_unescaped_dq(text, pos + 1, search_limit)
 
             if next_dq == -1:
-                later_dq = text.find('"', seg_end, full_len) if seg_end < full_len else -1
+                later_dq = _find_unescaped_dq(text, seg_end, full_len) if seg_end < full_len else -1
                 if fence_barrier == -1 and later_dq != -1:
                     issues_out.append(
                         LiteralSpanIssue(
@@ -597,50 +692,66 @@ def _scan_segment(
                 same_line_dqs = [pos, next_dq]
                 cur_scan = next_dq + 1
                 while cur_scan < line_end:
-                    nxt = text.find('"', cur_scan, line_end)
+                    nxt = _find_unescaped_dq(text, cur_scan, line_end)
                     if nxt == -1:
                         break
                     same_line_dqs.append(nxt)
                     cur_scan = nxt + 1
 
-                if (
-                    len(same_line_dqs) >= 4
-                    and _is_strict_ascii_dq_opener(text, same_line_dqs[1])
-                    and _is_strict_ascii_dq_closer(text, same_line_dqs[2])
-                    and _is_strict_ascii_dq_closer(text, same_line_dqs[3])
-                ):
-                    q4 = same_line_dqs[3]
-                    issues_out.append(
-                        LiteralSpanIssue(
-                            code=ISSUE_NESTED_QUOTE_AMBIGUITY,
-                            delimiter='""',
-                            start=pos,
-                            end=q4 + 1,
-                            message='检测到同行嵌套英文双引号 ""，无法可靠确定正文边界。',
-                            snippet=_make_snippet(text, pos, q4 + 1),
+                if len(same_line_dqs) >= 4:
+                    nested_end = _find_nested_ascii_dq_end(text, pos, next_dq, same_line_dqs[2:])
+                    if nested_end != -1:
+                        issues_out.append(
+                            LiteralSpanIssue(
+                                code=ISSUE_NESTED_QUOTE_AMBIGUITY,
+                                delimiter='""',
+                                start=pos,
+                                end=nested_end + 1,
+                                message='检测到同行嵌套英文双引号 ""，无法可靠确定正文边界。',
+                                snippet=_make_snippet(text, pos, nested_end + 1),
+                            )
                         )
-                    )
-                    pos = q4 + 1
-                    continue
+                        pos = nested_end + 1
+                        continue
 
-                if (
-                    len(same_line_dqs) % 2 == 1
-                    and len(same_line_dqs) >= 3
-                    and _is_strict_ascii_dq_opener(text, same_line_dqs[1])
-                    and _is_strict_ascii_dq_closer(text, same_line_dqs[2])
-                ):
-                    issues_out.append(
-                        LiteralSpanIssue(
-                            code=ISSUE_CROSS_SEGMENT_QUOTE_MISPAIR,
-                            delimiter='""',
-                            start=pos,
-                            end=pos + 1,
-                            message='检测到未闭合英文双引号后紧接另一组同行双引号，已拒绝跨段误配。',
-                            snippet=_make_snippet(text, pos, same_line_dqs[1] + 1),
+                if len(same_line_dqs) % 2 == 1 and len(same_line_dqs) >= 3:
+                    # 检查首行出现同类内嵌双引号且外层右引号落在后续行的多行嵌套形态（如 "型号"R2"\n第二行"）
+                    later_dqs = _get_following_dqs(same_line_dqs[-1] + 1)
+                    if fence_barrier != -1:
+                        later_dqs = [q for q in later_dqs if q < fence_barrier]
+                    if later_dqs:
+                        nested_end = _find_nested_ascii_dq_end(
+                            text, pos, next_dq, [*same_line_dqs[2:], *later_dqs]
                         )
-                    )
-                    pos += 1
-                    continue
+                        if nested_end != -1:
+                            issues_out.append(
+                                LiteralSpanIssue(
+                                    code=ISSUE_NESTED_QUOTE_AMBIGUITY,
+                                    delimiter='""',
+                                    start=pos,
+                                    end=nested_end + 1,
+                                    message='检测到多行英文双引号首行嵌套同类型双引号，无法可靠区分正文边界。',
+                                    snippet=_make_snippet(text, pos, nested_end + 1),
+                                )
+                            )
+                            pos = nested_end + 1
+                            continue
+
+                    if _is_strict_ascii_dq_opener(text, same_line_dqs[1]) and _is_strict_ascii_dq_closer(
+                        text, same_line_dqs[2]
+                    ):
+                        issues_out.append(
+                            LiteralSpanIssue(
+                                code=ISSUE_CROSS_SEGMENT_QUOTE_MISPAIR,
+                                delimiter='""',
+                                start=pos,
+                                end=pos + 1,
+                                message='检测到未闭合英文双引号后紧接另一组同行双引号，已拒绝跨段误配。',
+                                snippet=_make_snippet(text, pos, same_line_dqs[1] + 1),
+                            )
+                        )
+                        pos += 1
+                        continue
 
                 raw_end = next_dq + 1
                 inner = text[pos + 1 : next_dq]
@@ -669,49 +780,20 @@ def _scan_segment(
             remaining_count = 2 + len(following)
 
             # 检查 3a：多行嵌套英文双引号
-            if len(following) >= 2:
-                q2 = next_dq
-                q3 = following[0]
-                q4 = following[1]
-                if (
-                    _is_strict_ascii_dq_opener(text, q2)
-                    and _is_strict_ascii_dq_closer(text, q3)
-                    and not _is_strict_ascii_dq_opener(text, q4)
-                ):
-                    issues_out.append(
-                        LiteralSpanIssue(
-                            code=ISSUE_NESTED_QUOTE_AMBIGUITY,
-                            delimiter='""',
-                            start=pos,
-                            end=q4 + 1,
-                            message='检测到多行嵌套英文双引号 ""，无法可靠区分正文边界，建议改用围栏代码块。',
-                            snippet=_make_snippet(text, pos, q4 + 1),
-                        )
+            nested_end = _find_nested_ascii_dq_end(text, pos, next_dq, following)
+            if nested_end != -1:
+                issues_out.append(
+                    LiteralSpanIssue(
+                        code=ISSUE_NESTED_QUOTE_AMBIGUITY,
+                        delimiter='""',
+                        start=pos,
+                        end=nested_end + 1,
+                        message='检测到多行嵌套英文双引号 ""，无法可靠区分正文边界，建议改用围栏代码块。',
+                        snippet=_make_snippet(text, pos, nested_end + 1),
                     )
-                    pos = q4 + 1
-                    continue
-
-                if not _has_newline(text, q2 + 1, q3) and _has_newline(text, q3 + 1, q4):
-                    between_q2_q3 = text[q2 + 1 : q3]
-                    if (
-                        between_q2_q3
-                        and not any(c in _WHITESPACE_CHARS for c in between_q2_q3)
-                        and not _CLAUSE_BOUNDARY_CHAR_RE.search(between_q2_q3)
-                        and not _ADJACENT_QUOTE_CONNECTOR_RE.match(between_q2_q3)
-                        and not _is_clear_ascii_dq_closer_boundary(text, q2)
-                    ):
-                        issues_out.append(
-                            LiteralSpanIssue(
-                                code=ISSUE_NESTED_QUOTE_AMBIGUITY,
-                                delimiter='""',
-                                start=pos,
-                                end=q4 + 1,
-                                message='检测到多行英文双引号内部嵌套同类型双引号，无法可靠区分正文边界。',
-                                snippet=_make_snippet(text, pos, q4 + 1),
-                            )
-                        )
-                        pos = q4 + 1
-                        continue
+                )
+                pos = nested_end + 1
+                continue
 
             # 检查 3b：奇数个顶层英文双引号导致跨段误配
             if remaining_count % 2 == 1 and len(following) >= 1:

@@ -660,5 +660,159 @@ class TestHistoricalSingleLineCompatibility(unittest.TestCase):
                 )
 
 
+class TestAsciiDoubleQuoteEscapeAndNestingPatch(unittest.TestCase):
+    """专项补修测试：英文双引号内转义双引号与同类嵌套歧义的正反对照断言。"""
+
+    def _assert_lossless(self, text, res):
+        self.assertEqual(res.source_text, text)
+        self.assertEqual(reconstruct_source_text(res), text)
+        for sp in res.spans:
+            self.assertEqual(text[sp.start : sp.end], sp.raw)
+            self.assertEqual(text[sp.body_start : sp.body_end], sp.inner)
+        for seg in res.external_segments:
+            self.assertEqual(text[seg.start : seg.end], seg.text)
+
+    def test_multiline_escaped_double_quote_isolates_r2_and_preserves_outer_ban(self):
+        # 正例：跨行英文双引号内含反斜杠转义双引号，逐字保留正文且 R2 绝不泄漏至外部指令区
+        text_inside = '追加"第一行\n型号\\"R2\\"，不要换料"，禁止改U2'
+        res_in = extract_literal_spans(text_inside)
+        self._assert_lossless(text_inside, res_in)
+        self.assertTrue(res_in.is_reliable)
+        self.assertEqual(res_in.issue_codes, ())
+        self.assertEqual(len(res_in.spans), 1)
+        sp = res_in.spans[0]
+        self.assertTrue(sp.is_multiline)
+        self.assertEqual(sp.inner, '第一行\n型号\\"R2\\"，不要换料')
+        self.assertEqual(res_in.external_text, "追加，禁止改U2")
+        self.assertNotIn("R2", res_in.external_text)
+        self.assertNotIn("R2", res_in.stripped_text)
+        self.assertNotIn("不要换料", res_in.stripped_text)
+        self.assertIn("禁止改U2", res_in.stripped_text)
+
+        # 成对对照：同一受保护位号 R2 置于引号外时必须完整暴露为外部操作指令
+        text_outside = '追加"第一行\n型号\\"C10\\"，说明完毕"，禁止改R2'
+        res_out = extract_literal_spans(text_outside)
+        self._assert_lossless(text_outside, res_out)
+        self.assertTrue(res_out.is_reliable)
+        self.assertEqual(len(res_out.spans), 1)
+        self.assertEqual(res_out.spans[0].inner, '第一行\n型号\\"C10\\"，说明完毕')
+        self.assertEqual(res_out.external_text, "追加，禁止改R2")
+        self.assertIn("禁止改R2", res_out.stripped_text)
+        self.assertNotIn("C10", res_out.stripped_text)
+
+    def test_single_line_escaped_quotes_even_and_odd_backslashes_and_unclosed(self):
+        # 单行转义双引号：正文内“不要修改R2”隔离，不泄漏至外部
+        text_single = '追加"第一行\\"不要修改R2\\"第二行"'
+        res_single = extract_literal_spans(text_single)
+        self._assert_lossless(text_single, res_single)
+        self.assertTrue(res_single.is_reliable)
+        self.assertEqual(len(res_single.spans), 1)
+        self.assertEqual(res_single.spans[0].inner, '第一行\\"不要修改R2\\"第二行')
+        self.assertEqual(res_single.external_text, "追加")
+        self.assertNotIn("R2", res_single.stripped_text)
+
+        # 偶数个反斜杠（\\\\"）表示转义反斜杠 + 真实右引号，正常闭合
+        text_even_bs = '追加"第一行\n路径 C:\\\\dir\\\\"，禁止改U2'
+        res_even = extract_literal_spans(text_even_bs)
+        self._assert_lossless(text_even_bs, res_even)
+        self.assertTrue(res_even.is_reliable)
+        self.assertEqual(res_even.spans[0].inner, '第一行\n路径 C:\\\\dir\\\\')
+        self.assertEqual(res_even.external_text, "追加，禁止改U2")
+
+        # 奇数个反斜杠（\\\\\\"）仍视为转义引号，不错误切分
+        text_triple_bs = '追加"第一行\n含\\\\\\"R2\\\\\\"标注"，禁止改U2'
+        res_triple = extract_literal_spans(text_triple_bs)
+        self._assert_lossless(text_triple_bs, res_triple)
+        self.assertTrue(res_triple.is_reliable)
+        self.assertEqual(res_triple.spans[0].inner, '第一行\n含\\\\\\"R2\\\\\\"标注')
+        self.assertNotIn("R2", res_triple.external_text)
+        self.assertEqual(res_triple.external_text, "追加，禁止改U2")
+
+        # 含转义引号但外层未闭合：显式报 unclosed_quote，外部指令保留
+        text_unclosed = '追加"第一行\n型号\\"R2\\"未闭合\n禁止改U2'
+        res_unclosed = extract_literal_spans(text_unclosed)
+        self._assert_lossless(text_unclosed, res_unclosed)
+        self.assertFalse(res_unclosed.is_reliable)
+        self.assertEqual(res_unclosed.spans, ())
+        self.assertIn(ISSUE_UNCLOSED_QUOTE, res_unclosed.issue_codes)
+        self.assertIn("禁止改U2", res_unclosed.stripped_text)
+
+    def test_adjacent_multiline_ascii_quotes_with_escaped_inner_quotes(self):
+        text = '对比 "第一行\n型号\\"R2\\"" 和 "第三行\n型号\\"R3\\""，禁止改U2'
+        res = extract_literal_spans(text)
+        self._assert_lossless(text, res)
+        self.assertTrue(res.is_reliable)
+        self.assertEqual(
+            [sp.inner for sp in res.spans],
+            ['第一行\n型号\\"R2\\"', '第三行\n型号\\"R3\\"'],
+        )
+        self.assertEqual(res.external_text, "对比  和 ，禁止改U2")
+        self.assertNotIn("R2", res.stripped_text)
+        self.assertNotIn("R3", res.stripped_text)
+        self.assertIn("禁止改U2", res.stripped_text)
+
+    def test_unescaped_nested_ascii_double_quotes_must_be_unreliable_not_silent_leak(self):
+        ambiguous_cases = [
+            '追加"第一行\n型号"R2"，不要换料"，禁止改U2',
+            '追加"第一行\n型号"R2 100nF"，不要换料"，禁止改U2',
+            '追加"型号"R2"\n第二行，不要换料"，禁止改U2',
+            '追加"型号 "R2"\n第二行，不要换料"，禁止改U2',
+            '追加"第一行\n型号"R2"和"R3"，不要换料"，禁止改U2',
+            '追加"第一行\n型号 "R2" 和 "R3"，不要换料"，禁止改U2',
+            '追加"外"不要改R2"内"',
+        ]
+        for text in ambiguous_cases:
+            with self.subTest(text=text):
+                res = extract_literal_spans(text)
+                self._assert_lossless(text, res)
+                self.assertFalse(res.is_reliable)
+                self.assertTrue(res.has_ambiguity)
+                self.assertIn(ISSUE_NESTED_QUOTE_AMBIGUITY, res.issue_codes)
+                self.assertEqual(res.spans, ())
+
+    def test_legitimate_adjacent_quotes_and_external_prohibitions_remain_reliable(self):
+        reliable_cases = [
+            ('追加“第一行\n第二行”后不要修改R2', ['第一行\n第二行'], '追加后不要修改R2'),
+            ('追加“第一行\n第二行”\n请勿修改R2', ['第一行\n第二行'], '追加\n请勿修改R2'),
+            ('追加“第一行\n第二行”\n请勿修改R2，保留“旧值”', ['第一行\n第二行', '旧值'], '追加\n请勿修改R2，保留'),
+            ('追加“外”不要改R2“内”', ['外', '内'], '追加不要改R2'),
+            ('追加"第一行\n第二行"后不要修改R2', ['第一行\n第二行'], '追加后不要修改R2'),
+            ('追加"第一行\n第二行"\n请勿修改R2，保留"旧值"', ['第一行\n第二行', '旧值'], '追加\n请勿修改R2，保留'),
+            ('追加"第一行\n第二行"后不要修改R2，保留"旧值"', ['第一行\n第二行', '旧值'], '追加后不要修改R2，保留'),
+            ('把 C2 原说明"原说明;"后面追加" / 新备注"。', ['原说明;', ' / 新备注'], '把 C2 原说明后面追加。'),
+            ('对比"A1\nA2"和"B1\nB2"，不要修改R2', ['A1\nA2', 'B1\nB2'], '对比和，不要修改R2'),
+            ('比较 "A1\nA2""B1\nB2"，不要修改R2', ['A1\nA2', 'B1\nB2'], '比较 ，不要修改R2'),
+        ]
+        for text, expected_inners, expected_external in reliable_cases:
+            with self.subTest(text=text):
+                res = extract_literal_spans(text)
+                self._assert_lossless(text, res)
+                self.assertTrue(res.is_reliable)
+                self.assertEqual([sp.inner for sp in res.spans], expected_inners)
+                self.assertEqual(res.external_text, expected_external)
+
+    def test_codex_25_positive_matrix_all_reliable_and_isolated(self):
+        checked = 0
+        for open_q, close_q in ("“”", "‘’", "「」", "『』", '""'):
+            for body in (
+                "一\n二",
+                " 一\r\n暂停换料 R2  ",
+                "A\n\nB",
+                "第一行\n不要修改封装，暂停换料",
+                "A\n[BG-012]",
+            ):
+                text = f"追加{open_q}{body}{close_q}，禁止修改R3"
+                with self.subTest(pair=open_q + close_q, body=body):
+                    res = extract_literal_spans(text)
+                    self._assert_lossless(text, res)
+                    self.assertTrue(res.is_reliable)
+                    self.assertEqual(len(res.spans), 1)
+                    self.assertEqual(res.spans[0].inner, body)
+                    self.assertEqual(res.external_text, "追加，禁止修改R3")
+                    self.assertNotIn("R2", res.external_text)
+                checked += 1
+        self.assertEqual(checked, 25)
+
+
 if __name__ == "__main__":
     unittest.main()
