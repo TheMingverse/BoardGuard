@@ -14,6 +14,7 @@
 
 from dataclasses import dataclass, field
 import re
+import unicodedata
 
 from boardguard.workflow.target_authorization import (
     AUTH_STATUS_AMBIGUOUS_PROJECT_IDENTITY,
@@ -366,23 +367,25 @@ _SEP_NEGATION_MARKER_RE = re.compile(
 )
 _SEP_NEG_SCOPE_TERMINATOR_RE = re.compile(
     r"(?:而是|但是|但|不过|可是|然而|反而|改用|改为|换成|"
-    r"(?:修改|改动|删改|删除|覆盖|动|碰)(?:原(?:有|来|先)?(?:的)?(?:说明|内容|文本|文字|描述|工程|其他|其余)|[A-Za-z]{1,4}\d{1,5})\s*(?:并|并且|且|再|然后|接着|随后|同时)?)"
+    r"(?:修改|改动|删改|删除|覆盖|替换|动|碰)(?:原(?:有|来|先)?(?:的)?(?:说明|内容|文本|文字|描述|工程|其他|其余)|[A-Za-z]{1,4}\d{1,5})\s*(?:并|并且|且|再|然后|接着|随后|同时)?)"
 )
-# 区分描述旧说明/原值的背景子句与真实追加动作指令（肯定、直接约束本次追加的动作才允许引入前置字符）
-_SEP_BACKGROUND_STATE_CLAUSE_RE = re.compile(
-    r"(?:(?:原(?:有|来|先|始)?|当前|现有|目前|旧|原本)(?:的)?(?:说明|备注|描述|内容|文本|文字|参数|格式|字段|Description))"
-    r"|(?:(?:说明|备注|描述|内容|文本|文字|参数|格式|字段|Description)(?:里|中|内)?\s*"
-    r"(?:目前|当前|现在|原本|原来|本来|原先|本身|默认|已有|已经|是|为|有|含|包含|一共|总共|共(?:计|有)))"
-)
-_SEP_DECLARATIVE_SUBJECT_PREFIX_RE = re.compile(
-    r"^(?!.*(?:请(?:给|把|将|对|先|用|以)|(?:帮我|帮忙|麻烦)?(?:给|把|将|对))).*(?:说明|备注|描述|内容|文本|文字|参数|格式|字段|Description)"
+# 三分语义证据：区分「明确既有背景」「强顺序/位置/总数新增动作」「祈使/处置框架」与「混合/省略不确定」
+_SEP_BG_STATE_EVIDENCE_RE = re.compile(
+    r"(?:(?:原(?:有|来|先|始)?|旧)(?:的)?(?:说明|备注|描述|内容|文本|文字|参数|格式|字段|Description)(?!(?:的)?(?:末尾|后|后面|之前|前面)))"
+    r"|(?:(?:说明|备注|描述|内容|文本|文字|参数|格式|字段|Description)(?:里|中|内|来说|而言)?\s*"
+    r"(?:目前|当前|现在|原本|原来|本来|原先|本身|默认|已有|已经|是|为|有|含|包含))"
+    r"|(?:(?:说明|备注|描述|内容|文本|文字|参数|格式|字段|Description)(?:里|中|内)\s*(?:一共|总共|共(?:计|有)))"
+    r"|(?:对(?:于)?[^，,。！？；;\r\n]{1,28}(?:来说|而言))"
+    r"|(?:(?:目前|当前|现在|原本|原来|本来|原先|本身|默认|已有|已经)(?:是|为|用|以|采用|保留|含|包含|有))"
 )
 _SEP_CONTRAST_SUBSPLIT_RE = re.compile(r"(?=(?:但是|但|不过|可是|然而))")
-_SEP_ACTIVE_EDIT_ACTION_RE = re.compile(
-    r"(?:^(?:给|把|将|对)|请(?:给|把|将|对|先|用|以)|(?:帮我|帮忙|麻烦)(?:给|把|将|对|先|用|以)|"
-    r"追加|附加|拼接|补充|写入|填写|填入|先加|先添|先补|先插|先换|先空|另起一行|新起一行|新开一行|"
-    r"前置|额外|另外|保证|确保|与原|和原|之间(?:加|添|留|用|以)|(?:末尾|后面|开头|最前面)(?:先)?(?:加|添|补|插|留|打))"
+_SEP_LEADING_POS_PAT = r"(?:前导|前置|开头|最前面|前面|追加前|前缀)"
+_SEP_IMPERATIVE_FRAME_RE = re.compile(
+    r"(?:^(?:给|把|将|而是|改用|改为|换成)|"
+    r"(?:请|帮我|帮忙|麻烦)(?:给|把|将|先|用|以)|"
+    r"(?:请|帮我|帮忙|麻烦)对(?![^，,。！？；;\r\n]{0,28}(?:来说|而言)))"
 )
+_SEP_CLAUSE_EDIT_VERB_RE = re.compile(r"(?:追加|附加|拼接|补充|写入|填写|填入)")
 _SEP_COND_TAIL_FALLBACK_RE = re.compile(r"(?:的时候|的情况下|的前提下|时)?((?:才|再|就|则).*)$")
 
 # 组合式分隔符数量、宽度与总数/额外语义词素（统一支持空格/换行/分号及数字间空白）
@@ -391,6 +394,11 @@ _SEP_COUNT_OPT_PAT = rf"(?:{_SEP_COUNT_NUM_PAT}\s*个?|个)"
 _SEP_WIDTH_MOD_PAT = r"(?:半角|英文|ASCII|ascii|全角|中文)"
 _SEP_EXTRA_CUE_PAT = r"(?:额外(?:再|多|先)?|另外(?:再|多|先)?|再额外|再多|多(?:加|添|补)|引号(?:内容|正文)?前(?:面)?(?:再|额外|另外)?)"
 _SEP_TOTAL_CUE_PAT = r"(?:总共|一共|总计|合计|最终(?:共|总共|一共|保留)?|共(?:计|保留|为|有)?)"
+_SEP_VAGUE_NUM_PAT = (
+    r"(?:\d+\s*(?:[-~～到至]|或者|还是|或)\s*\d+|"
+    r"[一二两三四五六七八九]\s*(?:[-~～到至]|或者|还是|或)\s*[一二两三四五六七八九]|"
+    r"一两|一二|两三|二三|三四|四五|多个|几个|若干|一些|数个|多少)"
+)
 _SEP_EXTRA_PREFIX_RE = re.compile(rf"(?:{_SEP_EXTRA_CUE_PAT})\s*$")
 _SEP_EXTRA_INLINE_RE = re.compile(rf"(?:{_SEP_EXTRA_CUE_PAT})")
 _SEP_TOTAL_INLINE_RE = re.compile(rf"(?:{_SEP_TOTAL_CUE_PAT})")
@@ -403,7 +411,31 @@ _SEP_UNIT_MOD_PAT = (
 )
 _SEP_PRE_POS_PAT = rf"(?:先|(?:前面|最前面|开头|末尾|后面|之间|原文后|原说明后|说明后)(?:先)?|{_SEP_EXTRA_CUE_PAT})"
 _SEP_ADD_VERB_PAT = r"(?:添?加|补充?|插入?|留|打|(?<![追附增])加(?:上)?)"
-_SEP_TOTAL_VERB_PAT = rf"(?:(?:保证|确保|保持|保留|使|让|控制(?:在|为)?|设为|设置为|调整为|统一为)(?:前导|开头|前面)?(?:{_SEP_TOTAL_CUE_PAT})(?:保留|保持|为|有|添?加|含)?)"
+_SEP_TOTAL_ACTION_PAT = (
+    rf"(?:(?:保证|确保|保持|保留|使|让|控制(?:在|为)?|设为|设置为|调整为|统一为)\s*)?"
+    rf"{_SEP_LEADING_POS_PAT}\s*(?:{_SEP_TOTAL_CUE_PAT})\s*(?:保留|保持|为|有|添?加|含)?"
+)
+_SEP_TOTAL_PRE_UNIT_PAT = (
+    rf"(?:(?:保证|确保|保持|使|让|控制(?:在|为)?|设为|设置为|调整为|统一为)\s*)?"
+    rf"(?:{_SEP_TOTAL_CUE_PAT})\s*(?:保留|保持|为|有|添?加|含)?"
+)
+_SEP_STRONG_ADD_ACTION_RE = re.compile(
+    rf"(?:先(?:添?加|补|插入?|换|空|用|以)|另起一行|新起一行|新开一行|起新行|"
+    rf"(?:额外|另外)(?:再|多|先)?(?:添?加|补|插入?|用|以|加)|"
+    rf"(?:与原|和原)[^，,。！？；;\r\n]{{0,8}}之间|"
+    rf"(?:原说明后|原文后|说明后|末尾|后面|开头|最前面)(?:先)?(?:添?加|补充?|插入?|留|打|空|(?<![追附增])加(?:上)?)|"
+    rf"(?:分隔|隔开|分开|连接|衔接)后|"
+    rf"{_SEP_TOTAL_ACTION_PAT}|"
+    rf"{_SEP_TOTAL_PRE_UNIT_PAT}(?:{_SEP_UNIT_MOD_PAT})\s*(?:前导|前置)|"
+    rf"(?:前置|前导)\s*{_SEP_COUNT_OPT_PAT})"
+)
+_SEP_PRESERVE_BODY_WS_PREFIX_RE = re.compile(
+    r"(?:逐字|原样|务必|完整|严格)?保留(?:原有(?:的)?|原|首尾|当前|引号内(?:的)?)?\s*$"
+)
+_SEP_UNRESOLVED_TOTAL_OR_LEADING_RE = re.compile(
+    rf"(?:(?:{_SEP_TOTAL_CUE_PAT})\s*(?:保留|保持|为|有|添?加|含)?\s*(?:{_SEP_VAGUE_NUM_PAT}|{_SEP_COUNT_OPT_PAT})?\s*(?:{_SEP_WIDTH_MOD_PAT})?\s*(?:前导|前置)?\s*(?:空格|分号|换行符?|分隔符))"
+    rf"|(?:(?:前导|前置)\s*(?:{_SEP_TOTAL_CUE_PAT})?\s*(?:保留|保持|为|有|添?加|含)?\s*(?:{_SEP_VAGUE_NUM_PAT}|{_SEP_COUNT_OPT_PAT})\s*(?:{_SEP_WIDTH_MOD_PAT})?\s*(?:空格|分号|换行符?|分隔符))"
+)
 _SEP_APPEND_FOLLOW_RE = re.compile(r"^\s*(?:后再?|再|然后|接着)\s*(?:追加|附加|拼接|补充|写入|填写|填入|加上)")
 _SEP_CN_NUMERAL_MAP = {
     "单": 1,
@@ -442,16 +474,15 @@ _SEP_CONFLICT_CONJ_RE = re.compile(
     rf"(?:{_SEP_COUNT_OPT_PAT})?\s*(?:(?:{_SEP_WIDTH_MOD_PAT})?(?:空格|换行符?|分号)|<<SPAN_\d+>>)"
 )
 _SEP_VAGUE_RE = re.compile(
-    r"(?:(?:先|(?:前面|末尾|后面|开头|之间)(?:先)?|前置)(?:添?加|补|插入?|(?<![追附增])加(?:上)?)\s*(?:一个|1\s*个|个|点|些|适当(?:的)?|合适(?:的)?)?分隔符(?!\s*<<SPAN_\d+>>))"
+    r"(?:(?:先|(?:前面|末尾|后面|开头|之间)(?:先)?|前置|前导)(?:添?加|补|插入?|(?<![追附增])加(?:上)?)?\s*(?:一个|1\s*个|个|点|些|适当(?:的)?|合适(?:的)?)?分隔符(?!\s*<<SPAN_\d+>>))"
     r"|(?:(?:用|以|使用|通过)\s*(?:一个|1\s*个|适当(?:的)?|合适(?:的)?|某[个种])?分隔符(?:分隔|隔开|分开|连接|衔接))"
-    r"|(?:(?:先|(?:前面|末尾|后面|开头|之间)(?:先)?)(?:添?加|补|插入?|(?<![追附增])加(?:上)?)\s*(?:多个|几个|若干|一些|数个)\s*(?:半角|英文|全角|中文)?空格)"
-    r"|(?:(?:先|(?:前面|末尾|后面|开头|之间)(?:先)?)(?:空一行|空一空行|空两行|空几行|换(?:多|几|若干)行|(?:添?加|补|插入?|(?<![追附增])加(?:上)?)\s*(?:多个|几个|若干|一些|数个)\s*换行符?))"
-    r"|(?:(?:先|(?:前面|末尾|后面|开头|之间)(?:先)?)(?:添?加|补|插入?|(?<![追附增])加(?:上)?)\s*(?:多个|几个|若干|一些|数个)\s*(?:半角|英文|全角|中文)?分号)"
+    rf"|(?:(?:先|(?:前面|末尾|后面|开头|之间)(?:先)?|{_SEP_TOTAL_ACTION_PAT}|前置|前导)(?:添?加|补|插入?|(?<![追附增])加(?:上)?)?\s*(?:{_SEP_VAGUE_NUM_PAT})\s*个?\s*(?:{_SEP_WIDTH_MOD_PAT})?\s*(?:空格|分号|换行符?|分隔符))"
+    r"|(?:(?:先|(?:前面|末尾|后面|开头|之间)(?:先)?)(?:空一行|空一空行|空两行|空几行|换(?:多|几|若干)行))"
 )
 _QUOTED_SEP_RE = re.compile(
     rf"(?P<verb>用|以|使用|通过|"
     rf"(?:{_SEP_PRE_POS_PAT})(?:添?加|补充?|插入?|(?<![追附增])加(?:上)?)|"
-    rf"前置|(?<![追附增填改换更修])(?:添加|加上|加|补|插入?))"
+    rf"前置|前导|(?<![追附增填改换更修])(?:添加|加上|加|补|插入?))"
     rf"\s*(?P<count>{_SEP_COUNT_OPT_PAT})?"
     rf"\s*(?P<label>(?:{_SEP_WIDTH_MOD_PAT})?(?:分号|空格|换行符?|分隔符))?"
     r"\s*<<SPAN_(?P<sid>\d+)>>"
@@ -459,31 +490,34 @@ _QUOTED_SEP_RE = re.compile(
 )
 _SPACE_SEP_RE = re.compile(
     rf"(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}(?P<mod1>{_SEP_UNIT_MOD_PAT})\s*空格)"
-    rf"|(?:前置(?P<mod1b>{_SEP_UNIT_MOD_PAT})\s*空格)"
-    rf"|(?:{_SEP_TOTAL_VERB_PAT}(?P<mod_tot>{_SEP_UNIT_MOD_PAT})\s*空格)"
+    rf"|(?:{_SEP_TOTAL_ACTION_PAT}(?P<mod_tot>{_SEP_UNIT_MOD_PAT})\s*空格)"
+    rf"|(?:{_SEP_TOTAL_PRE_UNIT_PAT}(?P<mod_tot2>{_SEP_UNIT_MOD_PAT})\s*(?:前导|前置)\s*空格)"
+    rf"|(?:(?:前置|前导)(?P<mod1b>{_SEP_UNIT_MOD_PAT})\s*空格)"
     rf"|(?:(?:{_SEP_PRE_POS_PAT})空\s*(?P<kcnt>{_SEP_COUNT_OPT_PAT})\s*格)"
-    rf"|(?:(?:用|以|使用|通过)(?P<mod3>{_SEP_UNIT_MOD_PAT})\s*空格(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?))"
+    rf"|(?:(?:用|以|使用|通过)(?P<mod3>{_SEP_UNIT_MOD_PAT})\s*空格(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?)(?P<post3>后)?)"
     rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<mod4>{_SEP_UNIT_MOD_PAT})\s*空格(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
-    rf"|(?:(?P<mod5>{_SEP_UNIT_MOD_PAT})\s*空格(?:分隔|隔开)(?:后再?|再|后)?)"
+    rf"|(?:(?P<mod5>{_SEP_UNIT_MOD_PAT})\s*空格(?:分隔|隔开)(?P<post5>后再?|再|后)?)"
 )
 _NEWLINE_SEP_RE = re.compile(
     rf"(?:(?:{_SEP_PRE_POS_PAT})(?:换(?:一|1|个)?行|另起一行|新起一行|新开一行))"
     r"|(?:(?:另起一行|新起一行|新开一行|起新行))"
     r"|(?:换(?:一|1)?行(?:后再?|再|然后|接着)(?:追加|附加|拼接|补充|写入|填写|填入|添加|加上|写|填|加))"
     rf"|(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}(?P<mod1>{_SEP_UNIT_MOD_PAT})\s*换行符?)"
-    rf"|(?:前置(?P<mod1b>{_SEP_UNIT_MOD_PAT})\s*换行符?)"
-    rf"|(?:{_SEP_TOTAL_VERB_PAT}(?P<mod_tot>{_SEP_UNIT_MOD_PAT})\s*换行符?)"
-    rf"|(?:(?:用|以|使用|通过)(?P<mod3>{_SEP_UNIT_MOD_PAT})\s*换行符?(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?))"
+    rf"|(?:{_SEP_TOTAL_ACTION_PAT}(?P<mod_tot>{_SEP_UNIT_MOD_PAT})\s*换行符?)"
+    rf"|(?:{_SEP_TOTAL_PRE_UNIT_PAT}(?P<mod_tot2>{_SEP_UNIT_MOD_PAT})\s*(?:前导|前置)\s*换行符?)"
+    rf"|(?:(?:前置|前导)(?P<mod1b>{_SEP_UNIT_MOD_PAT})\s*换行符?)"
+    rf"|(?:(?:用|以|使用|通过)(?P<mod3>{_SEP_UNIT_MOD_PAT})\s*换行符?(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?)(?P<post3>后)?)"
     rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<mod4>{_SEP_UNIT_MOD_PAT})\s*换行符?(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
-    rf"|(?:(?P<mod5>{_SEP_UNIT_MOD_PAT})\s*换行符?(?:分隔|隔开)(?:后再?|再|后)?)"
+    rf"|(?:(?P<mod5>{_SEP_UNIT_MOD_PAT})\s*换行符?(?:分隔|隔开)(?P<post5>后再?|再|后)?)"
 )
 _SEMICOLON_SEP_RE = re.compile(
     rf"(?:(?:{_SEP_PRE_POS_PAT}){_SEP_ADD_VERB_PAT}(?P<mod1>{_SEP_UNIT_MOD_PAT})\s*分号)"
-    rf"|(?:前置(?P<mod1b>{_SEP_UNIT_MOD_PAT})\s*分号)"
-    rf"|(?:{_SEP_TOTAL_VERB_PAT}(?P<mod_tot>{_SEP_UNIT_MOD_PAT})\s*分号)"
-    rf"|(?:(?:用|以|使用|通过)(?P<mod3>{_SEP_UNIT_MOD_PAT})\s*分号(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?))"
+    rf"|(?:{_SEP_TOTAL_ACTION_PAT}(?P<mod_tot>{_SEP_UNIT_MOD_PAT})\s*分号)"
+    rf"|(?:{_SEP_TOTAL_PRE_UNIT_PAT}(?P<mod_tot2>{_SEP_UNIT_MOD_PAT})\s*(?:前导|前置)\s*分号)"
+    rf"|(?:(?:前置|前导)(?P<mod1b>{_SEP_UNIT_MOD_PAT})\s*分号)"
+    rf"|(?:(?:用|以|使用|通过)(?P<mod3>{_SEP_UNIT_MOD_PAT})\s*分号(?:分隔|隔开|分开|连接|衔接|作为分隔符?|作分隔符?)(?P<post3>后)?)"
     rf"|(?:(?<![追附增])(?:添?加|加上|加|补|插入?)(?P<mod4>{_SEP_UNIT_MOD_PAT})\s*分号(?:分隔|隔开|分开|作为分隔符?|作分隔符?|后再?|再|然后|接着))"
-    rf"|(?:(?P<mod5>{_SEP_UNIT_MOD_PAT})\s*分号(?:分隔|隔开)(?:后再?|再|后)?)"
+    rf"|(?:(?P<mod5>{_SEP_UNIT_MOD_PAT})\s*分号(?:分隔|隔开)(?P<post5>后再?|再|后)?)"
 )
 
 # 行内无引号目标提取（在无引号、无独立段落时解析如“填成 I2C 上拉”“替换为 新说明”“说明（Description）为：【标签】正文。，其余保持原样”）
@@ -1160,18 +1194,52 @@ def _is_attributive_separator_match(clause, match_end):
     return bool(re.match(r"^\s*的", tail))
 
 
-def _is_background_description_clause(clause):
-    """判断子句是否仅描述原说明/旧值的现有格式、字符统计或背景（不含肯定、直接约束本次追加的指令动作）。"""
+def _classify_separator_clause_context(clause):
+    """整体评估子句的动作、祈使框架与既有背景证据，避免二值硬猜。"""
     if not clause:
-        return False
-    if _SEP_ACTIVE_EDIT_ACTION_RE.search(clause):
-        return False
-    if _SEP_BACKGROUND_STATE_CLAUSE_RE.search(clause):
+        return {"has_bg": False, "has_strong_add": False, "has_imperative": False, "has_edit_verb": False, "is_pure_bg": False}
+    has_bg = bool(_SEP_BG_STATE_EVIDENCE_RE.search(clause))
+    has_strong_add = bool(_SEP_STRONG_ADD_ACTION_RE.search(clause))
+    has_imperative = bool(_SEP_IMPERATIVE_FRAME_RE.search(clause))
+    has_edit_verb = bool(_SEP_CLAUSE_EDIT_VERB_RE.search(clause))
+    is_pure_bg = bool(has_bg and not has_strong_add and not has_edit_verb and not has_imperative)
+    return {
+        "has_bg": has_bg,
+        "has_strong_add": has_strong_add,
+        "has_imperative": has_imperative,
+        "has_edit_verb": has_edit_verb,
+        "is_pure_bg": is_pure_bg,
+    }
+
+
+def _is_strong_total_match(match_text, ctx):
+    """总数匹配在无背景冲突或带有显式控制动词时视为强指令；与原说明现状混写时转入澄清。"""
+    if not ctx["has_bg"]:
         return True
-    # 裸陈述句（主语为“<位号>的说明”，无祈使/对象介词“请/给/把/将/对”，且不含“分隔后/隔开后”等追加衔接）视为既有格式描述
-    if _SEP_DECLARATIVE_SUBJECT_PREFIX_RE.search(clause) and not re.search(r"(?:分隔|隔开|分开|连接|衔接)后", clause):
-        return True
-    return False
+    return bool(re.match(r"^\s*(?:保证|确保|保持|使|让|控制(?:在|为)?|设为|设置为|调整为|统一为)", match_text or ""))
+
+
+def _assess_separator_match_basis(ctx, *, is_strong_match):
+    """判定某次非否定、非定语的分隔符匹配是否具备可靠的新增约束依据。
+
+    返回：
+    - "DIRECTIVE": 存在可靠的新增动作或非背景祈使框架依据；
+    - "AMBIGUOUS": 既有现状与编辑动作混在同一分句，或省略祈使与现状标志的裸陈述，无法可靠判定，须澄清。
+    """
+    if is_strong_match:
+        return "DIRECTIVE"
+    if ctx["has_bg"]:
+        return "AMBIGUOUS"
+    if ctx["has_imperative"]:
+        return "DIRECTIVE"
+    return "AMBIGUOUS"
+
+
+def _is_preserve_body_whitespace_mention(clause, match_start, mod_text):
+    """区分“（逐字保留前导空格与换行）”类正文保真说明与真正的新增前导分隔符要求。"""
+    if mod_text and (re.search(r"\d", mod_text) or any(ch in _SEP_CN_NUMERAL_MAP for ch in mod_text) or _SEP_TOTAL_INLINE_RE.search(mod_text)):
+        return False
+    return bool(_SEP_PRESERVE_BODY_WS_PREFIX_RE.search(clause[:match_start]))
 
 
 def _is_short_separator_literal(val):
@@ -1213,14 +1281,14 @@ def _parse_separator_modifier(mod_text, *, full_match="", prefix_before_match=""
 
 
 def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=None):
-    """基于已屏蔽引号正文与独立段落的占位文本，结构化识别绑定到追加动作的显式前置分隔符及冲突/歧义。
+    """基于已屏蔽引号正文与独立段落的占位文本，整体检查动作、背景与分隔约束依据。
 
     安全与作用域规则：
     - 仅扫描 placeholder_text（引号与代码块内部文字已替换为 <<SPAN_i>> / <<BLOCK>>），绝不把正文内的操作词误当作外层指令；
-    - 忽略描述旧说明/原值格式的背景子句与定语修饰（如“原说明是用分号分隔的参数”“原来用空格分隔的说明”）；
-    - 按子句内语法支配关系判断长否定，不依赖固定字符数窗口；
-    - 引号分隔符仅在存在其他独立正文目标时才允许标记为 separator_value，避免劫持唯一正文（如“---”）；
-    - 组合式解析数量（支持数字间空白与通用整数）、全半角宽度、明确总数与明确额外叠加语义。
+    - 纯背景/状态描述子句（含“原说明/目前/当前/对…来说”等现状证据且无新增或编辑动作）安全忽略，不强加分隔符；
+    - 背景与编辑动作同句混写或缺少祈使与现状标志的裸陈述分隔语，绝不猜作新增或忽略，返回 AMBIGUOUS 澄清；
+    - 前导总数约束（无论是否显式写出“保证/确保”动词）精确解析；无法可靠确定数量或作用域的总数/前导约束返回 AMBIGUOUS 澄清；
+    - 按子句内语法支配关系判断长否定，不依赖固定字符数窗口；引号分隔符仅在存在其他独立正文目标时才允许标记为 separator_value。
     """
     clauses = []
     for base_clause in _split_clauses(placeholder_text or ""):
@@ -1241,23 +1309,31 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
             if not clause:
                 continue
 
-        # 0. 背景/状态描述子句（如“R17 原说明是用分号分隔的参数”）不属于追加分隔指令
-        if _is_background_description_clause(clause):
+        # 0. 整体评估子句上下文：明确的纯背景/状态描述子句（如“对 F2 的说明来说目前是用分号分隔”）直接忽略
+        ctx = _classify_separator_clause_context(clause)
+        if ctx["is_pure_bg"]:
             continue
+
+        clause_resolved_sep = False
 
         # 1. 记录明确的禁止分隔符约束（用于与肯定要求做冲突校验）
         if _FORBID_LEADING_SPACE_RE.search(clause):
             forbidden_kinds.add("space")
+            clause_resolved_sep = True
         if _FORBID_NEWLINE_SEP_RE.search(clause):
             forbidden_kinds.add("newline")
+            clause_resolved_sep = True
         if _FORBID_SEMICOLON_SEP_RE.search(clause):
             forbidden_kinds.add("semicolon")
+            clause_resolved_sep = True
         if _FORBID_ANY_SEP_RE.search(clause):
             forbidden_kinds.add("any")
+            clause_resolved_sep = True
 
         # 2. 检查二选一分隔符（如“用空格或分号分隔”“用英文分号或中文分号分隔”“用‘ ’或‘;’分隔”）
         choice_m = _SEP_CHOICE_RE.search(clause)
         if choice_m and not _is_attributive_separator_match(clause, choice_m.end()):
+            clause_resolved_sep = True
             if _is_negated_in_clause(clause, choice_m.start()):
                 matched_choice = choice_m.group(0)
                 if "空格" in matched_choice:
@@ -1275,6 +1351,7 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
         # 3. 检查并列同时要求多种分隔符（如“用空格和分号分隔”“先加空格与换行”）
         conj_m = _SEP_CONFLICT_CONJ_RE.search(clause)
         if conj_m and not _is_attributive_separator_match(clause, conj_m.end()):
+            clause_resolved_sep = True
             if _is_negated_in_clause(clause, conj_m.start()):
                 matched_conj = conj_m.group(0)
                 if "空格" in matched_conj:
@@ -1304,7 +1381,7 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
             label = qm.group("label") or ""
             tail = qm.group("tail") or ""
             has_sep_tail = bool(re.search(r"(?:分隔|隔开|分开|连接|衔接|分隔符)", tail))
-            has_pre_seq_verb = bool(re.match(r"^(?:先|前置)", verb))
+            has_pre_seq_verb = bool(re.match(r"^(?:先|前置|前导)", verb))
             has_other_target = bool(block_text is not None) or any(
                 other_idx != sid and other_sp.role == "unclassified"
                 for other_idx, other_sp in enumerate(spans)
@@ -1324,6 +1401,7 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
             if not is_sep_usage:
                 continue
 
+            clause_resolved_sep = True
             if _is_negated_in_clause(clause, qm.start()):
                 sp.role = "forbidden_value"
                 if sp.inner in (";", "；") or "分号" in label:
@@ -1335,6 +1413,19 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
                 else:
                     forbidden_kinds.add(f"literal:{sp.inner}")
                 quoted_spans_to_mask.append((qm.start(), qm.end()))
+                continue
+
+            prefix_before = clause[: qm.start()]
+            is_strong_q = bool(
+                re.match(r"^(?:先|前置|前导|额外|另外|(?:前面|最前面|开头|末尾|后面|之间|原文后|原说明后|说明后))", verb)
+                or re.search(r"(?:分隔|隔开|分开|连接|衔接)后", tail)
+                or _SEP_EXTRA_PREFIX_RE.search(prefix_before)
+                or re.search(r"(?:与原|和原|之间|末尾|前面|开头|原说明后|原文后)\s*$", prefix_before)
+            )
+            if _assess_separator_match_basis(ctx, is_strong_match=is_strong_q) != "DIRECTIVE":
+                sp.role = "separator_value"
+                quoted_spans_to_mask.append((qm.start(), qm.end()))
+                ambiguous_detail = ambiguous_detail or "ambiguous_separator_background_or_directive"
                 continue
 
             sp.role = "separator_value"
@@ -1362,7 +1453,6 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
                     conflict_detail = conflict_detail or "separator_label_literal_mismatch"
                     continue
 
-            prefix_before = clause[: qm.start()]
             is_extra = bool(_SEP_EXTRA_INLINE_RE.search(qm.group(0)) or _SEP_EXTRA_PREFIX_RE.search(prefix_before))
             if sp.inner == ";":
                 candidates.append(
@@ -1401,35 +1491,68 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
             pieces.append(masked_clause[cur:])
             masked_clause = "".join(pieces)
 
-        # 5. 检查模糊/未具体指明的分隔符（如“先加个分隔符”“先空一行”“先加几个空格”）
+        # 5. 检查模糊/未具体指明的分隔符或模糊数量区间（如“先加个分隔符”“先空一行”“前导总共两三个空格”）
         vague_m = _SEP_VAGUE_RE.search(masked_clause)
         if vague_m and not _is_attributive_separator_match(masked_clause, vague_m.end()):
+            clause_resolved_sep = True
             if not _is_negated_in_clause(masked_clause, vague_m.start()):
                 ambiguous_detail = ambiguous_detail or "unspecified_or_vague_separator"
                 continue
 
-        # 6. 组合式扫描非引号显式空格、换行、分号前置分隔符
+        # 6. 组合式扫描非引号显式空格、换行、分号前置分隔符，并逐项核对可靠动作依据
         for sm in _SPACE_SEP_RE.finditer(masked_clause):
             if _is_attributive_separator_match(masked_clause, sm.end()):
                 continue
+            mod_tot = sm.group("mod_tot")
+            mod_tot2 = sm.group("mod_tot2")
+            mod1b = sm.group("mod1b")
+            kcnt = sm.group("kcnt")
+            is_total_branch = (mod_tot is not None) or (mod_tot2 is not None)
+            mod_text = (
+                mod_tot
+                if mod_tot is not None
+                else (
+                    mod_tot2
+                    if mod_tot2 is not None
+                    else (
+                        kcnt
+                        if kcnt is not None
+                        else (sm.group("mod1") or mod1b or sm.group("mod3") or sm.group("mod4") or sm.group("mod5") or "")
+                    )
+                )
+            )
+            if mod1b is not None and _is_preserve_body_whitespace_mention(masked_clause, sm.start(), mod1b):
+                continue
+            clause_resolved_sep = True
             if _is_negated_in_clause(masked_clause, sm.start()):
                 forbidden_kinds.add("space")
                 continue
-            mod_tot = sm.group("mod_tot")
-            kcnt = sm.group("kcnt")
-            mod_text = mod_tot if mod_tot is not None else (
-                kcnt if kcnt is not None else (
-                    sm.group("mod1") or sm.group("mod1b") or sm.group("mod3") or sm.group("mod4") or sm.group("mod5") or ""
-                )
+            is_strong_m = bool(
+                sm.group("mod1") is not None
+                or (mod1b is not None and not ctx["has_bg"])
+                or (is_total_branch and _is_strong_total_match(sm.group(0), ctx))
+                or kcnt is not None
+                or sm.group("mod4") is not None
+                or sm.group("post3") is not None
+                or (sm.group("post5") is not None and "后" in sm.group("post5"))
             )
+            if _assess_separator_match_basis(ctx, is_strong_match=is_strong_m) != "DIRECTIVE":
+                ambiguous_detail = ambiguous_detail or "ambiguous_separator_background_or_directive"
+                continue
             prefix_before = masked_clause[: sm.start()]
             count, width, is_total, is_extra, width_conflict = _parse_separator_modifier(
-                mod_text, full_match=sm.group(0), prefix_before_match=prefix_before, default_count=1
+                mod_text,
+                full_match=sm.group(0),
+                prefix_before_match=prefix_before,
+                default_count=None if is_total_branch else 1,
             )
-            if mod_tot is not None:
+            if is_total_branch:
                 is_total = True
             if width_conflict:
                 conflict_detail = conflict_detail or "conflicting_space_width"
+                continue
+            if count is None:
+                ambiguous_detail = ambiguous_detail or "unverifiable_separator_count_or_scope"
                 continue
             if count <= 0:
                 forbidden_kinds.add("space")
@@ -1453,19 +1576,50 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
         for nm in _NEWLINE_SEP_RE.finditer(masked_clause):
             if _is_attributive_separator_match(masked_clause, nm.end()):
                 continue
+            mod_tot = nm.group("mod_tot")
+            mod_tot2 = nm.group("mod_tot2")
+            mod1b = nm.group("mod1b")
+            is_total_branch = (mod_tot is not None) or (mod_tot2 is not None)
+            mod_text = (
+                mod_tot
+                if mod_tot is not None
+                else (
+                    mod_tot2
+                    if mod_tot2 is not None
+                    else (nm.group("mod1") or mod1b or nm.group("mod3") or nm.group("mod4") or nm.group("mod5") or "")
+                )
+            )
+            if mod1b is not None and _is_preserve_body_whitespace_mention(masked_clause, nm.start(), mod1b):
+                continue
+            clause_resolved_sep = True
             if _is_negated_in_clause(masked_clause, nm.start()):
                 forbidden_kinds.add("newline")
                 continue
-            mod_tot = nm.group("mod_tot")
-            mod_text = mod_tot if mod_tot is not None else (
-                nm.group("mod1") or nm.group("mod1b") or nm.group("mod3") or nm.group("mod4") or nm.group("mod5") or ""
+            is_strong_m = bool(
+                (
+                    nm.group("mod3") is None
+                    and nm.group("mod5") is None
+                    and not (mod1b is not None and ctx["has_bg"])
+                    and not (is_total_branch and not _is_strong_total_match(nm.group(0), ctx))
+                )
+                or nm.group("post3") is not None
+                or (nm.group("post5") is not None and "后" in nm.group("post5"))
             )
+            if _assess_separator_match_basis(ctx, is_strong_match=is_strong_m) != "DIRECTIVE":
+                ambiguous_detail = ambiguous_detail or "ambiguous_separator_background_or_directive"
+                continue
             prefix_before = masked_clause[: nm.start()]
             count, _width, is_total, is_extra, _wc = _parse_separator_modifier(
-                mod_text, full_match=nm.group(0), prefix_before_match=prefix_before, default_count=1
+                mod_text,
+                full_match=nm.group(0),
+                prefix_before_match=prefix_before,
+                default_count=None if is_total_branch else 1,
             )
-            if mod_tot is not None:
+            if is_total_branch:
                 is_total = True
+            if count is None:
+                ambiguous_detail = ambiguous_detail or "unverifiable_separator_count_or_scope"
+                continue
             if count <= 0:
                 forbidden_kinds.add("newline")
                 continue
@@ -1487,21 +1641,50 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
         for cm in _SEMICOLON_SEP_RE.finditer(masked_clause):
             if _is_attributive_separator_match(masked_clause, cm.end()):
                 continue
+            mod_tot = cm.group("mod_tot")
+            mod_tot2 = cm.group("mod_tot2")
+            mod1b = cm.group("mod1b")
+            is_total_branch = (mod_tot is not None) or (mod_tot2 is not None)
+            mod_text = (
+                mod_tot
+                if mod_tot is not None
+                else (
+                    mod_tot2
+                    if mod_tot2 is not None
+                    else (cm.group("mod1") or mod1b or cm.group("mod3") or cm.group("mod4") or cm.group("mod5") or "")
+                )
+            )
+            if mod1b is not None and _is_preserve_body_whitespace_mention(masked_clause, cm.start(), mod1b):
+                continue
+            clause_resolved_sep = True
             if _is_negated_in_clause(masked_clause, cm.start()):
                 forbidden_kinds.add("semicolon")
                 continue
-            mod_tot = cm.group("mod_tot")
-            mod_text = mod_tot if mod_tot is not None else (
-                cm.group("mod1") or cm.group("mod1b") or cm.group("mod3") or cm.group("mod4") or cm.group("mod5") or ""
+            is_strong_m = bool(
+                cm.group("mod1") is not None
+                or (mod1b is not None and not ctx["has_bg"])
+                or (is_total_branch and _is_strong_total_match(cm.group(0), ctx))
+                or cm.group("mod4") is not None
+                or cm.group("post3") is not None
+                or (cm.group("post5") is not None and "后" in cm.group("post5"))
             )
+            if _assess_separator_match_basis(ctx, is_strong_match=is_strong_m) != "DIRECTIVE":
+                ambiguous_detail = ambiguous_detail or "ambiguous_separator_background_or_directive"
+                continue
             prefix_before = masked_clause[: cm.start()]
             count, width, is_total, is_extra, width_conflict = _parse_separator_modifier(
-                mod_text, full_match=cm.group(0), prefix_before_match=prefix_before, default_count=1
+                mod_text,
+                full_match=cm.group(0),
+                prefix_before_match=prefix_before,
+                default_count=None if is_total_branch else 1,
             )
-            if mod_tot is not None:
+            if is_total_branch:
                 is_total = True
             if width_conflict:
                 conflict_detail = conflict_detail or "conflicting_semicolon_width"
+                continue
+            if count is None:
+                ambiguous_detail = ambiguous_detail or "unverifiable_separator_count_or_scope"
                 continue
             if count <= 0:
                 forbidden_kinds.add("semicolon")
@@ -1521,6 +1704,17 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
                     "is_extra": is_extra,
                 }
             )
+
+        # 6b. 整体收口兜底（Fail-Closed）：非背景、非否定子句中若仍残留未消解的总数/前导数量分隔约束，
+        #     绝不静默丢弃数量要求而放行，直接进入澄清。
+        if not clause_resolved_sep:
+            unres_m = _SEP_UNRESOLVED_TOTAL_OR_LEADING_RE.search(masked_clause)
+            if (
+                unres_m
+                and not _is_attributive_separator_match(masked_clause, unres_m.end())
+                and not _is_negated_in_clause(masked_clause, unres_m.start())
+            ):
+                ambiguous_detail = ambiguous_detail or "unverifiable_separator_count_or_scope"
 
     # 7. 若同时有“未指定宽度的裸分号”与“显式全角中文分号”（且无显式半角分号），将裸分号按显式说明统一为全角
     has_explicit_full_semi = any(c["kind"] == "semicolon" and c["width"] == "full" for c in candidates)
@@ -1608,7 +1802,7 @@ def _extract_leading_separator(raw_text, placeholder_text, spans, *, block_text=
 
 
 def _leading_separator_overlaps_body(sep_spec, body_val):
-    """检测外层分隔符要求是否与引号正文前缀存在同族、部分、多字符或跨全半角重叠（覆盖 CE_4A / CE_4B / NCE_4A 等）。"""
+    """检测外层分隔符要求是否与引号正文前缀存在同族、部分、多字符或跨全半角重叠（NFKC 符号族归一化，不删正文）。"""
     if not body_val or not sep_spec or not sep_spec.separator:
         return False
     sep = sep_spec.separator
@@ -1629,10 +1823,15 @@ def _leading_separator_overlaps_body(sep_spec, body_val):
             boundary_chars.add(sep_stripped[-1])
         if first in boundary_chars:
             return True
-        if first in (";", "；") and any(ch in (";", "；") for ch in boundary_chars):
-            return True
-        if first in (" ", "\u3000") and any(ch in (" ", "\u3000") for ch in boundary_chars):
-            return True
+        if not first.isalnum() and not ("\u4e00" <= first <= "\u9fff"):
+            first_norm = unicodedata.normalize("NFKC", first)
+            if any(
+                not ch.isalnum()
+                and not ("\u4e00" <= ch <= "\u9fff")
+                and unicodedata.normalize("NFKC", ch) == first_norm
+                for ch in boundary_chars
+            ):
+                return True
     return False
 
 
@@ -2853,6 +3052,8 @@ def assess_planning_readiness(
                 "unspecified_or_vague_separator": "任务中要求添加分隔符，但未明确指定具体分隔字符或合理数量",
                 "empty_quoted_separator": "任务中引号指定的分隔符为空，无法确定是否需要前置分隔符",
                 "leading_separator_overlaps_quoted_prefix": "指令要求添加前置分隔符，但引号内正文开头已包含同族/重叠分隔字符；为避免重复添加或删减正文，请明确最终总数或是否额外添加",
+                "ambiguous_separator_background_or_directive": "任务中提及了分隔符，但当前表述无法可靠区分是对原有说明格式的背景描述，还是要求在本次追加前新添加该分隔符；请明确是否需要在追加内容前新加分隔符以及具体符号",
+                "unverifiable_separator_count_or_scope": "任务中提及了分隔符数量或总数约束，但当前表述无法可靠确定具体数量或是否仅约束本次追加的前导部分；请明确写清前导分隔符的精确数量或直接写出完整追加文字",
             }
             reason_desc = ambig_hints.get(sep_spec.detail, "当前任务中的前置分隔符要求不够明确，需要澄清")
             return {
