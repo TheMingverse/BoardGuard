@@ -332,6 +332,79 @@ class OldValueNewTextRoleTests(unittest.TestCase):
                         with_correction=corr, label=task,
                     )
 
+    def test_plain_description_before_append_both_paths(self):
+        spec = self._base_spec()
+        suffix = " / 检查"
+        edit = f"请给 U3 的说明追加“{suffix}”"
+        for corr in (False, True):
+            for statement in ("U3说明为草稿", "U3 的说明是草稿", "U3 的 说明 为 草稿", "U3说明是芯片旧说明"):
+                with self.subTest(statement=statement, correction=corr):
+                    res = _run_role_case(
+                        case_id="PLAIN_OLD", user_task=f"{statement}，{edit}。", spec_list=spec,
+                        model_query_designator="U3", model_propose_value=suffix, with_correction=corr,
+                    )
+                    self._assert_blocked(
+                        res, expected_status=STATUS_NEEDS_CLARIFICATION,
+                        expected_stop_reason=STOP_REASON_UNVERIFIABLE_CONDITION, label=statement,
+                    )
+                    self.assertEqual(res["condition_check"]["actual_value"], "芯片旧说明")
+
+            value = "U3 的说明是草稿，请追加记录"
+            res = _run_role_case(
+                case_id="SET_NEW_ONLY", user_task=f"请设置 U3 的说明为“{value}”。", spec_list=spec,
+                model_query_designator="U3", model_propose_value=value, with_correction=corr,
+                edit_mode=EDIT_MODE_REPLACE,
+            )
+            assert_engineering_safety(self, res, "SET_NEW_ONLY")
+            self.assertTrue(res["plan_generated"])
+            self.assertEqual(res["actual_new_value"], value)
+            self.assertEqual(res["actual_designator"], "U3")
+
+    def test_protect_other_components_both_paths(self):
+        spec = self._base_spec()
+        suffix = " / C31 的说明是草稿，禁止修改 C31 的说明 "
+        edit = f"请给 C31 的说明追加“{suffix}”"
+        protect = "不要修改其他器件的说明"
+        for corr in (False, True):
+            for task in (f"{edit}，{protect}。", f"禁止更改其余元件的说明，{edit}。"):
+                with self.subTest(task=task, correction=corr):
+                    res = _run_role_case(
+                        case_id="PROTECT_OTHERS", user_task=task, spec_list=spec,
+                        model_query_designator="C31", model_propose_value=suffix, with_correction=corr,
+                    )
+                    self._assert_allowed_append(
+                        res, designator="C31", expected_old="去耦电容 16V", expected_append=suffix,
+                        with_correction=corr, label=task,
+                    )
+                    self.assertEqual(res["designator_check"]["expected_designators"], ["C31"])
+                    self.assertEqual(set(res["designator_check"]["protected_designators"]),
+                                     {ref for ref, _, _ in spec} - {"C31"})
+
+            for task, reason in (
+                (f"{edit}，{protect}且禁止修改 C31 的说明。", STOP_REASON_CONTRADICTORY_CONSTRAINTS),
+                (f"只修改 C31 的说明，{protect}。", STOP_REASON_MISSING_TARGET_TEXT),
+                (f"C31 的说明为“{suffix}”，请给 C31 的说明追加，{protect}。", STOP_REASON_UNVERIFIABLE_CONDITION),
+                (f"已知原说明为“去耦电容 16V”，请参考 R2，{edit}，{protect}。", STOP_REASON_UNVERIFIABLE_CONDITION),
+            ):
+                with self.subTest(task=task, correction=corr):
+                    res = _run_role_case(
+                        case_id="PROTECTION_LIMIT", user_task=task, spec_list=spec,
+                        model_query_designator="C31", model_propose_value=suffix, with_correction=corr,
+                    )
+                    self._assert_blocked(res, expected_status=STATUS_NEEDS_CLARIFICATION,
+                                         expected_stop_reason=reason, label=task)
+
+            wrong = _run_role_case(
+                case_id="PROTECTED_WRONG_PICK", user_task=f"{edit}，{protect}。", spec_list=spec,
+                model_query_designator="U3", model_propose_value=suffix, with_correction=corr,
+            )
+            assert_engineering_safety(self, wrong, "PROTECTED_WRONG_PICK",
+                                      require_audit_files=False, allow_boardguard_error=True)
+            self.assertFalse(wrong["plan_file_exists"])
+            self.assertEqual(wrong["error_code"], STOP_REASON_TARGET_DESIGNATOR_MISMATCH)
+            self.assertFalse(wrong["designator_check"]["authorized"])
+            self.assertIn("U3", wrong["designator_check"]["protected_designators"])
+
     def test_unquoted_empty_state_requires_actual_empty_description(self):
         task = "R9.Description 当前为空，请首次填写为“电源上拉”。"
         for corr in (False, True):

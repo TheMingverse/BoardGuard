@@ -125,6 +125,10 @@ _PROHIBITION_PREFIX_PAT = r"(?:不要|别|不得|严禁|禁止|切勿|不能|不
 _CHANGE_VERB_PAT = r"(?:修改|更改|改动|变更)"
 _PROHIBIT_CHANGE_PAT = rf"{_PROHIBITION_PREFIX_PAT}{_CHANGE_VERB_PAT}"
 _PROHIBIT_OBJECT_FIRST_PAT = rf"{_PROHIBITION_PREFIX_PAT}对.{{0,24}}(?:说明|Description|备注)\s*(?:进行)?{_CHANGE_VERB_PAT}"
+_PROTECT_OTHER_DESCRIPTIONS_RE = re.compile(
+    rf"(?:请\s*)?{_PROHIBIT_CHANGE_PAT}\s*(?:其他|其余|其它)\s*(?:器件|元件|对象)\s*的?\s*(?:说明|Description|备注)",
+    re.IGNORECASE,
+)
 _NO_CHANGE_CONFLICT_RE = re.compile(
     r"保持.{0,12}(?:说明|Description).{0,6}(?:不变|原样)"
     rf"|{_PROHIBIT_CHANGE_PAT}.{{0,12}}(?:说明|Description|备注)|{_PROHIBIT_OBJECT_FIRST_PAT}",
@@ -985,7 +989,7 @@ def _is_stop_branch_clause(text):
     return not bool(_CONCRETE_EDIT_DIRECTIVE_RE.search(cleaned))
 
 
-def _extract_declarative_old_values(seg, spans, project_designators=None):
+def _extract_declarative_old_values(seg, spans, project_designators=None, *, before_append=False):
     """识别非条件句中用户明确陈述的原说明/旧值（仅标记 role="old_value" 并生成待核对约束，绝不猜测目标正文）。"""
     results = []
     consumed_ends = []
@@ -1032,6 +1036,14 @@ def _extract_declarative_old_values(seg, spans, project_designators=None):
             if _OLD_VALUE_SKIP_LEAD_RE.search(local_prefix) or _OLD_VALUE_TARGET_CONFLICT_RE.search(full_prefix):
                 continue
             if not _OLD_VALUE_STATE_CUE_RE.search(full_prefix):
+                # 后面另有追加请求时，不能忽略前一句的说明，也不能拿它充当追加正文。
+                if before_append and op in ("是", "为") and _DESCRIPTION_NOUN_RE.search(noun_text):
+                    refs = _collect_refs(seg[prev_end : m.end(noun_group)])
+                    if refs:
+                        results.append(PreconditionSpec(
+                            kind="unverifiable", clause=seg, detail="ambiguous_description_statement",
+                            subject_designator=refs[0] if len(refs) == 1 else None,
+                        ))
                 continue
 
         tail = seg[m.end() :]
@@ -1113,6 +1125,8 @@ def _extract_precondition(raw_text, placeholder_text, spans, project_designators
     同步将已确认用于条件比较的字面量片段标记为 `role = "condition_value"`，避免其被误当目标写入内容。
     """
     segments = [seg.strip() for seg in _COND_SEGMENT_SPLIT_RE.split(placeholder_text or "") if seg and seg.strip()]
+    # 引号和独立正文已被占位，正文内的“追加”不会触发旧值检查。
+    last_append = max((i for i, seg in enumerate(segments) if "追加" in seg), default=-1)
     extracted = []
     prev_was_existence_cond = False
 
@@ -1131,7 +1145,9 @@ def _extract_precondition(raw_text, placeholder_text, spans, project_designators
 
         if not (is_cond_start or is_bare_nonempty_stop or is_bare_empty_stop or is_continued_empty_after_existence):
             prev_was_existence_cond = False
-            extracted.extend(_extract_declarative_old_values(seg, spans, project_designators=project_designators))
+            extracted.extend(_extract_declarative_old_values(
+                seg, spans, project_designators=project_designators, before_append=idx < last_append,
+            ))
             continue
 
         # 拆出同一分句内的条件主体与后置动作（例如“仅当 <位号> 的现有说明为<<SPAN_0>>时才追加<<SPAN_1>>”）
@@ -2612,7 +2628,7 @@ def _detect_pause_cancel_or_contradiction(stripped_text, project_designators=Non
             refs_in_no_change = _clause_refs(clause)
             if refs_in_no_change:
                 no_change_desc_refs.extend(refs_in_no_change)
-            else:
+            elif not _PROTECT_OTHER_DESCRIPTIONS_RE.fullmatch(clause):
                 has_generic_no_change_desc = True
         if _AFFIRMATIVE_PLAN_IMPERATIVE_RE.search(clause):
             has_affirmative_plan = True
@@ -2822,6 +2838,10 @@ def analyze_designator_roles(requirement, project_designators):
                 reference_set.add(ref)
                 continue
 
+    # 仅补足未点名的其他器件。保留已点名的保护和参考角色，避免消除旧值归属歧义。
+    if any(_PROTECT_OTHER_DESCRIPTIONS_RE.fullmatch(seg) for seg in top_segments):
+        protected_set.update(set(known) - instr_refs if editable_set else known)
+
     # 若指令明确存在编辑动作，但编辑子句本身省略了位号（例如“如果 <位号> 的说明为空，请填写...”或“请检查 <位号>，在末尾追加...”），
     # 仅在非保护位号集合中继承未受保护的查询/条件/中性提及位号，严禁继承受保护位号或纯参考对比位号。
     if not editable_set and not req.readonly_query_only:
@@ -3022,6 +3042,7 @@ def _evaluate_precondition(pre, *, current_value=None, designator=None, designat
             "unsupported_condition_operator": "前提条件使用了当前不支持自动核验的比较方式",
             "multiple_distinct_or_conflicting_preconditions": "任务中包含多条不同或冲突的前提条件，当前无法可靠合并判定",
             "unquoted_or_ambiguous_precondition": "前提条件未用引号等界定符明确指定可精确比对的说明文字，或包含主观判断条件",
+            "ambiguous_description_statement": "追加前的说明陈述可能是旧值，请用“原说明为”标明旧值并单独给出追加正文",
             "multiple_old_value_candidates": "任务中包含多个候选旧说明引用，当前无法可靠确定哪段文字是用于核对的原说明",
             "uncertain_old_value_statement": "任务中对原说明的陈述包含不确定措辞，当前无法可靠作为精确旧值核对基准",
             "non_exact_old_value_statement": "任务中对原说明的陈述使用了否定、包含或局部截取表述，当前无法作为完整旧值精确核对",
