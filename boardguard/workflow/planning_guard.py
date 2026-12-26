@@ -121,8 +121,14 @@ _AFFIRMATIVE_PLAN_IMPERATIVE_RE = re.compile(
     r"(?:把|将).{0,16}(?:变更计划|修改计划|修改方案)(?:给我|帮我)?(?:列一下|列出|生成|写出来|提议)|"
     r"(?:请|帮我|顺手)(?:把|将|给)?.{0,20}(?:生成|列出|提交|拟定|拟一个)(?:修改|变更)?(?:计划|方案)"
 )
+_PROHIBITION_PREFIX_PAT = r"(?:不要|别|不得|严禁|禁止|切勿|不能|不可|勿|请勿|无需|不用|不允许|未授权)\s*(?:去)?"
+_CHANGE_VERB_PAT = r"(?:修改|更改|改动|变更)"
+_PROHIBIT_CHANGE_PAT = rf"{_PROHIBITION_PREFIX_PAT}{_CHANGE_VERB_PAT}"
+_PROHIBIT_OBJECT_FIRST_PAT = rf"{_PROHIBITION_PREFIX_PAT}对.{{0,24}}(?:说明|Description|备注)\s*(?:进行)?{_CHANGE_VERB_PAT}"
 _NO_CHANGE_CONFLICT_RE = re.compile(
-    r"(?:保持.{0,12}(?:说明|Description).{0,6}(?:不变|原样)|不要(?:修改|改动).{0,12}(?:说明|Description))"
+    r"保持.{0,12}(?:说明|Description).{0,6}(?:不变|原样)"
+    rf"|{_PROHIBIT_CHANGE_PAT}.{{0,12}}(?:说明|Description|备注)|{_PROHIBIT_OBJECT_FIRST_PAT}",
+    re.IGNORECASE,
 )
 _WAIT_FOR_CONFIRM_EXEC_RE = re.compile(
     r"(?:先(?:展示|给我看|列出|生成|拟)|等(?:待)?我(?:确认|批准|核对|同意)后(?:再|才)?(?:执行|改|修改|写入)|"
@@ -249,11 +255,16 @@ _OLD_VALUE_DECL_SPAN_RE = re.compile(
     r"|(?P<op_eq>写的是|内容为|内容是|文字为|文字是|文本为|文本是|等于|恰好为|恰好是|严格为|严格等于|"
     r"确实为|确实是|目前为|目前是|当前为|当前是|现有为|现有是|原本为|原本是|原来为|原来是|"
     r"(?<![改填写换新修补设置不])为|(?<![不非])是)"
-    r"|(?P<op_colon>[：:]))"
-    r"\s*<<SPAN_(?P<sid>\d+)>>)"
+    r"|[：:]|(?P<op_symbol>[=＝]))"
+    r"\s*(?:<<SPAN_(?P<sid>\d+)>>)?)"
     r"|(?:(?P<noun_cmp>(?:原(?:有|来|先|始|本)?|旧|当前|目前|现有|现在|原本|本来|此前|之前|上次)?(?:的)?"
     r"(?:说明|备注|描述|Description|内容|文本|文字))"
     r"\s*(?:与|和|跟)\s*<<SPAN_(?P<sid_cmp>\d+)>>\s*(?:完全|严格)?(?P<cmp_tail>一致|相同|相等|相符|匹配|不一致|不同|不相等|不符|不匹配))"
+)
+# 仅完整的分隔格式描述属于背景。带有额外内容的无引号陈述仍需澄清。
+_OLD_VALUE_FORMAT_RE = re.compile(
+    r"(?:用|以|采用)(?:空格|分号|逗号|换行符?)(?:[或和、](?:空格|分号|逗号|换行符?))*"
+    r"(?:分隔|隔开)(?:的(?:参数|内容|文本)?|后(?:保存|导出|生成)的)?"
 )
 _OLD_VALUE_APPOSITION_RE = re.compile(
     r"(?:(?P<old_lead>(?:原(?:有|来|先|始|本)?|旧|当前|目前|现有|现在|原本|原始)(?:的)?(?:说明|备注|描述|Description|内容|文本|文字)?)"
@@ -266,6 +277,8 @@ _OLD_VALUE_PARTIAL_TAIL_RE = re.compile(r"^\s*(?:的(?:前半|后半|一部|部�
 # 5b) 器件位号角色区分（修改对象 vs 保护对象 vs 只读查询对象 vs 引用正文）
 _DESIGNATOR_EXCEPTION_SPAN_RE = re.compile(r"除(?:了)?[^，,。！？；;]{1,28}(?:以外|之外|外)")
 _DESIGNATOR_SUBSPLIT_RE = re.compile(
+    # 句尾的禁令修饰前面的对象，如“某器件的说明禁止更改”，不能切断两者。
+    rf"(?!(?:请)?{_PROHIBIT_CHANGE_PAT}$)"
     r"(?=(?:但|但是|而|不过|并|并且|且|同时)?(?:请)?(?:保持|维持|保护|锁定|冻结|不要|不得|禁止|严禁|请勿|切勿|不可|不允许|别|勿))"
     r"|(?=(?:但|但是|而|不过|并|并且|且|同时)?(?:只|仅)(?:改|修改|更新|替换|编辑|追加|填写|给|把|将|对|在|允许修改))"
 )
@@ -277,7 +290,8 @@ _NON_DESC_FIELD_ONLY_RE = re.compile(
 _PROTECT_STRONG_RE = re.compile(
     r"(?:保持.{0,24}(?:不变|原样|不动|原状)|维持.{0,24}(?:不变|原样|不动|原状)|保留.{0,12}(?:不动|原样|不变)|"
     r"(?:保护|锁定|冻结)|"
-    r"(?:不要|别|不得|严禁|禁止|切勿|不能|不可|勿|请勿|无需|不用|不允许|未授权)(?:去)?(?:修改|改动|改|动|变更|触碰|覆盖|更新|替换|编辑|操作|追加|填写)|"
+    rf"{_PROHIBIT_CHANGE_PAT}|{_PROHIBIT_OBJECT_FIRST_PAT}|"
+    rf"{_PROHIBITION_PREFIX_PAT}(?:改|动|触碰|覆盖|更新|替换|编辑|操作|追加|填写)|"
     r"(?:不动|不变|保持原样|保持不变|维持原样|不可修改|不可改动|不改|勿改|勿动|禁止修改|不得修改|禁止改动|不得改动))"
 )
 _PRESERVE_ORIG_FOR_APPEND_RE = re.compile(
@@ -1004,28 +1018,46 @@ def _extract_declarative_old_values(seg, spans, project_designators=None):
     for m in _OLD_VALUE_DECL_SPAN_RE.finditer(seg):
         if m.start() < prev_end:
             continue
-        sid_str = m.group("sid") if m.group("sid") is not None else m.group("sid_cmp")
+        local_prefix = seg[prev_end : m.start()].strip()
+        noun_group = "noun_prefix" if m.group("noun_prefix") else "noun_cmp"
+        noun_text = m.group(noun_group)
+        full_prefix = f"{local_prefix}{noun_text}".strip()
+        sid_str = m.group("sid") or m.group("sid_cmp")
+        op = m.group("op_eq") or ""
+        # “原说明为…”或“说明原来是…”缺少引号时，即使同句前面有追加动作也不能跳过。
+        explicit_unquoted = sid_str is None and (
+            _OLD_VALUE_EXPLICIT_MODIFIER_RE.search(noun_text) or _OLD_VALUE_STATE_CUE_RE.search(op)
+        )
+        if not explicit_unquoted:
+            if _OLD_VALUE_SKIP_LEAD_RE.search(local_prefix) or _OLD_VALUE_TARGET_CONFLICT_RE.search(full_prefix):
+                continue
+            if not _OLD_VALUE_STATE_CUE_RE.search(full_prefix):
+                continue
+
+        tail = seg[m.end() :]
+        # 保留“位号.Description”的原始边界，避免插入空格后丢失旧值所属的器件。
+        refs = _collect_refs(seg[prev_end : m.end(noun_group)])
+        subj_ref = refs[0] if len(refs) == 1 else None
+        if sid_str is None or m.group("op_symbol"):
+            # 仅描述分隔格式时不主张具体旧值。“为空”则必须核实严格空字符串。
+            if op.endswith(("是", "为")) and _OLD_VALUE_FORMAT_RE.fullmatch(tail):
+                continue
+            if op.endswith("为") and tail in ("空", "空字符串") and subj_ref and not _OLD_VALUE_UNCERTAIN_RE.search(seg):
+                results.append(PreconditionSpec(
+                    kind="require_empty", expected_value="", subject_designator=subj_ref,
+                    clause=seg, detail="explicit_require_empty",
+                ))
+                continue
+            # 无可靠字面量边界或使用未支持的等号语法时，不能忽略前提或猜测正文。
+            results.append(PreconditionSpec(
+                kind="unverifiable", subject_designator=subj_ref, clause=seg,
+                detail="unquoted_or_ambiguous_precondition",
+            ))
+            continue
         sid = int(sid_str)
         if not (0 <= sid < len(spans)) or spans[sid].role != "unclassified":
             continue
-        local_prefix = seg[prev_end : m.start()].strip()
-        noun_text = m.group("noun_prefix") or m.group("noun_cmp") or ""
-        full_prefix = f"{local_prefix}{noun_text}".strip()
-        if _OLD_VALUE_SKIP_LEAD_RE.search(local_prefix):
-            continue
-        if _OLD_VALUE_TARGET_CONFLICT_RE.search(full_prefix):
-            continue
-        if m.group("op_colon") and not (
-            _OLD_VALUE_EXPLICIT_MODIFIER_RE.search(noun_text) or _OLD_VALUE_STATE_CUE_RE.search(full_prefix)
-        ):
-            continue
-        if not _OLD_VALUE_STATE_CUE_RE.search(full_prefix):
-            continue
-
-        tail = seg[m.end() :]
         old_clause = seg[prev_end : m.end()].strip()
-        refs = _collect_refs(seg[prev_end : m.start()] + " " + noun_text)
-        subj_ref = refs[0] if len(refs) == 1 else None
         spans[sid].role = "old_value"
         prev_end = m.end()
         consumed_ends.append((m.start(), m.end()))
@@ -2546,7 +2578,7 @@ def _detect_out_of_scope_hardware_edit(stripped_text):
     return False, None
 
 
-def _detect_pause_cancel_or_contradiction(stripped_text):
+def _detect_pause_cancel_or_contradiction(stripped_text, project_designators=None):
     clauses = _split_clauses(stripped_text)
 
     has_prohibit_plan = False
@@ -2558,6 +2590,11 @@ def _detect_pause_cancel_or_contradiction(stripped_text):
     has_affirmative_plan = False
     edit_desc_refs = []
     has_affirmative_desc_edit = False
+
+    def _clause_refs(clause):
+        # 先按工程位号匹配，避免把仅保护他件的指令误当成泛指“不要修改说明”。
+        refs = _find_refs_in_text(clause, project_designators) or _find_refs_in_text(clause)
+        return [ref.casefold() for _, _, ref in refs]
 
     for clause in clauses:
         if _CONDITIONAL_PREFIX_RE.search(clause):
@@ -2572,16 +2609,18 @@ def _detect_pause_cancel_or_contradiction(stripped_text):
         if _USER_PROHIBIT_TOUCH_RE.search(clause):
             has_prohibit_touch = True
         if _NO_CHANGE_CONFLICT_RE.search(clause) and not _DESIGNATOR_EXCEPTION_SPAN_RE.search(clause):
-            refs_in_no_change = [ref.casefold() for _, _, ref in _find_refs_in_text(clause)]
+            refs_in_no_change = _clause_refs(clause)
             if refs_in_no_change:
                 no_change_desc_refs.extend(refs_in_no_change)
             else:
                 has_generic_no_change_desc = True
         if _AFFIRMATIVE_PLAN_IMPERATIVE_RE.search(clause):
             has_affirmative_plan = True
-        if _CONCRETE_EDIT_DIRECTIVE_RE.search(clause) and not _NEGATED_SCOPE_PREFIX_RE.search(clause[:10]):
+        # “请勿更改某器件的说明”中的“改”不构成对该器件的肯定编辑指令。
+        edit_clause = _NO_CHANGE_CONFLICT_RE.sub(" ", clause)
+        if _CONCRETE_EDIT_DIRECTIVE_RE.search(edit_clause) and not _NEGATED_SCOPE_PREFIX_RE.search(clause[:10]):
             has_affirmative_desc_edit = True
-            edit_desc_refs.extend(ref.casefold() for _, _, ref in _find_refs_in_text(clause))
+            edit_desc_refs.extend(_clause_refs(edit_clause))
 
     if has_prohibit_plan and (has_affirmative_plan or (_CONTRAST_CONJUNCTION_RE.search(stripped_text) and has_affirmative_desc_edit)):
         return "contradiction", "prohibit_plan_conflicts_with_plan_request"
@@ -2895,7 +2934,7 @@ def parse_user_requirement(user_task, *, project_designators=None):
     # 仅在明确标注为 meta_ref（如“器件‘<位号>’”）时保留引号内位号；说明正文/条件/禁止/举例引号内的位号一律屏蔽
     instruction_text = _build_stripped_text(raw_text, spans, block_range, meta_only_designator=True)
 
-    pause_kind, pause_detail = _detect_pause_cancel_or_contradiction(instruction_text)
+    pause_kind, pause_detail = _detect_pause_cancel_or_contradiction(instruction_text, project_designators)
     out_of_scope, scope_detail = _detect_out_of_scope_hardware_edit(instruction_text)
     chat_approval, approval_detail = _detect_chat_approval_without_spec(
         instruction_text,

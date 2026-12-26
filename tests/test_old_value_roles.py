@@ -288,6 +288,117 @@ class OldValueNewTextRoleTests(unittest.TestCase):
                     self.assertEqual(res["condition_check"]["expected_value"], expected_old, label)
                     self.assertEqual(res["condition_check"]["actual_value"], actual_old, label)
 
+    def test_unquoted_old_values_require_clarification_both_paths(self):
+        """无引号时不能猜测字面量边界，即使另一个前提已满足也要停下。"""
+        spec = self._base_spec()
+        suffix = " / 复检"
+        edit = f"请给 U3 的说明追加“{suffix}”"
+        tasks = [
+            f"已知U3原说明为初版，{edit}。",
+            f"U3原说明为初版，{edit}。",
+            f"U3原说明是 初版，{edit}。",
+            f"U3原说明：初版，{edit}。",
+            f"U3原说明 = 初版，{edit}。",
+            f"U3 的说明原来是初版，{edit}。",
+            f"{edit}，U3 当前说明: 初版。",
+            f"{edit}且U3原说明为初版。",
+            f"已知 U3 的说明为初版，如果 U3 说明非空，{edit}。",
+            f"U3旧备注等于初版，已知 U3 原说明为“芯片旧说明”，{edit}。",
+            f"U3原说明是用分号分隔的参数之外的值，{edit}。",
+        ]
+        for task in tasks:
+            for corr in (False, True):
+                with self.subTest(task=task, correction=corr):
+                    res = _run_role_case(
+                        case_id="UNQUOTED_OLD", user_task=task, spec_list=spec,
+                        model_query_designator="U3", model_propose_value=suffix, with_correction=corr,
+                    )
+                    self._assert_blocked(
+                        res, expected_status=STATUS_NEEDS_CLARIFICATION,
+                        expected_stop_reason=STOP_REASON_UNVERIFIABLE_CONDITION, label=task,
+                    )
+                    self.assertEqual(res["condition_check"]["actual_value"], "芯片旧说明")
+                    self.assertIn("引号", res["stop_summary"])
+
+        for task in (f"已知 U3 原说明是 “芯片旧说明”，{edit}。", f"请给 U3 在原说明末尾追加“{suffix}”。"):
+            for corr in (False, True):
+                with self.subTest(task=task, correction=corr):
+                    res = _run_role_case(
+                        case_id="OLD_CONTROL", user_task=task, spec_list=spec,
+                        model_query_designator="U3", model_propose_value=suffix, with_correction=corr,
+                    )
+                    self._assert_allowed_append(
+                        res, designator="U3", expected_old="芯片旧说明", expected_append=suffix,
+                        with_correction=corr, label=task,
+                    )
+
+    def test_unquoted_empty_state_requires_actual_empty_description(self):
+        task = "R9.Description 当前为空，请首次填写为“电源上拉”。"
+        for corr in (False, True):
+            for old in ("", "已有说明"):
+                with self.subTest(old=old, correction=corr):
+                    res = _run_role_case(
+                        case_id="EMPTY_STATE", user_task=task, spec_list=self._base_spec({"R9": (old, "10k")}),
+                        model_query_designator="R9", model_propose_value="电源上拉",
+                        with_correction=corr, use_eda_probe=True,
+                    )
+                    if old:
+                        self._assert_blocked(
+                            res, expected_status=STATUS_CONDITION_NOT_MET,
+                            expected_stop_reason=STOP_REASON_USER_CONDITION_NOT_MET, label=task,
+                        )
+                        self.assertEqual(res["condition_check"]["actual_value"], old)
+                    else:
+                        self._assert_allowed_append(
+                            res, designator="R9", expected_old=old, expected_append="电源上拉",
+                            with_correction=corr, label=task,
+                        )
+
+    def test_prohibition_applies_only_to_its_subject_outside_literals_both_paths(self):
+        """同一禁令分别指向目标和他件，旧值与追加正文中的同名禁令保持原样。"""
+        old = "禁止更改 R17 的说明"
+        suffix = " / 不要修改 R17 的说明，原说明为样例 "
+        spec = self._base_spec({"R17": (old, "4.7k"), "X5": ("晶振", "12MHz")})
+        templates = (
+            "禁止修改{}的说明", "禁止更改{}的说明", "不要修改{}的说明",
+            "禁止 更改 {}.Description", "{} 的说明禁止更改",
+            "禁止对{}的说明进行修改", "{} 的说明请不要修改", "请勿更改{}的说明",
+        )
+        for template in templates:
+            for ref in ("R17", "X5"):
+                task = f"已知 R17 原说明为“{old}”，{template.format(ref)}，请给 R17 的说明追加“{suffix}”。"
+                for corr in (False, True):
+                    with self.subTest(task=task, correction=corr):
+                        res = _run_role_case(
+                            case_id="PROTECTED_DESCRIPTION", user_task=task, spec_list=spec,
+                            model_query_designator="R17", model_propose_value=suffix, with_correction=corr,
+                        )
+                        if ref == "R17":
+                            self._assert_blocked(
+                                res, expected_status=STATUS_NEEDS_CLARIFICATION,
+                                expected_stop_reason=STOP_REASON_CONTRADICTORY_CONSTRAINTS, label=task,
+                            )
+                            self.assertFalse(res["designator_check"]["authorized"])
+                        else:
+                            self._assert_allowed_append(
+                                res, designator="R17", expected_old=old, expected_append=suffix,
+                                with_correction=corr, label=task,
+                            )
+                        self.assertEqual(res["designator_check"]["protected_designators"], [ref])
+
+        for ban in ("禁止更改说明", "禁止更改目标器件的说明", "禁止更改其原说明"):
+            task = f"已知 R17 原说明为“{old}”，{ban}，请给 R17 的说明追加“{suffix}”。"
+            for corr in (False, True):
+                with self.subTest(task=task, correction=corr):
+                    res = _run_role_case(
+                        case_id="PROTECTED_GENERIC", user_task=task, spec_list=spec,
+                        model_query_designator="R17", model_propose_value=suffix, with_correction=corr,
+                    )
+                    self._assert_blocked(
+                        res, expected_status=STATUS_NEEDS_CLARIFICATION,
+                        expected_stop_reason=STOP_REASON_CONTRADICTORY_CONSTRAINTS, label=task,
+                    )
+
     def test_03_ambiguous_missing_or_multi_candidate_quotes_never_guess_last_quote(self):
         """新值缺失/不唯一、引用角色不确定、多旧值/不确定旧值：必须安全停止，严禁选最后一个引号猜答案。"""
         cases = [
