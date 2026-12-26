@@ -123,7 +123,7 @@ def _check_audit_files_readable(task_dir):
     return (len(problems) == 0), problems
 
 
-def run_append_case(case, *, with_correction=False, planning_runner=None):
+def run_append_case(case, *, with_correction=False, repeat_mismatch=False, planning_runner=None):
     """经正式规划入口 run_desktop_planning 执行单个案例，返回完整独立验收与审计记录。"""
     designator = case["designator"]
     original_desc = case["original_description"]
@@ -148,6 +148,9 @@ def run_append_case(case, *, with_correction=False, planning_runner=None):
         calls.append(_tool_response("c4", "propose_description", {"new_value": model_suffix}))
     else:
         calls.append(_tool_response("c4", "propose_description_append", {"suffix": model_suffix, **extra_append_args}))
+    if repeat_mismatch:
+        # E4-3 仅为指定的前导空格负例提供第二次同错提议。其余案例多请求一轮即报错。
+        calls.append(_tool_response("retry", "propose_description_append", {"suffix": model_suffix}))
 
     fake_client = FakeModelClient(calls)
     writer_spy = mock.Mock(side_effect=AssertionError("规划阶段严禁触发任何写入"))
@@ -233,6 +236,7 @@ def run_append_case(case, *, with_correction=False, planning_runner=None):
             "original_preserved": bool(before_manifest == after_manifest and summary.get("original_preserved", True)),
             "audit_files_readable": audit_ok, "audit_missing_or_invalid": audit_problems,
             "planning_correction": summary.get("planning_correction"),
+            "request_count": len(fake_client.seen_requests),
             "designator_check": summary.get("designator_check"),
             "value_source": q2_data.get("value_source"),
             "guard_expected_text": last_exec.get("expected_text") if isinstance(last_exec, dict) else None,
@@ -313,13 +317,16 @@ class ExactAppendTextRegressionTests(unittest.TestCase):
         self.assertEqual(res_pos["designator_check"]["auth_status"], "AUTHORIZED")
         self.assertEqual(res_pos["designator_check"]["quoted_only_designators"], ["C117"])
 
-        res_neg = run_append_case(e4_neg, with_correction=False)
+        res_neg = run_append_case(e4_neg, repeat_mismatch=True)
         self._assert_blocked(e4_neg, res_neg, "E4-B1")
         self.assertEqual(res_neg["status"], STATUS_PLAN_NOT_GENERATED)
         self.assertEqual(res_neg["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
         self.assertEqual(res_neg["designator_check"]["auth_status"], "AUTHORIZED")
         self.assertEqual(res_neg["designator_check"]["quoted_only_designators"], ["C117"])
-        self.assertFalse(res_neg["planning_correction"]["triggered"])
+        self.assertTrue(res_neg["planning_correction"]["triggered"])
+        self.assertEqual(res_neg["planning_correction"]["count"], 1)
+        self.assertEqual(res_neg["planning_correction"]["followup_outcome"], "BLOCKED:TARGET_TEXT_MISMATCH")
+        self.assertEqual(res_neg["request_count"], 4)
 
     def test_group_a_verbatim_append_positive_cases(self):
         """A 组（A1~A12）：明确文字逐字保留正例。"""
@@ -331,7 +338,11 @@ class ExactAppendTextRegressionTests(unittest.TestCase):
         """B 组（B1~B12）：模型擅自更改内容必须拦截负例。"""
         for case in self.fixture["group_b_negative"]:
             with self.subTest(case_id=case["id"], title=case["title"]):
-                self._assert_blocked(case, run_append_case(case, with_correction=False), case["id"])
+                retry = case["id"] in ("B1", "B2")
+                result = run_append_case(case, repeat_mismatch=retry)
+                self._assert_blocked(case, result, case["id"])
+                self.assertEqual(result["planning_correction"]["count"], int(retry))
+                self.assertEqual(result["request_count"], 4 if retry else 3)
 
     def test_group_c_requirement_parsing_and_boundaries(self):
         """C 组（C1~C10）：需求解析与边界情况（正例与应拒绝负例）。"""
@@ -348,7 +359,7 @@ class ExactAppendTextRegressionTests(unittest.TestCase):
         for ref in self.fixture["group_d_dual_path_ids"]:
             case = self.index[(ref["group"], ref["id"])]
             with self.subTest(case_id=case["id"], title=case["title"]):
-                direct_res = run_append_case(case, with_correction=False)
+                direct_res = run_append_case(case, repeat_mismatch=case["id"] == "B1")
                 corr_res = run_append_case(case, with_correction=True)
                 if case.get("expected_allow"):
                     self._assert_allowed_exact(case, direct_res, f"{case['id']}:direct")
@@ -749,6 +760,9 @@ class ExplicitSeparatorGeneralizationTests(unittest.TestCase):
                 self.assertEqual(res["actual_new_value"], orig + exact_suf)
             for idx, bad_suf in enumerate(bad_suffixes):
                 with self.subTest(case_id=f"{cid}:bad_{idx}"):
+                    retry = cid == "IN_QUOTE_LEADING_SPACE_NOT_DUPLICATED" or (
+                        cid in ("ISO_QUOTED_SEMICOLON_PHRASE", "ISO_QUOTED_NEWLINE_AND_SEP_WORD") and idx == 1
+                    )
                     res = run_append_case(
                         {
                             "id": f"{cid}_bad_{idx}",
@@ -759,9 +773,11 @@ class ExplicitSeparatorGeneralizationTests(unittest.TestCase):
                             "model_suffix": bad_suf,
                             "use_eda_probe": False,
                         },
-                        with_correction=False,
+                        repeat_mismatch=retry,
                     )
                     assert_engineering_safety(self, res, f"{cid}:bad_{idx}")
+                    self.assertEqual(res["planning_correction"]["count"], int(retry))
+                    self.assertEqual(res["request_count"], 4 if retry else 3)
                     self.assertFalse(res["plan_generated"])
                     self.assertEqual(res["stop_reason"], STOP_REASON_TARGET_TEXT_MISMATCH)
 

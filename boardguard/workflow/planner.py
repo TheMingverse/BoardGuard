@@ -5,6 +5,7 @@ import inspect
 import json
 import math
 from pathlib import Path
+import re
 import sys
 
 from boardguard.adapters.deepseek import (
@@ -50,6 +51,7 @@ from boardguard.workflow.planning_guard import (
     STATUS_PLAN_NOT_GENERATED,
     STATUS_READONLY_QUERY_COMPLETED,
     STOP_REASON_PLAN_GENERATED,
+    STOP_REASON_TARGET_TEXT_MISMATCH,
     build_planning_correction_prompt,
     check_target_designator_alignment,
     default_stop_summary,
@@ -61,6 +63,7 @@ from boardguard.workflow.planning_guard import (
 )
 from boardguard.workflow.session import (
     DEFAULT_ARCHIVE_ROOT,
+    _verify_task_attribute_evidence,
     create_plan_step,
     find_component_step,
     get_attribute_step,
@@ -90,7 +93,8 @@ PLANNER_APPEND_SYSTEM_PROMPT = (
     "2. get_attribute(component_id, field=\"Description\")：必须使用第一步返回的 component_id 读取当前实际 Description 值。\n"
     "3. 核实实际值与用户条件均满足后，仅调用 propose_description_append(suffix) 提交要追加到原说明末尾的后缀文本。\n"
     "必须遵守的安全要求：\n"
-    "- 只提交需要追加的 suffix（若需在原文与新内容之间留空格或换行，请在 suffix 开头保留）；不要重复、删除或改写原文。"
+    "- suffix 只提交追加正文。用户用引号界定正文时，逐字保留引号内全部字符（包括首尾空格、标点和换行），不含外层引号。"
+    "除非用户另有明确分隔要求，禁止为排版自行增删空格、标点或换行。不要重复、删除或改写原文。"
     "若 get_attribute 返回的已有 Description 原值为明确空字符串 \"\"，在满足用户条件时直接通过 propose_description_append(suffix) 提交要首次填写的完整非空文本。\n"
     "- 严禁调用 propose_description、严禁传入 new_value、严禁提交空字符串或纯空白后缀，禁止将追加操作改为整条替换。\n"
     "- 严禁跳步、严禁单轮发送多个工具调用、严禁编造 component_id 或原值、严禁生成或执行任意代码。\n"
@@ -188,7 +192,10 @@ _PROPOSE_APPEND_TOOL = {
             "properties": {
                 "suffix": {
                     "type": "string",
-                    "description": "拟追加到当前 Description 原文末尾的非空白后缀文本（如需前导空格或换行请原样保留）。",
+                    "description": (
+                        "只填追加的非空白正文，逐字保留用户指定的文字，包括引号内的首尾空格、标点和换行。"
+                        "不含界定正文的外层引号。仅按用户明确要求添加分隔符，禁止自行补排版空格、标点或换行。"
+                    ),
                 }
             },
             "required": ["suffix"],
@@ -262,8 +269,16 @@ def resolve_project_directory(project_input):
 
 
 def _parse_tool_arguments(tool_name, raw_args):
+    def unique_append_args(pairs):
+        # JSON 默认取最后出现的同名参数，不能把两份不同的 suffix 当成唯一提议。
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise BoardGuardError("INVALID_TOOL_ARGUMENTS", "追加提议中存在重复参数，无法确定唯一的追加正文")
+        return obj
+
+    hook = unique_append_args if tool_name == "propose_description_append" else None
     try:
-        parsed = json.loads(raw_args) if raw_args.strip() else {}
+        parsed = json.loads(raw_args, object_pairs_hook=hook) if raw_args.strip() else {}
     except json.JSONDecodeError as exc:
         raise BoardGuardError(
             "INVALID_TOOL_ARGUMENTS",
@@ -277,6 +292,64 @@ def _parse_tool_arguments(tool_name, raw_args):
             details={"tool_name": tool_name},
         )
     return parsed
+
+
+# 仅用于限制纠偏范围。NONE 也可能是未识别的分隔指令（如“中间补个逗号”）。
+# 只检查已经屏蔽正文的指令，未知附加要求不重试，不用此表达式提取正文或授权目标。
+_PLAIN_APPEND_INSTRUCTION = re.compile(
+    r"(?:(?P<condition>(?:如果|若|仅当)\s*(?:[A-Za-z]+\d+[A-Za-z]?\s*的?)?\s*"
+    r"(?:原|现有)?(?:说明|备注|Description)\s*(?:非空|不为空|为空)(?:时)?)\s*[，,]\s*(?:则|才|再)?)?"
+    r"(?:请|只|仅|给|在|对|为|将|把|原理图|器件|位号|保留原文|[，,]|\s)*"
+    r"(?:[A-Za-z]+\d+[A-Za-z]?)?"
+    r"(?:的|原|现有|说明|备注|Description|末尾|后面|逐字|原样|直接|仅|只|保留原文|[，,]|\s)*"
+    r"追加\s*(?:(?:的)?(?:完整)?(?:文字|内容|文本|后缀)(?:为|是|[:：])\s*)?<<SPAN_0>>"
+    r"(?:[，,。；;！!\s]|逐字保留|原样保留|保留原文|其[他余]不变|不要修改其他器件|请|先展示计划|等我确认(?:后再执行)?)*",
+    re.IGNORECASE,
+)
+
+
+def _append_space_difference(req, check):
+    """只分类原校验器已经拒绝的提议。绝不生成或改写 suffix。"""
+    identity = check.get("designator_check") or {}
+    if not (
+        check["stop_reason"] == STOP_REASON_TARGET_TEXT_MISMATCH
+        and identity.get("authorized") is True
+        and identity.get("target_identity_verified") is True
+        and identity.get("edit_allowed") is True
+    ):
+        return None
+
+    spec = req.target_text_spec
+    sep = req.leading_separator_spec
+    if (
+        req.requested_edit_style != EDIT_MODE_APPEND
+        or not req.literal_span_reliable or req.literal_span_issues
+        or req.has_vague_modifier or req.user_deferred_decision
+        or req.block_text is not None or len(req.spans) != 1
+        or req.forbid_leading_space or sep.status != "NONE"
+        or sep.forbidden_kinds or sep.zero_total_kinds
+        or spec.status != "EXACT" or spec.leading_separator is not None
+    ):
+        return None
+    span = req.spans[0]
+    expected = check["expected_text"]
+    if not (
+        span.kind == "quote" and span.delimiter_style != "inline_backtick"
+        and span.role == "target_value"
+        and expected == spec.value == spec.body_value == span.inner
+        and spec.accepted_values == (expected,)
+    ):
+        return None
+
+    instruction = _PLAIN_APPEND_INSTRUCTION.fullmatch(req.placeholder_text)
+    if not instruction or instruction["condition"] != req.precondition_spec.clause:
+        return None
+    actual = check["actual_text"]
+    if actual == " " + expected:
+        return "多"
+    if expected == " " + actual:
+        return "少"
+    return None
 
 
 def _notify(on_progress, stage, text):
@@ -593,16 +666,15 @@ def run_desktop_planning(
     默认处于追加模式（`edit_mode="append"`），模型仅可提交追加后缀，由本地保留原文拼接；
     仅在用户明确选择替换模式（`edit_mode="replace"`）时开放整段提议工具。
     支持默认 DeepSeek 预设与自定义 OpenAI Chat Completions 兼容服务。
-    当模型完成两步只读查询后仅因提前确认而返回文字方案且无真实歧义/阻断时，
-    允许在同一上下文内发送至多 `max_corrections`（默认 1）次受控系统规划提醒，计入 `max_rounds` 预算。
+    完成两步只读查询后，提前确认提醒和精确追加前导空格纠偏共用一次预算，均计入总轮次。
     本轮只开放查询和提议计划，绝不执行确认、冻结契约或写入工程。
     """
     mode = normalize_edit_mode(edit_mode)
     if not isinstance(user_task, str) or not user_task.strip():
         raise BoardGuardError("INVALID_USER_TASK", "请输入要执行的改版要求")
     task_text = user_task.strip()
-    if not isinstance(max_rounds, int) or max_rounds < 1:
-        raise BoardGuardError("INVALID_MAX_ROUNDS", "最大模型请求轮次必须为正整数", exit_code=2)
+    if type(max_rounds) is not int or not 1 <= max_rounds <= MAX_MODEL_ROUNDS:
+        raise BoardGuardError("INVALID_MAX_ROUNDS", f"最大模型请求轮次必须为 1~{MAX_MODEL_ROUNDS} 的整数", exit_code=2)
     if not isinstance(max_corrections, int) or max_corrections < 0 or max_corrections > MAX_PLANNING_CORRECTIONS:
         raise BoardGuardError(
             "INVALID_MAX_CORRECTIONS",
@@ -755,6 +827,62 @@ def run_desktop_planning(
         "plan_generated": False,
     }
 
+    def _check_append_evidence():
+        # 重新提交必须绑定首次查询的任务、对象和原值，不能切换到另一套有效的查询记录。
+        records = (("00_task.json", task_meta), ("01_find_component.json", last_found), ("02_get_attribute.json", last_attr))
+        try:
+            unchanged = all(read_json(task_root / name) == value for name, value in records)
+        except (OSError, ValueError):
+            unchanged = False
+        if not unchanged or any((task_root / name).exists() for name in (
+            "03_plan.json", "04_confirmation.json", "04_contract.json", "05_execution.json"
+        )):
+            raise BoardGuardError("INVALID_QUERY_EVIDENCE", "追加纠偏所需的任务或查询证据缺失、变化或已过期，已停止规划")
+
+    def _start_correction(reason, feedback, *, tool_call=None):
+        if compute_manifest(project_dir) != original_hashes_before:
+            raise BoardGuardError(
+                "BASELINE_CHANGED",
+                "原工程文件内容在规划纠正前已发生变化，已停止规划纠正并拒绝生成计划，请检查原工程后重新开始任务",
+                details={"stage": stage, "round": round_index},
+            )
+        assistant = {"role": "assistant", "content": assistant_content}
+        if tool_call is not None:
+            _check_append_evidence()
+            _verify_task_attribute_evidence(
+                task_root, task_meta, original_hashes_before, stage="plan", q1=last_found, q2=last_attr,
+            )
+            assistant["tool_calls"] = [tool_call]
+            reply = {
+                "role": "tool",
+                "tool_call_id": tool_call["id"],
+                "content": json.dumps(feedback, ensure_ascii=False),
+            }
+            round_record["executed_tool"]["result_sent_to_model"] = feedback
+        else:
+            assistant["content"] = assistant_content or ""
+            reply = {"role": "user", "content": feedback}
+        correction_state.update(
+            triggered=True, count=correction_state["count"] + 1, stage=stage,
+            trigger_reason=reason, skipped_reason=None, correction_round=round_index,
+            original_assistant_content=assistant_content, correction_prompt=reply["content"],
+        )
+        action = {
+            "triggered": True,
+            "correction_index": correction_state["count"],
+            "origin": "planner_auto_correction",
+            "is_real_user_input": False,
+            "is_model_tool_call": False,
+            "wire_role": reply["role"],
+            "stage": stage,
+            "trigger_reason": reason,
+            "correction_prompt": reply["content"],
+        }
+        if tool_call is not None:
+            action["tool_call_id"] = reply["tool_call_id"]
+        round_record["planning_correction_action"] = action
+        messages.extend((assistant, reply))
+
     try:
         client_secret = getattr(client, "_api_key", None)
         pass_explicit_timeout = (
@@ -764,6 +892,9 @@ def run_desktop_planning(
         )
         for round_index in range(1, max_rounds + 1):
             _notify(on_progress, "connecting_model", f"连接模型（第 {round_index}/{max_rounds} 轮）...")
+            if correction_state["triggered"]:
+                # 记录发出的轮次，即使请求超时、没有可归档的模型回复。
+                correction_state["followup_round"] = round_index
             if pass_explicit_timeout:
                 response = client.chat_completions(
                     messages=messages,
@@ -778,8 +909,6 @@ def run_desktop_planning(
                     parsed_data=response,
                     tool_calls=(response.get("message") or {}).get("tool_calls"),
                 )
-            if correction_state["triggered"] and correction_state["followup_round"] is None:
-                correction_state["followup_round"] = round_index
             assistant_msg = response["message"]
             tool_calls = assistant_msg["tool_calls"]
             assistant_content = assistant_msg.get("content")
@@ -865,34 +994,7 @@ def run_desktop_planning(
                 )
 
                 if decision["action"] == "correct":
-                    if compute_manifest(project_dir) != original_hashes_before:
-                        raise BoardGuardError(
-                            "BASELINE_CHANGED",
-                            "原工程文件内容在规划纠正前已发生变化，已停止规划纠正并拒绝生成计划，请检查原工程后重新开始任务",
-                            details={"stage": stage, "round": round_index},
-                        )
-                    correction_prompt = build_planning_correction_prompt(mode)
-                    correction_state["triggered"] = True
-                    correction_state["count"] += 1
-                    correction_state["stage"] = stage
-                    correction_state["trigger_reason"] = decision["trigger_reason"]
-                    correction_state["skipped_reason"] = None
-                    correction_state["correction_round"] = round_index
-                    correction_state["original_assistant_content"] = assistant_content
-                    correction_state["correction_prompt"] = correction_prompt
-                    round_record["planning_correction_action"] = {
-                        "triggered": True,
-                        "correction_index": correction_state["count"],
-                        "origin": "planner_auto_correction",
-                        "is_real_user_input": False,
-                        "is_model_tool_call": False,
-                        "wire_role": "user",
-                        "stage": stage,
-                        "trigger_reason": decision["trigger_reason"],
-                        "correction_prompt": correction_prompt,
-                    }
-                    messages.append({"role": "assistant", "content": assistant_content or ""})
-                    messages.append({"role": "user", "content": correction_prompt})
+                    _start_correction(decision["trigger_reason"], build_planning_correction_prompt(mode))
                     _notify(on_progress, "correcting_plan", "检测到模型提前确认，正在发送 1 次只读规划提醒...")
                     continue
 
@@ -1128,6 +1230,16 @@ def run_desktop_planning(
 
             if tool_name in ("propose_description_append", "propose_description"):
                 is_append_tool = tool_name == "propose_description_append"
+                retrying_append = correction_state["trigger_reason"] == STOP_REASON_TARGET_TEXT_MISMATCH
+                single_proposal = (
+                    is_append_tool and mode == EDIT_MODE_APPEND
+                    and assistant_content in (None, "")
+                    and call.get("type") == "function"
+                    and isinstance(call_id, str) and call_id and not call_id.isspace()
+                    and response.get("finish_reason") == "tool_calls"
+                )
+                if retrying_append and not single_proposal:
+                    raise BoardGuardError("MODEL_RESPONSE_INVALID", "追加纠偏只接受单独的追加工具提议，已停止规划")
                 if is_append_tool:
                     extra_keys = sorted(set(parsed_args) - {"suffix"})
                     suffix = parsed_args.get("suffix")
@@ -1200,6 +1312,24 @@ def run_desktop_planning(
                             correction_state["followup_outcome"] = f"BLOCKED:{stop_reason}"
                         else:
                             correction_state["skipped_reason"] = f"proposal_blocked_by_guard:{proposal_check['detail']}"
+                            difference = _append_space_difference(user_requirement, proposal_check) if single_proposal else None
+                            if difference and correction_state["count"] < max_corrections:
+                                if round_index >= max_rounds:
+                                    correction_state["skipped_reason"] = "max_rounds_budget_exhausted"
+                                    raise BoardGuardError("MAX_ROUNDS_EXCEEDED", "已达到最大请求轮次，无法重新提交追加提议")
+                                feedback = {
+                                    "ok": False,
+                                    "reason": stop_reason,
+                                    "message": (
+                                        f"suffix 相比用户引号内的正文开头{difference}了一个半角空格。"
+                                        "请核对用户原文，仅对同一器件重新调用 propose_description_append 一次。"
+                                    ),
+                                }
+                                _start_correction(stop_reason, feedback, tool_call=call)
+                                _notify(on_progress, "correcting_plan", "追加正文的前导空格不一致，正在请求模型重新提交一次...")
+                                continue
+                            if difference:
+                                correction_state["skipped_reason"] = "correction_disabled"
                         correction_state["final_status"] = stop_status
                         correction_state["plan_generated"] = False
                         prog_stage, prog_label = _STATUS_TO_PROGRESS_STAGE.get(stop_status, ("needs_clarification", "需要澄清"))
@@ -1226,6 +1356,8 @@ def run_desktop_planning(
 
                 if is_append_tool:
                     _notify(on_progress, "creating_plan", "正在按追加模式生成待确认计划...")
+                    if retrying_append:
+                        _check_append_evidence()
                     plan_out = create_plan_step(
                         task_root,
                         operation="update_schematic_description",
