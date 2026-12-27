@@ -63,6 +63,7 @@ from boardguard.core.paths import (
     ensure_runtime_import_paths,
 )
 from boardguard.core.project import compute_manifest
+from boardguard.desktop.overview_dialog import OverviewController
 from boardguard.desktop.review_dialog import StandaloneReviewDialog, show_json_report_window
 from boardguard.workflow.desktop_actions import (
     format_verification_result_text,
@@ -130,6 +131,28 @@ def _accepts_kwarg(fn, name):
     return False
 
 
+class _DesktopReviewDialog(StandaloneReviewDialog):
+    """在清除上次审查结果之前判断 EDA 占用。"""
+
+    def __init__(self, app, **kwargs):
+        self.app = app
+        super().__init__(app.root, **kwargs)
+
+    def start_review(self):
+        if self.app._eda_busy():
+            return False
+        return super().start_review()
+
+    def _sync_buttons(self):
+        super()._sync_buttons()
+        if self.app._eda_busy():
+            self.start_btn.configure(state=tk.DISABLED)
+
+    def _set_controls_busy(self, busy):
+        super()._set_controls_busy(busy)
+        self.app._sync_action_buttons()
+
+
 class BoardGuardDesktopApp:
     """BoardGuard 单窗口桌面应用：模型配置、工程与需求、当前进度、修改计划与验收交付。"""
 
@@ -151,6 +174,8 @@ class BoardGuardDesktopApp:
         credential_store=None,
         credential_store_factory=None,
         settings_store=None,
+        snapshot_reader=None,
+        defer_model_credentials=None,
     ):
         self.root = root
         self.cli = cli
@@ -269,8 +294,15 @@ class BoardGuardDesktopApp:
         self.plan_meta_var = tk.StringVar(value="-")
         self.evidence_dir_var = tk.StringVar(value="-")
 
+        self.overview = OverviewController(self, snapshot_reader)
         self._build_layout(initial_task=initial_task)
-        self._refresh_active_saved_key(report_error=True)
+        # 默认按需加载。由外部宿主提供分地址凭据工厂时，保留其原有的启动恢复约定。
+        if defer_model_credentials is None:
+            defer_model_credentials = credential_store_factory is None
+        self._credentials_deferred = defer_model_credentials
+        if not self._credentials_deferred:
+            self._refresh_active_saved_key(report_error=True)
+        self.api_key_entry.bind("<Button-1>", self._on_key_click, add="+")
         self.model_provider_var.trace_add("write", self._on_model_provider_changed)
         self.custom_endpoint_var.trace_add("write", self._on_custom_endpoint_changed)
         self.custom_model_var.trace_add("write", self._on_custom_model_changed)
@@ -339,6 +371,12 @@ class BoardGuardDesktopApp:
             command=self.open_review_dialog,
         )
         self.open_review_btn.pack(side=tk.RIGHT)
+        self.open_overview_btn = ttk.Button(
+            top_bar, text="工程概览（无需密钥）", command=self.open_overview_dialog,
+        )
+        self.open_overview_btn.pack(side=tk.RIGHT, padx=(0, 8))
+        self.overview_notice = ttk.Label(top_bar, foreground="#994507", background="#F5F7FA")
+        self.overview_notice.pack(side=tk.RIGHT)
 
         # 1. 模型区域（默认 DeepSeek 与自定义 OpenAI 兼容共用同一套测试、保存与移除操作）
         model_frame = ttk.LabelFrame(outer, text="1. 模型", style="Card.TLabelframe")
@@ -796,6 +834,9 @@ class BoardGuardDesktopApp:
         self._show_report_dialog(Path(self._current_report_path))
         return True
 
+    def open_overview_dialog(self):
+        return self.overview.open()
+
     def open_review_dialog(self, *, initial_baseline="", initial_candidate="", initial_rule=""):
         """打开或置顶「审查已有改版」独立审查小窗口。"""
         if self._review_dialog is not None:
@@ -807,8 +848,8 @@ class BoardGuardDesktopApp:
                     return self._review_dialog
             except tk.TclError:
                 self._review_dialog = None
-        self._review_dialog = StandaloneReviewDialog(
-            self.root,
+        self._review_dialog = _DesktopReviewDialog(
+            self,
             cli=self.cli,
             review_fn=self.review_fn,
             open_report_fn=self.open_report_fn,
@@ -832,8 +873,9 @@ class BoardGuardDesktopApp:
 
     def _on_close_request(self):
         """后台改版任务或独立审查执行期间阻止关闭主窗口，避免中断改图或验收证据写入。"""
-        if self._running:
-            message = "当前任务正在执行中，请等待本轮结束后再关闭窗口。"
+        if self._running or self.overview.capturing:
+            message = ("工程概览正在读取，请等待采集结束后再关闭窗口。" if self.overview.capturing
+                       else "当前任务正在执行中，请等待本轮结束后再关闭窗口。")
             if self.on_close_blocked is not None:
                 self.on_close_blocked(message)
             else:
@@ -855,16 +897,33 @@ class BoardGuardDesktopApp:
         self.stage_badge.configure(bg=color)
         self.progress_detail_var.set(detail_text)
 
+    def _eda_busy(self):
+        return self._running or self.overview.capturing or self.overview.session_warning or self._is_review_running()
+
     def _sync_action_buttons(self):
         """根据当前是否忙碌、是否待确认与是否通过独立验收，精确同步各操作按钮状态。"""
+        busy = self._eda_busy()
+        model_busy = self._connection_testing or self._fetching_models
+        self.generate_btn.configure(state=tk.DISABLED if busy or model_busy else tk.NORMAL)
+        if self._review_dialog and self._review_dialog.window.winfo_exists():
+            self._review_dialog.start_btn.configure(state=tk.DISABLED if busy else tk.NORMAL)
+        notice = ""
+        if self.overview.session_warning:
+            notice = "请在概览查看会话提示"
+        elif self.overview.capturing:
+            notice = "正在读取工程"
+        self.overview_notice.configure(text=notice)
+        self.overview.sync_buttons()
         if self._running:
             self.confirm_btn.configure(state=tk.DISABLED)
             self.open_candidate_btn.configure(state=tk.DISABLED)
             self.view_report_btn.configure(state=tk.DISABLED)
             return
 
-        can_confirm = self._pending_plan is not None
-        can_open_candidate = (not self._delivery_blocked) and is_candidate_delivery_eligible(self._last_audit_summary)
+        can_confirm = not busy and self._pending_plan is not None
+        can_open_candidate = (
+            not busy and not self._delivery_blocked and is_candidate_delivery_eligible(self._last_audit_summary)
+        )
         can_view_report = bool(self._current_report_path and Path(self._current_report_path).is_file())
         can_open_dir = bool(self._current_task_dir and Path(self._current_task_dir).is_dir())
 
@@ -952,6 +1011,8 @@ class BoardGuardDesktopApp:
     def _resolve_model_profile_for_action(self, *, require_key, require_model=True):
         """「测试连接」「生成计划」「保存设置」共用的地址校验与分地址凭据解析规则。"""
         provider = self.model_provider_var.get().strip() or MODEL_PROVIDER_DEEPSEEK
+        if self._credentials_deferred and provider == MODEL_PROVIDER_DEEPSEEK:
+            self._refresh_active_saved_key(report_error=True)
         if provider == MODEL_PROVIDER_CUSTOM:
             raw_endpoint = self.custom_endpoint_var.get().strip()
             normalized_endpoint = normalize_openai_endpoint(raw_endpoint)
@@ -965,6 +1026,7 @@ class BoardGuardDesktopApp:
                 saved_key = None
             self._saved_api_key = saved_key
             self._saved_custom_endpoint = normalized_endpoint
+            self._credentials_deferred = False
             resolved_key = ""
             cred_source = ""
             if require_key:
@@ -1002,7 +1064,13 @@ class BoardGuardDesktopApp:
             return None
         return self._get_custom_credential_store(normalized_endpoint).load()
 
+    def _on_key_click(self, _event):
+        if self._credentials_deferred:
+            self._refresh_active_saved_key(report_error=True)
+            self._sync_model_controls()
+
     def _refresh_active_saved_key(self, *, report_error=False):
+        self._credentials_deferred = False
         provider = self.model_provider_var.get()
         self._saved_api_key = None
         self._saved_custom_endpoint = None
@@ -1074,7 +1142,7 @@ class BoardGuardDesktopApp:
         self.custom_provider_radio.configure(state=state)
         self.custom_endpoint_entry.configure(state=state)
         self.custom_model_entry.configure(state=state)
-        self.generate_btn.configure(state=state)
+        self.generate_btn.configure(state=tk.DISABLED if self._eda_busy() else state)
         self.api_key_entry.configure(state=state)
         self.test_connection_btn.configure(state=state)
         self.fetch_models_btn.configure(state=state)
@@ -1086,7 +1154,9 @@ class BoardGuardDesktopApp:
         self.save_model_settings_btn.configure(state=tk.NORMAL if can_save else tk.DISABLED)
         self.clear_saved_key_btn.configure(state=tk.NORMAL if self._saved_api_key and not busy else tk.DISABLED)
 
-        if is_custom:
+        if self._credentials_deferred:
+            hint = "点击密钥框可检查已存密钥。查看工程可直接点击上方「工程概览」。"
+        elif is_custom:
             endpoint_error_hint = self._custom_endpoint_validation_hint()
             model_name = self.custom_model_var.get().strip()
             if endpoint_error_hint is not None:
@@ -1462,7 +1532,7 @@ class BoardGuardDesktopApp:
 
     def start_planning(self):
         """启动后台规划任务；同一时间只允许运行一个任务，开始时清空旧计划。"""
-        if self._running or self._connection_testing or self._fetching_models:
+        if self._eda_busy() or self._connection_testing or self._fetching_models:
             return False
 
         project_input = self.project_var.get().strip()
@@ -1575,7 +1645,7 @@ class BoardGuardDesktopApp:
 
     def confirm_and_execute(self):
         """批准当前屏幕上待确认的计划，并在后台执行冻结、副本修改与独立重开验收（不再调用模型）。"""
-        if self._running or self._pending_plan is None:
+        if self._eda_busy() or self._pending_plan is None:
             return False
 
         if self._plan_input_signature is not None and self._current_input_signature() != self._plan_input_signature:
@@ -1635,7 +1705,7 @@ class BoardGuardDesktopApp:
 
     def open_candidate_project(self):
         """交付前再次核对候选目录全部文件指纹，与独立验收报告一致后调用嘉立创打开。"""
-        if self._running or self._delivery_blocked or not is_candidate_delivery_eligible(self._last_audit_summary):
+        if self._eda_busy() or self._delivery_blocked or not is_candidate_delivery_eligible(self._last_audit_summary):
             self._sync_action_buttons()
             return False
 
@@ -1674,6 +1744,7 @@ class BoardGuardDesktopApp:
 
     def _poll_events(self):
         self._poll_job = None
+        self.overview.poll()
         try:
             while True:
                 event = self._events.get_nowait()
@@ -2211,6 +2282,7 @@ def main(argv=None):
         initial_project=options.project,
         initial_task=options.task,
         cli=options.cli,
+        defer_model_credentials=True,
     )
     root.mainloop()
     return 0
