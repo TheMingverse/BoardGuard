@@ -117,9 +117,9 @@ def endpoints(row, side, scope, seen, at):
     return sorted(result, key=lambda e: (e["number"], e["id"]))
 
 
-def component(row, side, scope, seen, at):
+def component(row, side, scope, seen, at, local):
     key = "pins" if side == "schematic" else "pads"
-    fields(row, COMPONENT | {key}, at, {"details"})
+    fields(row, COMPONENT | {key} | ({"local"} if local else set()), at, {"details"})
     evidence = identify(row, scope, at, seen)
     result = {"id": row["id"], "evidence": evidence}
     for name in ("uid", "ref", "device", "footprint", "part"):
@@ -208,8 +208,9 @@ def link(index, sch, pcb):
 def build_index(snapshot, scope):
     index = Index()
     by_uid, by_ref, seen = {}, {}, {"schematic": {}, "pcb": {}}
+    local = snapshot.get("sourceMode") == "LOCAL_ONLY"
     for side in seen:
-        rows = [component(r, side, scope, seen[side], f"{side}[{i}]")
+        rows = [component(r, side, scope, seen[side], f"{side}[{i}]", local)
                 for i, r in enumerate(array(snapshot[side], side))]
         by_uid[side] = unique(rows, "uid", "DUPLICATE_UID")
         by_ref[side] = unique(rows, "ref", "DUPLICATE_REF")

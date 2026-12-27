@@ -17,7 +17,9 @@ current_scope 由宿主独立提供，不能从模型请求中提取。宿主在
   parent 是本侧器件 ID。net 仅显式空字符串表示无网名。失效记录另含 side。
 * 查询参数 part/connections/neighbors 用 ref，pin 用 ref 和 number，net 用 name，
   reverse 用 PCB 器件或焊盘的完整 pcbId，unbound/stats 无参数。所有请求含 op。
-* 返回 status、reason、data、scope、evidence、basis、coverage 和 write。
+* sourceMode 省略时保持旧声明格式。STRICT 表示库声明匹配，LOCAL_ONLY 要求每个对象
+  带 local 原始观测，物料仅返回来源状态。两种格式都不授予采购或写入权限。
+* 返回 status、reason、data、scope、evidence、basis、coverage、limitations 和 write。
   只有具备完整匹配依据的对象才进入网络和相邻器件统计。
 """
 
@@ -27,6 +29,7 @@ from copy import deepcopy
 from ._index import (
     CONFLICT, GAP, INVALID, Problem, build_index, check_scope, fields, scope_of, sources, text,
 )
+from ._local import bind_local
 
 __all__ = ["EngineeringGraph"]
 
@@ -55,8 +58,13 @@ def _neighbors(index, part):
                 shared[end["ref"]].add(net)
         routes[net] = dict(source=own, others=others)
     peers = [dict(ref=key, sharedNets=sorted(names)) for key, names in sorted(shared.items())]
-    return dict(ref=ref, peers=peers, via=routes, evidence=part["evidence"],
-                omittedUnnamedPins=[p for p in part["connections"] if not p["net"]])
+    result = dict(ref=ref, peers=peers, via=routes, evidence=part["evidence"],
+                  omittedUnnamedPins=[p for p in part["connections"] if not p["net"]])
+    if "identity" in part:
+        result["identity"] = part["identity"]
+        for peer in peers:
+            peer["identity"] = index.parts[peer["ref"]]["identity"]
+    return result
 
 
 def _lookup(index, request):
@@ -121,13 +129,21 @@ class EngineeringGraph:
         self._evidence = []
         self._failure = None
         self._invalidated = False
+        self._mode = "DECLARED"
         try:
-            fields(snapshot, {"scope", "valid", "evidence", "schematic", "pcb"}, "snapshot", {"retired"})
+            fields(snapshot, {"scope", "valid", "evidence", "schematic", "pcb"}, "snapshot",
+                   {"retired", "sourceMode"})
+            if "sourceMode" in snapshot:
+                if snapshot["sourceMode"] not in ("STRICT", "LOCAL_ONLY"):
+                    raise Problem(INVALID, "SOURCE_MODE", "snapshot")
+                self._mode = snapshot["sourceMode"]
             self._scope = scope_of(snapshot["scope"], "snapshot")
             self._evidence = sources(snapshot, "snapshot")
             if snapshot["valid"] is not True:
                 raise Problem(GAP, "STALE_SNAPSHOT", "snapshot")
             self._index = build_index(snapshot, self._scope)
+            if self._mode == "LOCAL_ONLY":
+                bind_local(snapshot, self._index)
         except Problem as error:
             self._failure = (error.status, error.reason, error.locations)
 
@@ -140,6 +156,11 @@ class EngineeringGraph:
             status=status, reason=reason, data=data, scope=self._scope, write=False,
             evidence=self._evidence, locations=list(locations),
             basis="CALLER_DECLARED_SNAPSHOT", coverage="LINKED_NAMED_NETS_ONLY",
+            limitations=dict(mode=self._mode, localIdentity="CONSISTENT" if status == "OK" else "UNKNOWN",
+                             externalSource="MATCHED_DECLARATION" if self._mode == "STRICT" and
+                             status == "OK" else "UNKNOWN", procurementIdentity="UNKNOWN",
+                             write=False, replace=False, purchase=False, bom=False, pcbSync=False,
+                             electrical=False),
         ))
 
     def query(self, request, *, current_scope=None):

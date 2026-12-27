@@ -17,12 +17,23 @@ INTRO = [
 ]
 
 
+def _notice(view):
+    limits = view.limitations
+    if limits["mode"] == "LOCAL_ONLY":
+        basis = ("已核实本地工程中配对器件的连接关系。" if limits["localIdentity"] == "VERIFIED_LINKS"
+                 else "仅按所给快照核对本地关系。")
+        return (basis + "外部器件库来源未知，采购身份未核实，已隐藏料号和型号。"
+                "仅可查本地器件、标称值、引脚、焊盘及网络关系，不能用于采购、批准物料清单、换料或同步 PCB。")
+    return "只读查询。型号和料号仅为工程记录，未核实实际采购物料，不能据此批准采购或改版。"
+
+
 def summary(view):
     c = view.counts
     u = c["unbound"]
     return [
         ("title", view.names["工程"]),
         ("body", "     ·     ".join(f"{k}  {v}" for k, v in view.names.items() if k != "工程")),
+        ("hint", _notice(view)),
         ("head", "需要留意"),
         ("body", f"未关联对象    原理图 {u['schematic']} 个，PCB {u['pcb']} 个。可在「未关联对象」查看原因。\n"
                  f"空网名    已关联器件中有 {c['emptyNetPads']} 个焊盘没有网络名。空名不会合并为同一网络。"),
@@ -53,6 +64,7 @@ def _object_line(item):
 def unbound(view):
     return [
         ("title", f"未关联对象  ·  {len(view.unbound)} 个"),
+        ("hint", _notice(view)),
         ("hint", "缺少跨图唯一标识时，无法确认哪两个对象属于同一器件。未知表示没有读数，不能按零计算。"),
         ("body", "\n".join(map(_object_line, view.unbound)) or "这份快照没有未关联对象。"),
     ]
@@ -66,6 +78,7 @@ def sources(view):
     scope = view.snapshot.scope
     lines = [
         ("title", "本地已保存版本  ·  静态快照"),
+        ("hint", _notice(view)),
         ("body", f"工程索引    {view.snapshot.index}\n采集完成    {view.captured_at.isoformat(timespec='seconds')}\n"
                  f"快照标识    {scope['snapshot']}\n本地归档    {view.snapshot.archive}"),
         ("hint", "依据工程文件、嘉立创原生网表和 PCB 焊盘记录。仅含本次采集时已保存的内容。"
@@ -106,6 +119,27 @@ def _evidence(ends):
     return "\n".join(lines)
 
 
+def _local_attributes(part):
+    value = part["attributes"]["Value"]
+    stock = part["attributes"]["Supplier Part"]
+    mark = _known(value.get("effective"))
+    if value["state"] == "OVERRIDE_CONFIRMED":
+        default = _known(value["observations"]["default"]["raw"])
+        mark += f"（实例覆盖库默认值 {default}，PCB 与网表一致）"
+    elif value["state"] == "DEFAULT_MATCHES_NETLIST":
+        mark += "（实例未填写，网表与库默认值一致）"
+    elif value["state"] == "EXPLICIT_NO_DEFAULT":
+        mark += "（实例、PCB 与网表一致，库无默认值）"
+    stock_note = {
+        "EXPLICIT_EMPTY": "实例明确清空，未补回库默认值",
+        "ABSENT": "实例、库和网表均未提供",
+        "DEFAULT_MATCHES_NETLIST": "实例未填写，网表与库默认值一致",
+        "EXPLICIT_MATCH": "实例与库记录一致，未核实采购身份",
+    }[stock["state"]]
+    return (f"标称值  {mark}      封装  {part['details']['footprintName']}\n"
+            f"供应商料号  未知（{stock_note}）")
+
+
 def _attributes(part):
     d = part["details"]
     lines = [
@@ -122,6 +156,12 @@ def _attributes(part):
 
 def lookup_text(view, path, op, key):
     """在工作线程准备长列表，保持每个引脚的全部实体焊盘。"""
+    rows, sources = _lookup(view, path, op, key)
+    rows.insert(1, ("hint", _notice(view)))
+    return rows, sources
+
+
+def _lookup(view, path, op, key):
     reply, near = view.lookup(path, op, key)
     data = reply["data"]
     label = "位号" if op == "part" else "网络"
@@ -139,8 +179,9 @@ def lookup_text(view, path, op, key):
         ends = data["connections"]
         peers = near["peers"]
         peer_text = "\n".join(f"{p['ref']}    共同网络  {'、'.join(p['sharedNets'])}" for p in peers)
+        attrs = _local_attributes(data) if view.limitations["mode"] == "LOCAL_ONLY" else _attributes(data)
         rows = [("title", f"{key}  ·  {len(ends)} 个引脚  /  {sum(len(e['pads']) for e in ends)} 个焊盘"),
-                ("body", _attributes(data)),
+                ("body", attrs),
                 ("head", f"直接相连的其他器件  ·  {len(peers)} 个"),
                 ("body", peer_text or "在有名称的网络中未找到其他已关联器件。")]
         detail.append(("body", f"器件标识  {data['device']}    封装标识  {data['footprint']}    UID  {data['uid']}"))
