@@ -135,6 +135,61 @@ class EndpointCoverageTests(Base):
         self.both("K52.7 接到 U27 吗？也接到 Z86 吗？", "PEER_NOT_COVERED", net("TICK"))
         self.both("K52.7 接到 U27 的第2脚吗？", "QUESTION_UNCLEAR", net("TICK"))
 
+    def test_ellipsis_requires_each_net(self):
+        for question, second in (
+                ("K52.7 接了哪些器件，Z86.7 呢？", pin("Z86", "7")),
+                ("K52 第七脚连了哪些引脚？Z86 第七脚呢？", pin("Z86", "7")),
+                ("K52.7 接了哪些器件，Z86.7 接了哪些器件？", pin("Z86", "7")),
+                ("K52.7 连接哪些管脚，07 脚呢？", pin("K52", "07"))):
+            self.both(question, "NET_NOT_COVERED", net("TICK"), second,
+                      contains=("缺少所问网络的端点清单", '网名为 "IO4"'), excludes=('网络 "IO4" 有',))
+            self.both(question, "QUERIES_RETURNED", net("IO4"), net("TICK"),
+                      contains=('网络 "TICK" 有', '网络 "IO4" 有', '"Z86" 脚 "7"'))
+        self.both("Z86.7 接了哪些器件，K52.7 呢？", "NET_NOT_COVERED", pin("K52", "7"), net("IO4"))
+        self.both("K52.7 连接哪些引脚，U27.01 呢？", "QUERIES_RETURNED", net("TICK"))
+
+    def test_ellipsis_carries_specific_peer(self):
+        q = "U27.11 接 K52 吗，Z86.7 呢？"
+        self.both(q, "NET_NOT_COVERED", net("TICK"), pin("Z86", "7"), excludes=("同属网络",))
+        self.both(q, "QUERIES_RETURNED", net("TICK"), net("IO4"),
+                  contains=('"U27" 的脚 "11" 与器件 "K52"', '"Z86" 的脚 "7" 与器件 "K52"'))
+        q = "K52.7 和 U27 相连吗？Z86.7 呢？"
+        self.both(q, "PEER_NOT_COVERED", net("TICK"), net("IO4"), excludes=("没有器件",))
+        self.both(q, "QUERIES_RETURNED", net("TICK"), net("IO4"), call("u", "part", ref="U27"),
+                  contains=('与器件 "U27"', '网络 "IO4" 的完整端点清单中没有器件 "U27"'))
+
+    def test_ellipsis_respects_switches_and_repeated_followups(self):
+        first, second = pin("K52", "7"), pin("Z86", "7")
+        self.both("K52.7 的网名是什么，Z86.7 呢？", "QUERIES_RETURNED", first, second,
+                  contains=('网名为 "TICK"', '网名为 "IO4"'))
+        self.both("K52.7 接 U27 吗，Z86.7 的网名是什么，K52.8 呢？", "QUERIES_RETURNED",
+                  net("TICK"), second, pin("K52", "8"), contains=('网名为 "GND"', '网名为 "IO4"'))
+        self.both("K52.7 接了哪些器件，Z86.7 有几个实体焊盘？", "QUERIES_RETURNED", net("TICK"), second)
+        self.both("K52.7 接了哪些器件，Z86.7 和 K52.8 的网名呢？", "QUERIES_RETURNED",
+                  net("TICK"), second, pin("K52", "8"), contains=('网名为 "IO4"', '网名为 "GND"'))
+        self.both("K52.7 接了哪些器件，Z86.7 和 K52.8 呢？", "NET_NOT_COVERED",
+                  net("TICK"), second, net("GND"))
+        self.both("K52.7 接了哪些器件，Z86 呢？", "QUESTION_UNCLEAR",
+                  net("TICK"), call("z", "part", ref="Z86"), contains=("无法可靠识别",))
+        self.both("K52.7 网名是什么，Z86.7 连接哪些脚，K52.8 呢？", "NET_NOT_COVERED",
+                  first, net("IO4"), pin("K52", "8"))
+        self.both("K52.7 连接哪些脚，Z86.7 呢，K52.8 呢？", "NET_NOT_COVERED",
+                  net("TICK"), net("IO4"), pin("K52", "8"))
+        self.both("K52.7 连接哪些脚，Z86.7 呢，K52.8 呢？", "QUERIES_RETURNED",
+                  net("IO4"), net("TICK"), net("GND"))
+
+    def test_ellipsis_needs_cited_rows_and_keeps_partial_results(self):
+        q = "K52.07 接了哪些器件，K52.7 呢？"
+        self.both(q, "NET_NOT_COVERED", net("IO4"), net("TICK"), pin("K52", "7"),
+                  indices=[2, 0], excludes=('网络 "TICK" 有', '"U27"'))
+        self.both(q, "NET_NOT_COVERED", net("IO4"), pin("K52", "7"), net("GND"), excludes=("GND",))
+        self.both("K52.7 连接哪些引脚，K52.9 呢？", "EMPTY_RELATION", net("TICK"), pin("K52", "9"))
+        _pair(self.design, "A15", "wide", "s-wide", "p-wide", "many",
+              [(str(i), "clk", "TICK", [f"v{i}"]) for i in range(12)])
+        self.selected = sample(self.root, self.design, 4)
+        self.both(q, "TRUNCATED", net("IO4"), net("TICK"), pin("K52", "7"),
+                  contains=("清单不完整", "10/16"), excludes=('"U27"', "已列全 16/16"))
+
     def test_all_named_targets_require_their_own_proof(self):
         for question in ("K52.7 接到 U27 和 Z86 吗？", "K52.7 连接到器件 U27 和器件 Z86 吗？",
                          "K52.7 和 U27、Z86 相连吗？", "K52.7 和 Z86 同网吗？", "K52.7 所在的网络接到 Z86 吗？"):

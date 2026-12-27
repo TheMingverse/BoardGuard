@@ -17,7 +17,8 @@ _WORDS = {
              "板上 板子 当前 工程 这个 这块板 这条 该 所在 的 了 有 到 哪一条 哪条 哪一 哪一个 哪个 什么 哪些 哪 "
              "个 对吗 吗 呢 第 号 号的 # 给出 到底 "
              "please show list tell me what which how are the of to does do for"),
-    "join": "以及 并且 同时 还有 另外 和 与 及 并 也 再 and , ， 、 ； ; ？ ? 。",
+    "join": "并且 同时 还有 另外 并 也 再 , ， ； ; ？ ? 。",
+    "parallel": "以及 和 与 及 and 、",
     "count": "多少 几个 几块 数量 总数 数 many count",
     "stats": "统计 概览 stats overview",
     "unbound": "未绑定 未关联 未匹配 对不上 unbound",
@@ -153,14 +154,14 @@ def _extract_pin(words, inherited):
 def _clauses(tokens):
     clause = []
     for token in tokens:
-        if token == "join":
+        if token in ("join", "parallel"):
             if clause:
-                yield clause
+                yield clause, token == "parallel"
                 clause = []
         else:
             clause.append(token)
     if clause:
-        yield clause
+        yield clause, False
 
 
 def _subject_needs(name, kinds):
@@ -249,17 +250,29 @@ def _pin_needs(pins, kinds, target, on_net, role_lookup):
 
 
 def _requirements(question, role_lookup=None):
-    """并列主语共用后面的字段。省略主语的字段沿用上一明确对象。"""
+    """并列主语共用后面的字段。省略谓语的引脚追问沿用最近的关系要求。"""
     pending, previous = [], []
     previous_kinds = set()
     last_pins, bare_pins = [], []
     target_kinds = None
     reverse = False
-    for words in _clauses(_tokens(question)):
+    relations = []
+
+    def pin_clause(pins, kinds, target, on_net, *, additional=False):
+        # 只传递已经识别的关系谓语及目标，不传递来源脚、网名或查询结果。
+        if not additional:
+            relations.clear()
+        needs = list(_pin_needs(pins, kinds, target, on_net, role_lookup))
+        if any(n.kind in ("pinNet", "peer") for n in needs):
+            relations.append((kinds, target, on_net))
+        yield from needs
+
+    for words, parallel in _clauses(_tokens(question)):
         if "unknown" in words:
             yield Need("unknown")
             return
         if "other" in words and "neighbors" in words:
+            relations.clear()
             if len(last_pins) == 1 and set(words) <= {"other", "objects", "neighbors", "link"}:
                 yield Need("other", *last_pins[0])
             else:
@@ -305,7 +318,7 @@ def _requirements(question, role_lookup=None):
                 if "objects" not in (kinds or target_kinds) and (not role_lookup or role_lookup(name) != "part"):
                     yield Need("ambiguous", "", name)
                 else:
-                    yield from _pin_needs(last_pins, {"objects"}, name, False, role_lookup)
+                    yield from pin_clause(last_pins, {"objects"}, name, False, additional=True)
             continue
         target_kinds = kinds if target else None
         if not kinds and number is None and not target:
@@ -327,23 +340,36 @@ def _requirements(question, role_lookup=None):
                 return
             pins = [(ref, number) for ref in targets]
             last_pins = bare_pins + pins
-            yield from _pin_needs(last_pins, kinds, target, on_net, role_lookup)
+            if relations and not kinds and target is None and pad is None:
+                if parallel:
+                    # 后接并列项时先等共同谓语，例如前问关系，随后改问两脚的网名。
+                    bare_pins = last_pins
+                    previous = targets
+                    continue
+                # 新来源必须独立满足每项要求；连续追问仍沿用同一组谓语。
+                for relation in relations:
+                    yield from _pin_needs(last_pins, *relation, role_lookup)
+            else:
+                yield from pin_clause(last_pins, kinds, target, on_net)
             if pad is not None:
                 for pin in pins:
                     yield Need("pad", pin, pad)
-            bare_pins = last_pins if not kinds and not target else []
+            bare_pins = last_pins if not kinds and not target and not relations else []
             previous = targets
             continue
         if last_pins and not names and (target or kinds & (_ENDPOINT_WORDS | {"pads", "net", "ground"})):
-            yield from _pin_needs(last_pins, kinds, target, on_net, role_lookup)
+            yield from pin_clause(last_pins, kinds, target, on_net)
             bare_pins = []
             continue
         if (bare_pins and names and kinds <= {"link", "objects", "neighbors", "ends"}
                 and kinds & {"link", "neighbors", "ends"}):
-            for name in targets:
-                yield from _pin_needs(bare_pins, kinds, name, False, role_lookup)
+            for i, name in enumerate(targets):
+                yield from pin_clause(bare_pins, kinds, name, False, additional=i > 0)
             bare_pins = []
             continue
+        if relations and bare_pins:
+            yield Need("unknown")
+        relations.clear()
         bare_pins = []
         if not targets:
             yield from _general(kinds)
@@ -361,6 +387,10 @@ def _requirements(question, role_lookup=None):
                 yield from _subject_needs(name, kinds)
         previous = targets
         last_pins = []
+    if relations and (bare_pins or pending):
+        # 追问缺少脚号或未完成并列，普通器件卡不能补齐。
+        yield Need("unknown")
+        return
     for name in pending:
         yield Need("lookup", name)
 
