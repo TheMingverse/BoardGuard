@@ -36,6 +36,7 @@ PROMPT = NOTICE + """
 最后只输出 JSON 对象 {"cite":["证据号"]}，数组中按答题顺序填入本次工具结果的 id 字符串。
 只选直接支持原问题的卡，覆盖所有对象、脚号和属性。一张卡可回答多个字段，只引用一次。
 网络清单引用对应的网络卡，整板统计不能代替网络清单。清单截断、未绑定或未找到时仍引用对应卡。
+问某脚的其他连接对象时，按该脚实际网名查端点并引用。问是否接到某器件时核实目标位号，不能用未列出的行否定连接。
 由本地程序核对并生成事实、列表和限制。不要输出字段、数值、解释、代码块或其他文字。
 没有相关证据时只输出 {"insufficient":true}。
 """
@@ -133,12 +134,17 @@ def _call(item):
     args = parse_object(fn["arguments"], 2048, "INVALID_ARGUMENTS")
     require(args.keys() == set(_TOOLS[name][0]), "INVALID_ARGUMENTS")
     for value in args.values():
-        require(type(value) is str and 0 < len(value) <= MAX_TEXT and value.strip() == value
-                and value.isprintable() and not private(value), "INVALID_ARGUMENTS")
-        # 参数只作精确查找，额外拒绝外嵌对象、命令链和明显的脚本片段。
-        require(not re.search(r"[{};]|&&|\|\||__\w+__\s*\(|(?:exec|eval)\s*\(", value),
-                "INVALID_ARGUMENTS")
+        check_label(value)
     return Call(cid, name, args)
+
+
+def check_label(value):
+    """本地名称消歧和模型工具使用相同的参数约束。"""
+    require(type(value) is str and 0 < len(value) <= MAX_TEXT and value.strip() == value
+            and value.isprintable() and not private(value), "INVALID_ARGUMENTS")
+    # 参数只作精确查找，额外拒绝外嵌对象、命令链和明显的脚本片段。
+    require(not re.search(r"[{};]|&&|\|\||__\w+__\s*\(|(?:exec|eval)\s*\(", value),
+            "INVALID_ARGUMENTS")
 
 
 def parse_response(response):

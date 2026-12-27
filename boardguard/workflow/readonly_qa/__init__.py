@@ -15,9 +15,9 @@ from boardguard.adapters.engineering_snapshot import EngineeringSnapshot
 from boardguard.core.errors import BoardGuardError
 
 from ._answer import Answer, Point, answer
-from ._source import snapshot_limits, source_notice
+from ._source import check_objects, check_source, snapshot_limits, source_notice
 from ._facts import Evidence, FactCard, make_card
-from ._protocol import (MAX_CALLS, MAX_ROUNDS, NOTICE, PROMPT, Stop, check_question,
+from ._protocol import (MAX_CALLS, MAX_ROUNDS, NOTICE, PROMPT, Stop, check_label, check_question,
                         parse_response, require, tool_definitions)
 
 __all__ = ["Selection", "QAResult", "FactCard", "Evidence", "Point", "run_readonly_qa", "tool_definitions"]
@@ -97,6 +97,7 @@ class _Task:
         self.rounds = self.calls = self.size = 0
         self.ids, self.requests = set(), set()
         self.cards, self.evidence, self.handles = {}, {}, {}
+        self.roles = {}
         self.messages = [dict(role="system", content=PROMPT), dict(role="user", content=question)]
 
     def _check(self):
@@ -163,6 +164,45 @@ class _Task:
         require(self.size <= 16 * 1024, "RESULT_LIMIT")
         return dict(role="tool", tool_call_id=call.call_id, content=payload)
 
+    def _role_lookup(self, name):
+        """限本轮的本地消歧。只返回名称角色，绝不用查询内容补足模型漏引的证据。"""
+        try:
+            check_label(name)
+        except Stop:
+            return "unknown"
+        if name in self.roles:
+            return self.roles[name]
+        if len(self.roles) >= MAX_CALLS:
+            return "unknown"
+
+        def lookup(request, found, missing):
+            self._check()
+            try:
+                reply = self.context.snapshot.query(request)
+                limits = check_source(reply, self.context.scope, self.context.limits["mode"])
+                check_objects(request["op"], reply, limits)
+                require(reply.get("evidence"), "MISSING_EVIDENCE")
+                state = reply["status"], reply["reason"]
+                if state == ("NOT_FOUND", missing) and reply["data"] is None:
+                    return False
+                key = "ref" if request["op"] == "part" else "name"
+                if state == ("OK", found) and reply["data"][key] == name:
+                    return True
+                return None  # 包括未绑定，不能把无法确认当作不存在
+            except Stop:
+                raise
+            except Exception:
+                raise Stop("TOOL_ERROR") from None
+            finally:
+                self._check()
+
+        part = lookup(dict(op="part", ref=name), "LINKED_COMPONENT", "NO_SUCH_COMPONENT")
+        net = lookup(dict(op="net", name=name), "NAMED_ENDPOINTS", "NO_SUCH_LINKED_NET")
+        role = {(True, False): "part", (False, True): "net", (False, False): "missing"}.get(
+            (part, net), "unknown")
+        self.roles[name] = role
+        return role
+
     def _publish(self, result: Answer):
         # 未命中时采用该次实际返回的 UNKNOWN，不用成功统计的身份替代。
         cited = {p.id for p in result.points}
@@ -180,7 +220,7 @@ class _Task:
             calls, content = self._ask()
             if not calls:
                 self._check()
-                result = answer(self.question, content, self.cards)
+                result = answer(self.question, content, self.cards, self._role_lookup)
                 return self._publish(result)
             batch = self._prepare(calls)
             require(self.rounds < self.limit, "ROUND_LIMIT")
