@@ -53,6 +53,7 @@ def project_state(project, kind):
     path, doc_type, uuid = source(project, kind)
     lines = path.read_bytes().decode("utf-8-sig").splitlines(keepends=True)
     records = {}
+    versions = {}
     active = False
     count = 0
     end = len(lines)
@@ -77,9 +78,16 @@ def project_state(project, kind):
         if meta["type"] == "DOCHEAD":
             continue
         key = (meta["type"], meta["id"])
+        # Check every ticket in the indexed document, even after a newer one won.
+        version = (key, meta["ticket"])
+        if version in versions:
+            # Compare decoded bodies independent of key order, keeping true distinct from 1.
+            first = json.dumps(versions[version], sort_keys=True, allow_nan=False)
+            if json.dumps(value, sort_keys=True, allow_nan=False) != first:
+                raise ValueError(f"Conflicting equal tickets in fixture: {key}")
+            continue
+        versions[version] = value
         previous = records.get(key)
-        if previous and meta["ticket"] == previous[0]["ticket"] and value != previous[1]:
-            raise ValueError(f"Conflicting equal tickets in fixture: {key}")
         if not previous or meta["ticket"] > previous[0]["ticket"]:
             records[key] = (meta, value)
     if count != 1:
