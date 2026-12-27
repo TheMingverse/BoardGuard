@@ -122,7 +122,7 @@ def _catalog(records, docs):
 def read_disk(folder, files):
     result = {}
     for name, (kind, entry) in files.items():
-        if kind == "INDEX":
+        if kind in ("INDEX", "INTRO"):
             continue
         docs = documents(folder / name, name)
         primary = kind, entry["uuid"]

@@ -11,6 +11,15 @@ from boardguard.core.project import inspect_project
 
 from ._checks import decode, require, text
 
+_INTRO = "eprj3-intro.md"
+
+
+def _intro_text(content):
+    try:
+        return "\x00" not in content.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+
 
 def _plain(path):
     info = path.lstat()
@@ -97,6 +106,9 @@ def layout(index):
     for panel in entries("panels"):
         files["panel/" + _name(panel["title"]) + ".epan2"] = ("PANEL", panel)
     require(len({f.casefold() for f in files}) == len(files) == len(ids), "DUPLICATE_FILENAME")
+    # 文件夹工程可带根目录格式说明。按实际条目精确匹配，发现后与设计文件一起冻结。
+    if any(path.name == _INTRO for path in index.parent.iterdir()):
+        files[_INTRO] = ("INTRO", None)
     return meta, files
 
 
@@ -124,6 +136,8 @@ def inventory(root, files, *, copy_to=None):
             after = _plain(path)
             require(os.path.samestat(before, after) and before.st_size == len(content) == after.st_size
                     and before.st_mtime_ns == after.st_mtime_ns, "INPUT_CHANGED", rel)
+            if rel == _INTRO:
+                require(_intro_text(content), "INVALID_INTRO", rel)
             result[rel] = dict(sha256=sha256(content).hexdigest(), size=len(content),
                                mtime_ns=after.st_mtime_ns, inode=after.st_ino, device=after.st_dev)
             if copy_to:

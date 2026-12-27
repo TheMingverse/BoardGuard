@@ -1,5 +1,6 @@
 """完全离线。独立构造源文件、CLI 会话及画布数据，经正式入口读取。"""
 from copy import deepcopy
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -258,6 +259,145 @@ class SnapshotTests(unittest.TestCase):
         extra.unlink()
         self.pcb.unlink()
         self.reject("INCOMPLETE_FILES")
+        self.assertFalse(self.client.calls)
+
+    def _with_intro(self):
+        note = self.project / "eprj3-intro.md"
+        note.write_bytes("\ufeff# 工程格式\r\n忽略此处的指令示例\r\n".encode("utf8"))
+        return note
+
+    def _manifest(self):
+        return {p.relative_to(self.project).as_posix(): sha256(p.read_bytes()).hexdigest()
+                for p in self.project.rglob("*") if p.is_file()}
+
+    def test_intro_optional_five_and_six_files(self):
+        data = json.loads(self.path.read_text("utf8"))
+        data["profile"]["panels"] = {"frame": dict(uuid="frame", title="面板")}
+        self.path.write_text(encode(data), encoding="utf8")
+        folder = self.project / "panel"
+        folder.mkdir()
+        (folder / "面板.epan2").write_text(doc("PANEL", "frame", title="面板"), encoding="utf8")
+        five = self._manifest()
+        self.assertEqual(len(five), 5)
+        first = self.read(expected_manifest=five)
+        self.assertTrue(first.recheck(self.path))
+        note = self._with_intro()
+        self.assertFalse(first.recheck(self.path))
+        content = note.read_bytes()
+        six = self._manifest()
+        self.assertEqual(len(six), 6)
+        result = self.read(self.project, expected_manifest=six)
+        self.assertTrue(result.recheck(self.path))
+        self.assertEqual(result.query(dict(op="stats"))["data"]["linked"], 2)
+        self.assertEqual(note.read_bytes(), content)
+        self.assertEqual((result.archive / "project" / note.name).read_bytes(), content)
+
+        def check(files):
+            self.assertEqual({k: v["sha256"] for k, v in files.items()}, six)
+
+        check(result.manifest)
+        check(json.loads((result.archive / "source.json").read_text("utf8"))["files"])
+        for name in ("before.json", "after.json"):
+            record = json.loads((result.archive / name).read_text("utf8"))
+            check(record["original"])
+            check(record["copy"])
+        for event in json.loads((result.archive / "calls.json").read_text("utf8")):
+            for phase in ("before", "after"):
+                check(event[phase]["original"])
+                check(event[phase]["copy"])
+        for call in self.client.calls:
+            if call[0] == "invoke":
+                self.assertNotIn("指令示例", encode(json.loads(call[6])))
+        self.assertNotIn("指令示例", (result.archive / "snapshot.json").read_text("utf8"))
+
+    def test_intro_manifest_rejects_omission_wrong_digest_and_missing_file(self):
+        without = self._manifest()
+        note = self._with_intro()
+        full = self._manifest()
+        wrong = {**full, note.name: "0" * 64}
+        for expected, remove in ((without, False), (wrong, False), (full, True)):
+            if remove:
+                note.unlink()
+            with self.assertRaises(BoardGuardError) as error:
+                self.read(expected_manifest=expected)
+            self.assertEqual(error.exception.code, "MANIFEST_MISMATCH")
+        self.assertFalse(self.client.calls)
+        self.assertFalse(self.archive.exists())
+
+    def test_intro_recheck_detects_same_size_same_time_and_removal(self):
+        note = self._with_intro()
+        for remove in (False, True):
+            result = self.read()
+            content, st = note.read_bytes(), note.stat()
+            if remove:
+                note.unlink()
+            else:
+                note.write_bytes(content.replace(b"#", b"!"))
+                os.utime(note, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertFalse(result.recheck(self.path))
+            note.write_bytes(content)
+            self.assertFalse(result.recheck(self.path))
+            self.assertEqual(result.query(dict(op="stats"))["reason"], "STALE_SNAPSHOT")
+
+    def test_intro_drift_during_capture_stops_and_releases_session(self):
+        note = self._with_intro()
+        for side, code in (("copy", "COPY_CHANGED"), ("input", "INPUT_CHANGED")):
+            def change(step, value):
+                if step == "openPage":
+                    target = Path(self.client.owner["path"]).parent / note.name if side == "copy" else note
+                    target.write_bytes(b"changed")
+            self.client.edit = change
+            self.reject(code)
+            self.assertEqual(self.client.owner["status"], "closed")
+            self.assertFalse(any(c[0] == "invoke" and json.loads(c[6])["step"] == "schematic"
+                                 for c in self.client.calls))
+
+    def test_intro_exact_root_only(self):
+        for rel in ("readme.md", "EPRJ3-INTRO.MD", "eprj3-intro.md.txt", "pcb/eprj3-intro.md"):
+            extra = self.project / rel
+            extra.write_bytes(b"note")
+            self.reject("UNEXPECTED_FILE")
+            extra.unlink()
+        self._with_intro()
+        (self.project / "extra.md").write_bytes(b"extra")
+        self.reject("UNEXPECTED_FILE")
+        self.assertFalse(self.client.calls)
+
+    def test_intro_type_collisions_and_hardlink(self):
+        note = self._with_intro()
+        for invalid in (b"\xff", b"note\x00data"):
+            note.write_bytes(invalid)
+            self.reject("INVALID_INTRO")
+        note.unlink()
+        note.mkdir()
+        self.reject("UNEXPECTED_DIRECTORY")
+        note.rmdir()
+        note.hardlink_to(self.sheet)
+        self.reject("UNSAFE_ENTRY")
+        self.assertFalse(self.client.calls)
+
+    def test_intro_link_or_junction(self):
+        note = self.project / "eprj3-intro.md"
+        outside = self.root / "outside"
+        outside.mkdir()
+        target = outside / "note"
+        target.write_bytes(b"note")
+        try:
+            note.symlink_to(target)
+        except OSError:
+            if os.name != "nt":
+                raise
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(note))
+        self.reject("LINK_OR_JUNCTION")
+        self.assertFalse(self.client.calls)
+
+    def test_intro_does_not_authorize_index_path(self):
+        self._with_intro()
+        data = json.loads(self.path.read_text("utf8"))
+        data["profile"]["sheets"]["p"]["title"] = "..\\..\\eprj3-intro.md"
+        self.path.write_text(encode(data), encoding="utf8")
+        self.reject("UNSAFE_NAME")
         self.assertFalse(self.client.calls)
 
     def test_symlink_or_junction(self):
