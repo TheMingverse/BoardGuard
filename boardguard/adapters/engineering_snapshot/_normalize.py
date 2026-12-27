@@ -1,4 +1,5 @@
 """以磁盘定义作独立清单，逐条核对原生读数。跨图配对及查询交给 EngineeringGraph。"""
+from . import _embedded
 from ._checks import canonical, decode, digest, indexed, require, text
 
 
@@ -6,7 +7,7 @@ _DETAILS = {"Manufacturer": "manufacturer", "Manufacturer Part": "manufacturerPa
             "Supplier": "supplier", "LCSC Part Name": "partName", "Value": "value", "Symbol": "symbol"}
 
 
-def _netlist(raw):
+def _netlists(raw):
     first, second = raw["schematic"]["netlist"], raw["schematic"]["repeat"]
     require(text(raw["project"]) and text(raw["session"]) and type(first) is type(second) is str,
             "INCOMPLETE_CAPTURE")
@@ -15,7 +16,7 @@ def _netlist(raw):
             "NETLIST_CONTEXT")
     require(type(a["components"]) is dict and a["components"]
             and canonical(a) == canonical(b), "NETLIST_INCONSISTENT")
-    return a["components"]
+    return a["components"], b["components"]
 
 
 def _library(api, meta, project, pcb):
@@ -23,14 +24,15 @@ def _library(api, meta, project, pcb):
     require(text(source) and api["libraryUuid"] == source, "LIBRARY_SOURCE", meta.location)
 
 
-def _component(cat, row, pcb, project, wire, where):
+def _component(cat, row, pcb, project, wire, where, local):
     oid, ref, uid = row["id"], row["ref"], row["uid"]
     line, props = cat.components[oid], cat.props[oid]
     require(row["type"] == "Component" and ref == props.get("Designator")
             and uid == props.get("Unique ID"), "COMPONENT_IDENTITY", line.location)
     device = row["device"]["uuid"] if pcb else row["device"]
     dev = device["uuid"]
-    fp = row["fp"]["uuid"] if row["fp"] is not None else None
+    empty = local and not pcb and uid is None and row["fp"] == {"uuid": ""}
+    fp = row["fp"]["uuid"] if row["fp"] is not None and not empty else None
     require(text(dev) and text(device["name"]), "DEVICE_ID", where)
     if props.get("DeviceName") is not None:
         label = decode(props["DeviceName"])
@@ -38,11 +40,15 @@ def _component(cat, row, pcb, project, wire, where):
     require(props["Device"] == dev or (not uid and props["Device"] == "" and props.get("DeviceName")),
             "DEVICE_CONFLICT", where)
     require(not line.body.get("pinSwap"), "UNSUPPORTED_PIN_SWAP", where)
-    details = dict(deviceName=device["name"])
+    details = {} if local else dict(deviceName=device["name"])
     obj = dict(id=oid, ref=ref, uid=uid, device=dev, footprint=fp, part=None,
                details=details, evidence=[line.location, where])
+    require(dev in cat.devices, "MISSING_DEVICE", where)
     meta = cat.devices[dev]
-    _library(row["device"], meta, project, pcb)
+    if local and not pcb:
+        require(row["device"]["libraryUuid"] == "", "LIBRARY_SOURCE", where)
+    else:
+        _library(row["device"], meta, project, pcb)
     require(meta.body["title"] == device["name"], "DEVICE_NAME", where)
     attrs = meta.body["attributes"]
     if pcb:
@@ -51,6 +57,7 @@ def _component(cat, row, pcb, project, wire, where):
         require(props["Symbol"] == attrs["Symbol"], "SYMBOL_CONFLICT", where)
     obj["evidence"].append(meta.location)
     if fp is not None:
+        require(fp in cat.footprints, "MISSING_FOOTPRINT", where)
         package, _ = cat.footprints[fp]
         _library(row["fp"], package, project, pcb)
         require(text(fp) and attrs["Footprint"] == fp and package.body["title"] == row["fp"]["name"]
@@ -64,20 +71,24 @@ def _component(cat, row, pcb, project, wire, where):
     if not uid:
         return obj
     require(text(uid) and text(ref) and text(attrs["Symbol"]), "INCOMPLETE_IDENTITY", where)
-    part = attrs.get("Supplier Part")
-    require(part is None or text(part), "INVALID_PART", where)
-    obj["part"] = part
     if not pcb:
-        require(row["convert"] is True and props["Convert to PCB"] == "yes", "NOT_ON_BOARD", where)
+        require(row["convert"] is True, "NOT_ON_BOARD", where)
         netprops = wire["props"]
         require(netprops["Convert to PCB"] == "yes", "NETLIST_CONVERSION", where)
         for key, value in (("Unique ID", uid), ("Designator", ref), ("Device", dev),
                            ("Footprint", fp), ("Symbol", attrs["Symbol"])):
             require(netprops[key] == value, "NETLIST_IDENTITY", where)
-        require(props["Symbol"] == attrs["Symbol"]
-                and props.get("Supplier Part") == netprops.get("Supplier Part") == part,
-                "NETLIST_PART", where)
+        require(props["Symbol"] == attrs["Symbol"], "SYMBOL_CONFLICT", where)
+    if local:
+        return obj  # 两侧实例和两次网表的六处观测由关系核心统一判定。
+    part = attrs.get("Supplier Part")
+    require(part is None or text(part), "INVALID_PART", where)
+    obj["part"] = part
+    if not pcb:
         obj["evidence"].append("raw.json#schematic/netlist/components/" + _escape(uid))
+        require(props["Convert to PCB"] == "yes", "NOT_ON_BOARD", where)
+        require(props.get("Supplier Part") == netprops.get("Supplier Part") == part,
+                "NETLIST_PART", where)
     for key in (*_DETAILS, "Supplier Part"):
         value = attrs.get(key)
         if key in props:
@@ -111,7 +122,8 @@ def _pins(cat, obj, row, wire, where):
                 "SYMBOL_PIN", source.location)
         info = wires[number]
         require(info["number"] == info["props"]["Pin Number"] == number
-                and pin["name"] == info["name"] == name, "PIN_IDENTITY", source.location)
+                and pin["name"] == info["name"] == name == info["props"].get("Pin Name", name),
+                "PIN_IDENTITY", source.location)
         pointer = "/components/" + _escape(obj["uid"]) + "/pinInfoMap/" + _escape(number)
         evidence = [source.location, f"{where}/pins/{i}", "raw.json#schematic/netlist" + pointer,
                     "raw.json#schematic/repeat" + pointer]
@@ -162,11 +174,16 @@ def _compare_libraries(disk, components):
 
 
 def normalize(meta, disk, raw, source):
-    wires = _netlist(raw)
+    require(source["meta"] == meta and text(source["capture"])
+            and raw.keys() == {"project", "session", "schematic", "pcb"}
+            and raw["schematic"].keys() == {"netlist", "repeat", "rows"}, "CAPTURE_CONTEXT")
+    wires, repeated = _netlists(raw)
+    local = _embedded.local_profile(disk)
     scope = dict(project=raw["project"], **{key: meta[key] for key in ("page", "schematic", "pcb")},
                  board=meta["boardId"])
     scope["snapshot"] = digest([source, scope, raw])
-    data = dict(scope=scope, valid=True, schematic=[], pcb=[], retired=[],
+    data = dict(scope=scope, valid=True, sourceMode="LOCAL_ONLY" if local else "STRICT",
+                schematic=[], pcb=[], retired=[],
                 evidence=["source.json", "calls.json", "raw.json"])
     for side in ("schematic", "pcb"):
         pcb = side == "pcb"
@@ -174,14 +191,16 @@ def normalize(meta, disk, raw, source):
         cat = disk[side]
         require(indexed(rows).keys() == cat.components.keys(), "COMPONENT_INVENTORY", side)
         uids = [r["uid"] for r in rows if r["uid"]]
-        require(len(set(uids)) == len(uids), "DUPLICATE_UID", side)
+        require(all(map(text, uids)) and len(set(uids)) == len(uids), "DUPLICATE_UID", side)
         require(set(uids) == wires.keys(), "NETLIST_INVENTORY", side)
         for key, loc in cat.retired.items():
             data["retired"].append(dict(id=key, scope=scope, side=side, evidence=[loc]))
         for i, row in enumerate(rows):
             where = f"raw.json#pcb/{i}" if pcb else f"raw.json#schematic/rows/{i}"
             wire = wires.get(row["uid"])
-            obj = _component(cat, row, pcb, raw["project"], wire, where)
+            obj = _component(cat, row, pcb, raw["project"], wire, where, local)
+            if local:
+                _embedded.bind(disk, row, pcb, obj, wire, repeated.get(row["uid"]), where)
             if pcb:
                 expected, children = _pads(cat, obj, row, where)
             else:
@@ -191,5 +210,8 @@ def normalize(meta, disk, raw, source):
             obj.update(scope=scope, expected=expected)
             obj["pads" if pcb else "pins"] = children
             data[side].append(obj)
+    if local:
+        names = {pad["net"] for obj in data["pcb"] for pad in obj["pads"] or [] if pad["net"]}
+        require(names == disk["pcb"].net_names, "NET_INVENTORY")
     _compare_libraries(disk, data["schematic"])
     return data

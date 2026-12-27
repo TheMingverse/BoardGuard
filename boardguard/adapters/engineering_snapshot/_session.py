@@ -68,6 +68,7 @@ class Capture:
         self.cli = resolve_cli()
         self.script_hash = sha256(checked(SCRIPT).read_bytes()).hexdigest()
         self.owner = self.project = self.drift = None
+        self._readbacks = {}
         self.copy_files = protection(index, run, baseline)["copy"]
 
     def _check_files(self, event, phase, cleanup):
@@ -161,7 +162,16 @@ class Capture:
             require(value["data"] == post["doc"]["tabId"], "WRONG_TAB")
         elif name in ("initial", "final"):
             require(value["data"] is None, "UNEXPECTED_PAYLOAD")
+        if name in ("schematic", "pcb"):
+            # 在会话、活动文档和只读脚本均已核对时冻结读数，不能用返回对象自证。
+            self._readbacks[name] = digest(value["data"])
         return value["data"]
+
+    def check_readback(self, raw):
+        require(self.owner is not None and self.project == raw["project"]
+                and self.owner["sessionId"] == raw["session"]
+                and self._readbacks == {k: digest(raw[k]) for k in ("schematic", "pcb")},
+                "CAPTURE_BINDING")
 
     def _close(self):
         # 读取或文件保护失败后只允许复核会话并正常释放。绝不强关或猜测会话。
