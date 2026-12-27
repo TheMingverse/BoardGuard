@@ -2,7 +2,7 @@
 from collections import defaultdict
 from dataclasses import dataclass
 
-from ._checks import canonical, decode, require, text
+from ._checks import canonical, decode, digest, require, text
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,7 @@ def documents(path, name):
         previous = versions.get((key, ticket))
         if previous is not None:
             require(canonical(previous.body) == canonical(body), "VERSION_CONFLICT", loc)
+        require(previous is None, "DUPLICATE_RECORD", loc)
         row = versions[key, ticket] = Record(ticket, body, loc)
         if key not in current or current[key].ticket < ticket:
             current[key] = row
@@ -65,6 +66,7 @@ def attributes(records, objects, identity_keys):
         values[owner][key] = row.body["value"]
     for oid, row in objects.items():
         for key, value in row.body.get("attrs", {}).items():
+            require(text(key), "ATTRIBUTE_NAME", row.location)
             # PCB 可能同时在显示文字和内联 attrs 中保留相同的 Name。
             if key in values[oid]:
                 require(key == "Name" and value == values[oid][key], "DUPLICATE_ATTRIBUTE", row.location)
@@ -100,23 +102,49 @@ class Catalog:
     symbols: dict
     footprints: dict
     nets: dict
+    definitions: dict
+    attr_sites: dict
+    net_names: set
 
 
 def _catalog(records, docs):
     objects = live(records, "COMPONENT")
     require(objects, "NO_COMPONENTS")
-    props = attributes(records, objects, {"Unique ID", "Designator", "Device", "Supplier Part"})
+    props = attributes(records, objects, {
+        "Unique ID", "Designator", "Device", "DeviceName", "Symbol", "Footprint", "FootprintName",
+        "Supplier Part", "Value", "Manufacturer", "Manufacturer Part", "LCSC Part Name",
+        "Supplier", "Description", "Add into BOM", "Convert to PCB",
+    })
+    sites = {oid: {} for oid in objects}
+    for row in live(records, "ATTR").values():
+        oid = row.body["parentId"]
+        if oid in sites:
+            sites[oid][row.body["key"]] = row.location
+    net_names = set()
+    for key, row in live(records, "NET").items():
+        pair = decode(key)
+        require(type(pair) is list and len(pair) == 2 and pair[0] == "NET"
+                and (pair[1] == "" or text(pair[1])) and pair[1] not in net_names,
+                "NET_RECORD", row.location)
+        net_names.add(pair[1])
     retired = {oid: row.location for (kind, oid), row in records.items()
                if kind == "COMPONENT" and row.body is None}
-    devices, symbols, footprints = {}, {}, {}
+    devices, symbols, footprints, definitions = {}, {}, {}, {}
     for (kind, uid), doc in docs.items():
+        if kind not in ("DEVICE", "SYMBOL", "FOOTPRINT"):
+            continue
+        # 跨图比对全部生效记录。行号、记录顺序和历史票号不参与定义内容比较。
+        signature = digest([(t, k, r.body) for (t, k), r in sorted(doc.items()) if r.body is not None])
+        meta = metadata(doc)
+        definitions[kind, uid] = (meta, signature, set(live(doc, "PART")))
         if kind == "DEVICE":
-            devices[uid] = metadata(doc)
+            devices[uid] = meta
         elif kind == "SYMBOL":
             symbols[uid] = _pin_definitions(doc)
         elif kind == "FOOTPRINT":
-            footprints[uid] = metadata(doc), live(doc, "PAD")
-    return Catalog(objects, props, retired, devices, symbols, footprints, _pad_nets(records, objects))
+            footprints[uid] = meta, live(doc, "PAD")
+    return Catalog(objects, props, retired, devices, symbols, footprints, _pad_nets(records, objects),
+                   definitions, sites, net_names - {""})
 
 
 def read_disk(folder, files):

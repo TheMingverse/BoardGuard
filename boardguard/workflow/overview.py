@@ -35,6 +35,7 @@ class ProjectOverview:
     counts: dict
     unbound: list
     evidence: list
+    limitations: dict
 
     def check_current(self, path):
         """核对选择路径和原件文件清单。失效后不能靠切回同名路径恢复。"""
@@ -49,11 +50,42 @@ class ProjectOverview:
         self.check_current(path)
         request = dict(op="part", ref=value) if kind == "part" else dict(op="net", name=value)
         result = self.snapshot.query(request)
+        self._check_limits(result)
         neighbors = None
         if kind == "part" and result["status"] == "OK":
-            neighbors = _required(self.snapshot, dict(op="neighbors", ref=value))["data"]
+            related = _required(self.snapshot, dict(op="neighbors", ref=value))
+            self._check_limits(related)
+            neighbors = related["data"]
         self.check_current(path)
         return result, neighbors
+
+    def _check_limits(self, reply):
+        expected = self.limitations
+        if reply["status"] != "OK":
+            expected = dict(expected, localIdentity="UNKNOWN", externalSource="UNKNOWN")
+        if reply.get("scope") != self.snapshot.scope or reply.get("limitations") != expected:
+            self.snapshot.invalidate()
+            raise BoardGuardError("SOURCE_CHANGED", "查询来源或只读限制发生变化，请重新读取工程。")
+        try:
+            _limits(reply)
+        except BoardGuardError:
+            self.snapshot.invalidate()
+            raise
+
+
+def _limits(reply):
+    limits = reply.get("limitations")
+    captured = reply.get("basis") == "STATIC_EPRJ3_SNAPSHOT"
+    identity = "VERIFIED_LINKS" if captured else "CONSISTENT"
+    if (type(limits) is not dict or limits.get("mode") not in ("LOCAL_ONLY", "STRICT", "DECLARED")
+            or limits.get("localIdentity") != (identity if reply["status"] == "OK" else "UNKNOWN")
+            or limits.get("procurementIdentity") != "UNKNOWN"
+            or reply.get("live") is not False or reply.get("write") is not False
+            or any(limits.get(k) is not False for k in ("write", "purchase", "replace", "bom", "pcbSync", "electrical"))
+            or limits.get("externalSource") != ("MATCHED_DECLARATION" if limits["mode"] == "STRICT"
+                                                and reply["status"] == "OK" else "UNKNOWN")):
+        raise BoardGuardError("SOURCE_LIMITS", "无法核实查询范围或物料限制。")
+    return limits.copy()
 
 
 def _required(snapshot, request):
@@ -72,7 +104,8 @@ def read_overview(path, *, reader=None):
         stats = _required(snapshot, {"op": "stats"})
         objects = _required(snapshot, {"op": "unbound"})
         overview = ProjectOverview(snapshot, captured_at, names, stats["data"],
-                                   objects["data"], stats["evidence"])
+                                   objects["data"], stats["evidence"], _limits(stats))
+        overview._check_limits(objects)
         overview.check_current(path)
         return overview
     except Exception:

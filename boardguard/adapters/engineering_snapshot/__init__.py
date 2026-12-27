@@ -15,7 +15,7 @@ import subprocess
 from boardguard.core.engineering_graph import EngineeringGraph
 from boardguard.core.errors import BoardGuardError
 
-from ._checks import require
+from ._checks import canonical, decode, require
 from ._disk import read_disk
 from ._files import checked, inventory, prepare, project_index, protection
 from ._normalize import normalize
@@ -41,6 +41,7 @@ class EngineeringSnapshot:
         self._baseline = baseline
         self._scope = data["scope"].copy()
         self._valid = True
+        self._captured = False
         self.graph = EngineeringGraph(data)
         stats = self.query({"op": "stats"})
         require(stats["status"] == "OK", stats["reason"], stats["locations"])
@@ -56,7 +57,10 @@ class EngineeringSnapshot:
 
     def query(self, request):
         response = self.graph.query(request, current_scope=self._scope)
-        response["basis"] = "STATIC_EPRJ3_SNAPSHOT"
+        if self._captured:
+            response["basis"] = "STATIC_EPRJ3_SNAPSHOT"
+            if response["status"] == "OK":
+                response["limitations"]["localIdentity"] = "VERIFIED_LINKS"
         response["live"] = False
         return response
 
@@ -88,15 +92,22 @@ def read_engineering_snapshot(path, *, archive_root=None, expected_manifest=None
         disk = read_disk(run / "project", files)
         calls = []
         try:
-            raw = Capture(index, run, baseline, meta, calls).collect()
+            session = Capture(index, run, baseline, meta, calls)
+            raw = session.collect()
         finally:
             _save(run, "calls.json", calls)
             _save(run, "after.json", protection(index, run, baseline))
         _save(run, "raw.json", raw)
+        session.check_readback(raw)
+        # 归档文件可能在采集期间被替换。核对本次实际落盘的输入，不从旧快照恢复。
+        for name, expected in (("source", origin), ("calls", calls), ("raw", raw)):
+            saved = decode(checked(run / (name + ".json")).read_text("utf-8"))
+            require(canonical(saved) == canonical(expected), "CAPTURE_ARCHIVE_CHANGED", name)
         data = normalize(meta, disk, raw, origin)
         capture = EngineeringSnapshot(index, run, baseline, data)
         require(capture.recheck(path), "INPUT_CHANGED")
         _save(run, "snapshot.json", data)
+        capture._captured = True
         return capture
     except BoardGuardError as exc:
         if run is not None:
