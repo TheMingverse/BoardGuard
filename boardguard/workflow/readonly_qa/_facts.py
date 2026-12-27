@@ -191,10 +191,14 @@ def _project(card, data, handles):
             card.truncated = card.truncated or len(end["pads"]) > _MAX_PADS
     elif op == "net":
         ends = data["endpoints"]
-        require(data["name"] == card.query["name"] and data["pinCount"] == len(ends)
+        require(data["name"] == card.query["name"] and type(data["pinCount"]) is int
+                and data["pinCount"] == len(ends) > 0 and type(data["padCount"]) is int
+                and len({(e["ref"], e["number"]) for e in ends}) == len(ends)
                 and all(e["net"] == data["name"] for e in ends)
                 and data["padCount"] == sum(len(e["pads"]) for e in ends), "INVALID_RESULT")
-        card.facts = dict(pinCount=len(ends), padCount=data["padCount"])
+        # 一个器件可有多个同网逻辑脚。必须在裁剪前按位号去重，不能拿展示行数当器件总数。
+        card.facts = dict(pinCount=len(ends), padCount=data["padCount"],
+                          componentCount=len({e["ref"] for e in ends}))
         card.notes = ("逻辑脚数和实体焊盘数分别统计。", "同网不能证明实际走线已经导通。")
         card.take(ends, lambda e: dict(ref=card.label(e["ref"]), number=card.label(e["number"]),
                                       padCount=len(e["pads"])))

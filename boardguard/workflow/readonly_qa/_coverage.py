@@ -1,11 +1,13 @@
 """只判定最终展示的事实能否覆盖问题，不参与模型选工具、工程访问或授权。
 
 有限词表解释简单问题及并列子句。名称精确匹配，未知意图和歧义保留为缺证。
-每张选中卡的可见字段都会由 _describe 展示，未选卡、隐藏行和工具请求本身不作证。
+只展示所选卡中与问题相关的证据，未选卡、隐藏行和工具请求本身不作证。
 """
 
 from dataclasses import dataclass
 import re
+
+from ._protocol import require
 
 
 # 词表只描述用户所求信息，不规定查询顺序。先按最长词切分，再按子句绑定主语。
@@ -13,23 +15,28 @@ _WORDS = {
     "skip": ("请问 麻烦 帮我 请 给我 能否 能不能 能 想知道 看看 看下 查一下 查查 查找 查询 查 "
              "列出 列一下 显示 告诉我 核对 不要修改工程 只 还 分别 各 各自 它 一下 一共 总共 所有 全部 都 名为 叫什么名字 "
              "板上 板子 当前 工程 这个 这块板 的 了 有 到 哪一条 哪一个 哪个 什么 哪些 哪里 哪儿 哪 "
-             "个 对吗 吗 呢 第 号 号的 # "
+             "个 对吗 吗 呢 第 号 号的 # 给出 到底 "
              "please show list tell me what which how are the of to does do for"),
     "join": "以及 并且 同时 还有 另外 和 与 及 并 也 再 and , ， 、 ； ; ？ ? 。",
-    "count": "多少 几个 数量 总数 数 many count",
+    "count": "多少 几个 几块 数量 总数 数 many count",
     "stats": "统计 概览 stats overview",
     "unbound": "未绑定 未关联 未匹配 对不上 unbound",
     "objects": "器件 元件 元器件 芯片 对象 项 位号 components component parts part",
     "reverse": "反查 reverse",
     "predicate": "是 是否 是不是 is",
-    "link": "在 on 上 属于 接到地 接地 连接到 连接 相连 接入 连着 接着 连 接 connected connects connect",
+    "link": "在 on 上 属于 对应 连接到 连接 相连 接入 连着 接着 连 接 connected connects connect",
+    "ground": "接到地线 接地线 接到地 接地 地线 地网 接了地 连地 连到地 grounded",
+    "mapping": "对应原理图 对应的原理图 在原理图 在原理图中 在原理图里 原理图中对应",
+    "inventory": ("清单 这份清单 这份列表 列表 名单 明细 齐全 完整 全不全 完不完整 齐不齐 是否全 列全 列齐 列完 "
+                  "全了吗 这些是全部 已经列全 说明是否 有没有遗漏 有无遗漏 有遗漏 有没有漏项 有没有截断 "
+                  "被截断 截断 complete"),
     "neighbors": "相邻 邻居 共网 共用 共享 和谁 谁 neighbors neighbours",
     "other": "另一端 对端",
     "net": "网络 网名 网络名 网络名称 网 nets net",
     "ends": "端点 endpoints",
-    "pins": "引脚 管脚 脚号 脚 pins pin",
+    "pins": "逻辑引脚 逻辑脚 引脚 管脚 脚号 脚 pins pin",
     "pinTable": "两脚 两个引脚 各脚 每个引脚",
-    "pads": "焊盘 焊点 pads pad",
+    "pads": "实体焊盘 物理焊盘 实际焊盘 实际的焊盘 实体焊点 物理焊点 焊盘 焊点 pads pad",
     "part": "采购料号 供应商料号 料号 物料号 采购编号 sku",
     "manufacturerPart": "制造商型号 厂家型号 型号 mpn model",
     "footprintName": "封装名称 封装名 封装 footprint package",
@@ -159,12 +166,18 @@ def _subject_needs(name, kinds):
     attrs = kinds & _ATTRIBUTES
     for key in sorted(attrs):
         yield Need("attribute", name, key)
-    if "neighbors" in kinds:
+    if "mapping" in kinds:
+        yield Need("mapping" if kinds - attrs <= {"mapping", "link", "objects"} else "unknown", name)
+    elif "ground" in kinds:
+        yield Need("unknown")
+    elif "neighbors" in kinds:
         yield Need("neighbors", name)
     elif "pinTable" in kinds:
         yield Need("connections", name)
-    elif "ends" in kinds or "net" in kinds:
+    elif kinds & {"ends", "net"} or {"link", "objects", "pins"} <= kinds:
         yield Need("net", name)
+    elif "inventory" in kinds:
+        yield Need("pinList" if "pins" in kinds else "net", name)
     elif "link" in kinds:
         yield Need("linked", name)
     elif "pads" in kinds:
@@ -194,6 +207,7 @@ def _general(kinds):
 def _requirements(question):
     """并列主语共用后面的字段。省略主语的字段沿用上一明确对象。"""
     pending, previous = [], []
+    previous_kinds = set()
     last_pin = None
     reverse = False
     for words in _clauses(_tokens(question)):
@@ -215,6 +229,10 @@ def _requirements(question):
         number = _extract_pin(words, bool(previous))
         names = [w[1:] for w in words if w.startswith("@")]
         kinds = {w for w in words if not w.startswith("@") and w != "predicate"}
+        if not names and not pending and kinds == {"inventory"}:
+            # “引脚列表完整吗”沿用前句清单的类型，不能误查同名网络。
+            kinds = kinds | (previous_kinds & {"pins", "link", "net", "neighbors", "objects", "ends"})
+        previous_kinds = kinds
         if not kinds and number is None:
             pending.extend(names)
             continue
@@ -223,6 +241,8 @@ def _requirements(question):
             # “某脚接 N 吗”中的 N 是待验证的猜想。不能忽略独立子句中的网名。
             boundary = next((i for i, w in enumerate(words) if w in ("predicate", "link")), None)
             if boundary is not None and any(w.startswith("@") for w in words[:boundary]):
+                if names[1] == "GND":
+                    kinds.add("ground")
                 names = names[:1]
         # 并列脚号可省去前面的“脚”，例如“U5 的 1、2 脚”。
         if number is not None and not names and len(pending) > 1 and all(n.isdecimal() for n in pending[1:]):
@@ -235,12 +255,12 @@ def _requirements(question):
             if kind in kinds:
                 yield Need(kind)
         if number is not None:
-            if not targets or kinds - {"pins", "link", "net", "count", "pads", "reverse", "objects"}:
+            if not targets or kinds - {"pins", "link", "net", "count", "pads", "reverse", "objects", "ground"}:
                 yield Need("unknown")
                 return
             last_pin = (targets[0], number) if len(targets) == 1 else None
             for ref in targets:
-                yield Need("pin", ref, number)
+                yield Need("ground" if "ground" in kinds else "pin", ref, number)
                 if "objects" in kinds and "link" in kinds:
                     yield Need("pinNet", ref, number)
                 if pad is not None:
@@ -293,27 +313,36 @@ class _Visible:
         self.handles = {}
         self.parts, self.endpoints, self.nets, self.peers = {}, {}, {}, {}
         self.connections, self.refs = set(), set()
+        counts = {}
+
+        def endpoint(ref, row, net):
+            key = ref, row["number"]
+            if None in key:
+                return  # 被隐藏的名称不能合并为同一对象
+            require(self.endpoints.setdefault(key, net) == net
+                    and counts.setdefault(key, row["padCount"]) == row["padCount"], "CONTRADICTION")
+
         for card in cards:
             q, f = card.query, card.facts
             ref = q.get("ref", f.get("ref"))
             if ref:
                 self.refs.add(ref)
             if card.tool == "part" or card.reason == "PCB_COMPONENT":
-                self.parts[ref] = f
+                require(self.parts.setdefault(ref, f) == f, "CONTRADICTION")
             elif card.tool == "pin" or card.reason == "PCB_PAD":
-                self.endpoints[ref, f["number"]] = f["net"]
+                endpoint(ref, f, f["net"])
                 if card.tool == "pin":
                     self.handles[ref, f["number"]] = card.handles
             elif card.tool == "connections":
                 self.connections.add(ref)
                 for row in card.rows:
-                    self.endpoints[ref, row["number"]] = row["net"]
+                    endpoint(ref, row, row["net"])
             elif card.tool == "net":
                 name = q["name"]
                 self.nets[name] = card
                 for row in card.rows:
                     self.refs.add(row["ref"])
-                    self.endpoints[row["ref"], row["number"]] = name
+                    endpoint(row["ref"], row, name)
             elif card.tool == "neighbors":
                 self.peers[ref] = {r["ref"] for r in card.rows}
                 self.refs.update(self.peers[ref])
@@ -347,13 +376,15 @@ class _Visible:
             return None
         if name and name not in self.refs:
             return "TARGET_NOT_COVERED"
-        if kind == "part":
+        if kind in ("part", "mapping"):
             return None if name in self.parts else "TARGET_NOT_COVERED"
         if kind == "attribute":
             if name in self.parts and _has_attribute(self.parts[name], detail):
                 return None
             return "ATTRIBUTE_NOT_COVERED"
-        if kind == "pin":
+        if kind == "ground" and self.endpoints.get((name, detail)) == "":
+            return "EMPTY_NET"
+        if kind in ("pin", "ground"):
             return None if self.endpoints.get((name, detail)) is not None else "PIN_NOT_COVERED"
         if kind == "pinNet":
             return None if self.endpoints.get((name, detail)) in self.nets else "NET_NOT_COVERED"
@@ -378,15 +409,56 @@ class _Visible:
         return "QUESTION_UNCLEAR"
 
 
-def coverage_gap(question, selected):
-    if _NONSTATIC.search(question):
-        return "NOT_PROVABLE_FROM_SNAPSHOT"
-    visible = _Visible(selected)
-    needs = list(_requirements(question))
-    if not needs:
-        return "QUESTION_UNCLEAR"
+def _related(card, needs, visible):
+    """只展示能支撑具体子问的卡。未命中也须匹配所问对象，不能因模型引用就展示。"""
+    if card.status != "OK":
+        q = card.query
+        for need in needs:
+            if need.kind == "overview":
+                return True
+            if card.tool == "net":
+                if need.kind in ("net", "linked", "lookup") and need.subject == q["name"]:
+                    return True
+            elif (need.subject == q["ref"] and need.kind != "net"
+                  and ("number" not in q or need.detail == q["number"])):
+                return True
+        return False
+
+    single = _Visible([card])
     for need in needs:
-        gap = visible.gap(need)
+        if single.gap(need) in (None, "EMPTY_NET"):
+            return True
+        if need.kind == "attribute" and need.subject in single.parts:
+            # 同一器件的型号或料号可能不可见，可展示查询结果，但仍缺证。
+            return True
+        if need.kind == "list" and single.endpoints:
+            return True
+        if need.kind == "other":
+            net = visible.endpoints.get((need.subject, need.detail))
+            peers = visible.nets.get(net)
+            if peers and (card is peers or any(r["ref"] in single.peers for r in peers.rows)):
+                return True
+        if need.kind == "pad" and card.reason == "PCB_PAD":
+            if card.query["handle"] in visible.handles.get(need.subject, ()):
+                return True
+    return False
+
+
+def assess(question, selected):
+    """聚合证明只使用选中且相关的卡。缺证卡不进入正向事实索引。"""
+    needs = list(_requirements(question))
+    visible = _Visible([c for c in selected if c.status == "OK"])
+    related = [c for c in selected if _related(c, needs, visible)]
+    if _NONSTATIC.search(question):
+        return "NOT_PROVABLE_FROM_SNAPSHOT", [], needs
+    if not needs:
+        return "QUESTION_UNCLEAR", [], needs
+    if any(c.status != "OK" for c in related):
+        return "UNRESOLVED_OBJECT", related, needs
+    proof = _Visible(related)
+    for need in needs:
+        gap = proof.gap(need)
         if gap:
-            return gap
-    return None
+            # 保留“查错脚”和“完全没查到器件”等具体拒绝原因。
+            return visible.gap(need) or gap, related, needs
+    return None, related, needs

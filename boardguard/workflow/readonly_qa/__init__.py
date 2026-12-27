@@ -32,7 +32,7 @@ class Selection:
 
 @dataclass(frozen=True)
 class QAResult:
-    """text 是本地查询摘要。points 为模型选择的引用和解释。evidence 留在本机。"""
+    """text 为本地事实。points 含模型引用及本地提示或已核实的旧格式说明。evidence 留在本机。"""
 
     status: str
     reason: str
