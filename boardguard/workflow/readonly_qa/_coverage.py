@@ -12,9 +12,9 @@ from ._protocol import require
 
 # 词表只描述用户所求信息，不规定查询顺序。先按最长词切分，再按子句绑定主语。
 _WORDS = {
-    "skip": ("请问 麻烦 帮我 请 给我 能否 能不能 能 想知道 看看 看下 查一下 查查 查找 查询 查 "
+    "skip": ("请问 麻烦 帮我 请 给我 能否 能不能 能 想知道 看看 看下 查一下 查查 查找 查询 查 列举 "
              "列出 列一下 显示 告诉我 核对 不要修改工程 只 还 分别 各 各自 它 一下 一共 总共 所有 全部 都 名为 叫什么名字 "
-             "板上 板子 当前 工程 这个 这块板 的 了 有 到 哪一条 哪一个 哪个 什么 哪些 哪里 哪儿 哪 "
+             "板上 板子 当前 工程 这个 这块板 这条 该 所在 的 了 有 到 哪一条 哪条 哪一 哪一个 哪个 什么 哪些 哪 "
              "个 对吗 吗 呢 第 号 号的 # 给出 到底 "
              "please show list tell me what which how are the of to does do for"),
     "join": "以及 并且 同时 还有 另外 和 与 及 并 也 再 and , ， 、 ； ; ？ ? 。",
@@ -24,7 +24,9 @@ _WORDS = {
     "objects": "器件 元件 元器件 芯片 对象 项 位号 components component parts part",
     "reverse": "反查 reverse",
     "predicate": "是 是否 是不是 is",
-    "link": "在 on 上 属于 对应 连接到 连接 相连 接入 连着 接着 连 接 connected connects connect",
+    "where": "哪里 哪儿",
+    "on": "在 on 上 属于",
+    "link": "对应 连接到 连接 相连 接入 接至 连至 连着 接着 连 接 connected connects connect",
     "ground": "接到地线 接地线 接到地 接地 地线 地网 接了地 连地 连到地 grounded",
     "mapping": "对应原理图 对应的原理图 在原理图 在原理图中 在原理图里 原理图中对应",
     "inventory": ("清单 这份清单 这份列表 列表 名单 明细 齐全 完整 全不全 完不完整 齐不齐 是否全 列全 列齐 列完 "
@@ -33,7 +35,7 @@ _WORDS = {
     "neighbors": "相邻 邻居 共网 共用 共享 和谁 谁 neighbors neighbours",
     "other": "另一端 对端",
     "net": "网络 网名 网络名 网络名称 网 nets net",
-    "ends": "端点 endpoints",
+    "ends": "端点 同网 其他 其它 其余 endpoints",
     "pins": "逻辑引脚 逻辑脚 引脚 管脚 脚号 脚 pins pin",
     "pinTable": "两脚 两个引脚 各脚 每个引脚",
     "pads": "实体焊盘 物理焊盘 实际焊盘 实际的焊盘 实体焊点 物理焊点 焊盘 焊点 pads pad",
@@ -204,19 +206,62 @@ def _general(kinds):
         yield Need("unknown")
 
 
-def _requirements(question):
+_ENDPOINT_WORDS = {"pins", "objects", "ends", "neighbors", "inventory", "other"}
+
+
+def _pin_needs(pins, kinds, target, on_net, role_lookup):
+    """先定所求关系，再按每个精确的（位号，脚号）要求证据。"""
+    if kinds - (_ENDPOINT_WORDS | {"link", "net", "count", "pads", "reverse", "ground"}):
+        yield Need("unknown")
+        return
+    for pin in pins:
+        yield Need("ground" if "ground" in kinds else "pin", *pin)
+    if target is None:
+        if kinds <= {"link", "count"} and kinds:
+            yield Need("unknown")
+        elif kinds & _ENDPOINT_WORDS:
+            for pin in pins:
+                yield Need("pinNet", *pin)
+        return
+
+    # 位号和网名共享字符串空间。显式角色优先，裸名只用本地快照消歧。
+    if kinds & {"pads", "ground", "count", "reverse"} or ("net" in kinds and kinds & _ENDPOINT_WORDS):
+        yield Need("unknown")
+        return
+    if "objects" in kinds or "pins" in kinds:
+        role = "part"
+    elif "net" in kinds or (target == "GND" and role_lookup is None):
+        role = "net"
+    else:
+        role = role_lookup(target) if role_lookup else "unknown"
+        # 保留明确的网名猜想，包括“在 ... 上”和含独立 net 词段的工程命名。
+        # 仅在确认两类都不存在时使用，不覆盖真实器件、同名或未绑定。
+        if role == "missing" and (on_net or target == "GND" or
+                                  re.search(r"(?:^|_)net[0-9]*(?:_|$)", target, re.I)):
+            role = "net"
+    for pin in pins:
+        if role == "part" and target != pin[0]:
+            yield Need("peer", pin, target)
+        elif role == "net" and not kinds & _ENDPOINT_WORDS:
+            yield Need("ground" if target == "GND" else "namedPin", *pin)
+        else:
+            yield Need("ambiguous", pin, target)
+
+
+def _requirements(question, role_lookup=None):
     """并列主语共用后面的字段。省略主语的字段沿用上一明确对象。"""
     pending, previous = [], []
     previous_kinds = set()
-    last_pin = None
+    last_pins, bare_pins = [], []
+    target_kinds = None
     reverse = False
     for words in _clauses(_tokens(question)):
         if "unknown" in words:
             yield Need("unknown")
             return
-        if "other" in words:
-            if last_pin and set(words) <= {"other", "objects", "neighbors", "link"}:
-                yield Need("other", *last_pin)
+        if "other" in words and "neighbors" in words:
+            if len(last_pins) == 1 and set(words) <= {"other", "objects", "neighbors", "link"}:
+                yield Need("other", *last_pins[0])
             else:
                 yield Need("unknown")
             continue
@@ -227,34 +272,49 @@ def _requirements(question):
             pad = words[-2][1:]
             del words[-2:]
         number = _extract_pin(words, bool(previous))
+        on_net = words.count("on") >= 2
+        words = ["link" if w == "on" else w for w in words if w != "where" or number is not None]
+        words = ["net" if w == "where" else w for w in words]
+        # 连接谓语之后的名称是待核实的对象。不能抹去第二个名称或借用来源脚号。
+        target = None
+        boundary = next((i for i, w in enumerate(words) if w in ("predicate", "link")), None)
+        if boundary is not None and (number is not None or last_pins):
+            before, after = words[:boundary], words[boundary:]
+            candidates = [w for w in after if w.startswith("@")]
+            has_source = number is not None and any(w.startswith("@") for w in before)
+            if candidates and (has_source or (not before and (last_pins or pending))):
+                if len(candidates) != 1 or any(w.startswith("#") for w in after):
+                    yield Need("unknown")
+                    return
+                target = candidates[0][1:]
+                # “某脚所在的网络接到 X”中的网络修饰来源，“接到网络 X”才指定目标角色。
+                if "link" in after:
+                    before = [w for w in before if w != "net"]
+                words = before + [w for w in after if not w.startswith("@")]
+        if number is not None and len(words) > 1 and words[0] == "objects" and words[1].startswith("@"):
+            words.pop(0)
         names = [w[1:] for w in words if w.startswith("@")]
         kinds = {w for w in words if not w.startswith("@") and w != "predicate"}
         if not names and not pending and kinds == {"inventory"}:
             # “引脚列表完整吗”沿用前句清单的类型，不能误查同名网络。
             kinds = kinds | (previous_kinds & {"pins", "link", "net", "neighbors", "objects", "ends"})
         previous_kinds = kinds
-        if not kinds and number is None:
+        if target_kinds is not None and number is None and names and kinds <= {"objects"}:
+            # 省略谓语的并列目标只接受可逐一核实的器件，不把多个猜测当作一个网名。
+            for name in names:
+                if "objects" not in (kinds or target_kinds) and (not role_lookup or role_lookup(name) != "part"):
+                    yield Need("ambiguous", "", name)
+                else:
+                    yield from _pin_needs(last_pins, {"objects"}, name, False, role_lookup)
+            continue
+        target_kinds = kinds if target else None
+        if not kinds and number is None and not target:
             pending.extend(names)
             continue
 
-        if number is not None and len(names) == 2 and kinds <= {"link", "net"} and "net" in kinds:
-            # “某脚接 N 吗”中的 N 是待验证的猜想。不能忽略独立子句中的网名。
-            boundary = next((i for i, w in enumerate(words) if w in ("predicate", "link")), None)
-            if boundary is not None and any(w.startswith("@") for w in words[:boundary]):
-                if names[1] == "GND":
-                    kinds.add("ground")
-                names = names[:1]
-        if (number is not None and len(names) == 2 and "predicate" in words
-                and "link" not in kinds and "net" not in kinds):
-            # “某脚是 CLK 吗”是网名比较。没有连接对象词时，保留
-            # 单脚网名查询的既有语义，实际网名仍由引脚卡返回。
-            if names[1] == "GND":
-                kinds.add("ground")
-            names = names[:1]
-        # 并列脚号可省去前面的“脚”，例如“U5 的 1、2 脚”。
+        # “U5 的 1、2 脚”和“U5 第一脚、第二脚”共用后面的关系要求。
         if number is not None and not names and len(pending) > 1 and all(n.isdecimal() for n in pending[1:]):
-            for n in pending[1:]:
-                yield Need("pin", pending[0], n)
+            bare_pins.extend((pending[0], n) for n in pending[1:])
             pending = pending[:1]
         targets = pending + names or previous
         pending = []
@@ -262,42 +322,29 @@ def _requirements(question):
             if kind in kinds:
                 yield Need(kind)
         if number is not None:
-            if not targets or kinds - {"pins", "link", "net", "count", "pads", "reverse", "objects", "ground"}:
+            if not targets or len(names) > 1:
                 yield Need("unknown")
                 return
-            # “某脚接到 R78 吗”中的第二个名称不能在没有端点证据时
-            # 默认为网名。只有明确写出“网络/网名”时才按网名比较，
-            # 其他显式目标都保留为需要核实的连接对象。
-            explicit_target = None
-            if (len(names) == 2 and len(targets) == 2
-                    and ("link" in kinds or names[1] == "GND")
-                    and "net" not in kinds):
-                source, candidate = targets
-                names = [source]
-                targets = [source]
-                explicit_target = (source, candidate)
-                if candidate == "GND":
-                    kinds.add("ground")
-            last_pin = (targets[0], number) if len(targets) == 1 else None
-            for ref in targets:
-                yield Need("ground" if "ground" in kinds else "pin", ref, number)
-                if "objects" in kinds and "link" in kinds:
-                    yield Need("pinNet", ref, number)
-            if explicit_target and "ground" not in kinds:
-                yield Need("explicitPart" if "objects" in kinds else "explicitTarget",
-                           explicit_target, number)
-            elif (not explicit_target and "link" in kinds and "pins" in kinds
-                  and "net" not in kinds and "objects" not in kinds):
-                # “哪些引脚/管脚”同样要求该脚所在网络的端点清单。
-                # 单脚卡只能证明网名和焊盘数量，不能证明对端。
-                yield Need("pinNet", targets[0], number)
+            pins = [(ref, number) for ref in targets]
+            last_pins = bare_pins + pins
+            yield from _pin_needs(last_pins, kinds, target, on_net, role_lookup)
             if pad is not None:
-                yield Need("pad", (ref, number), pad)
+                for pin in pins:
+                    yield Need("pad", pin, pad)
+            bare_pins = last_pins if not kinds and not target else []
             previous = targets
             continue
-        if not names and last_pin and kinds & {"pads", "net"} and kinds <= {"pads", "net", "count"}:
-            yield Need("pin", *last_pin)
+        if last_pins and not names and (target or kinds & (_ENDPOINT_WORDS | {"pads", "net", "ground"})):
+            yield from _pin_needs(last_pins, kinds, target, on_net, role_lookup)
+            bare_pins = []
             continue
+        if (bare_pins and names and kinds <= {"link", "objects", "neighbors", "ends"}
+                and kinds & {"link", "neighbors", "ends"}):
+            for name in targets:
+                yield from _pin_needs(bare_pins, kinds, name, False, role_lookup)
+            bare_pins = []
+            continue
+        bare_pins = []
         if not targets:
             yield from _general(kinds)
             continue
@@ -308,9 +355,12 @@ def _requirements(question):
             yield Need("shared", previous[0], targets[0])
         else:
             for name in targets:
+                if ("net" not in kinds and role_lookup and (kinds & {"pins", "link", "ends"})
+                        and not kinds & _ATTRIBUTES and role_lookup(name) == "unknown"):
+                    yield Need("ambiguous", "", name)
                 yield from _subject_needs(name, kinds)
         previous = targets
-        last_pin = None
+        last_pins = []
     for name in pending:
         yield Need("lookup", name)
 
@@ -335,8 +385,7 @@ def _has_attribute(fields, name):
 class _Visible:
     """仅索引会随引用展示的卡。一个引脚、完整网络和相邻清单具有不同的证明范围。"""
 
-    def __init__(self, cards, role_lookup=None):
-        self.role_lookup = role_lookup
+    def __init__(self, cards):
         self.tools = {c.tool for c in cards}
         self.returned_handles = {c.query["handle"] for c in cards if c.reason == "PCB_PAD"}
         self.handles = {}
@@ -395,6 +444,27 @@ class _Visible:
             if name in self.nets or (name in self.peers and re.fullmatch(r"[A-Za-z]+\d+[A-Za-z]?", name)):
                 return None
             return "NET_NOT_COVERED" if self.nets else "CONNECTIONS_NOT_COVERED"
+        if kind == "ambiguous":
+            return "TARGET_ROLE_AMBIGUOUS"
+        if kind in ("pinNet", "peer"):
+            pin = name if kind == "peer" else (name, detail)
+            net = self.endpoints.get(pin)
+            if net == "":
+                return "EMPTY_RELATION"
+            card = self.nets.get(net)
+            if not card:
+                return "NET_NOT_COVERED"
+            # 被裁剪的同网卡只允许交给 PARTIAL 分支，不据缺行推断关系。
+            if card.truncated:
+                return None
+            ends = {(row["ref"], row["number"]) for row in card.rows}
+            require(len(ends) == card.total == card.shown == card.facts["pinCount"]
+                    and all(ref and number for ref, number in ends) and pin in ends, "CONTRADICTION")
+            require(all(key in ends for key, value in self.endpoints.items() if value == net), "CONTRADICTION")
+            if (kind == "peer" and not any(ref == detail for ref, _ in ends)
+                    and detail not in self.parts and detail not in self.connections):
+                return "PEER_NOT_COVERED"
+            return None
         if kind == "pad":
             handles = self.handles.get(name, ())
             index = int(detail) - 1 if detail.isdecimal() else -1
@@ -403,7 +473,7 @@ class _Visible:
             return "PIN_NOT_COVERED"
         if kind in ("pinList", "pinCount") and name in self.nets:
             return None
-        if kind not in ("explicitTarget", "explicitPart") and name and name not in self.refs:
+        if name and name not in self.refs:
             return "TARGET_NOT_COVERED"
         if kind in ("part", "mapping"):
             return None if name in self.parts else "TARGET_NOT_COVERED"
@@ -411,40 +481,10 @@ class _Visible:
             if name in self.parts and _has_attribute(self.parts[name], detail):
                 return None
             return "ATTRIBUTE_NOT_COVERED"
-        if kind == "ground" and self.endpoints.get((name, detail)) == "":
-            return "EMPTY_NET"
-        if kind in ("pin", "ground"):
+        if kind in ("ground", "namedPin") and self.endpoints.get((name, detail)) == "":
+            return "EMPTY_NET" if kind == "ground" else "EMPTY_RELATION"
+        if kind in ("pin", "ground", "namedPin"):
             return None if self.endpoints.get((name, detail)) is not None else "PIN_NOT_COVERED"
-        if kind == "pinNet":
-            net = self.endpoints.get((name, detail))
-            card = self.nets.get(net)
-            if card is None or card.truncated:
-                return "NET_NOT_COVERED"
-            if not any(row["ref"] == name and row["number"] == detail for row in card.rows):
-                return "NET_NOT_COVERED"
-            return None
-        if kind in ("explicitTarget", "explicitPart"):
-            source, target = name
-            if kind == "explicitTarget" and self.role_lookup is not None:
-                role = self.role_lookup(target)
-                if role == (False, True):
-                    # 已知是网络名时，脚卡的实际网名足以回答网络比较。
-                    return None
-                if role == (False, False):
-                    # 未在快照中识别为器件或网络时，不把名称强行当作
-                    # 对端器件。此类比较仍只发布引脚的实际网名。
-                    return None
-                if role != (True, False):
-                    return "TARGET_ROLE_AMBIGUOUS"
-            net = self.endpoints.get((source, detail))
-            card = self.nets.get(net)
-            if card is None or card.truncated:
-                return "NET_NOT_COVERED"
-            if not any(row["ref"] == source and row["number"] == detail for row in card.rows):
-                return "NET_NOT_COVERED"
-            if target == source:
-                return "TARGET_NOT_CONNECTED"
-            return None if any(row["ref"] == target for row in card.rows) else "TARGET_NOT_CONNECTED"
         if kind == "pinCount" and name in self.parts:
             return None
         if kind in ("connections", "pinList", "pinCount"):
@@ -476,20 +516,23 @@ def _related(card, needs, visible):
             if card.tool == "net":
                 if need.kind in ("net", "linked", "lookup") and need.subject == q["name"]:
                     return True
-                if need.kind in ("pinNet", "explicitTarget", "explicitPart"):
-                    endpoint = need.subject if need.kind == "pinNet" else need.subject[0]
-                    number = need.detail
-                    if any(row["ref"] == endpoint and row["number"] == number for row in card.rows):
-                        return True
+            elif need.kind in ("peer", "ambiguous") and need.detail == q["ref"]:
+                return True
             elif (need.subject == q["ref"] and need.kind != "net"
                   and ("number" not in q or need.detail == q["number"])):
                 return True
         return False
 
-    single = _Visible([card], visible.role_lookup)
+    single = _Visible([card])
     for need in needs:
         if single.gap(need) in (None, "EMPTY_NET"):
             return True
+        if need.kind in ("pinNet", "peer"):
+            pin = need.subject if need.kind == "peer" else (need.subject, need.detail)
+            if card is visible.nets.get(visible.endpoints.get(pin)):
+                return True  # 当前脚可能在被裁剪的行中，须保留截断提示
+            if need.kind == "peer" and (need.detail in single.parts or need.detail in single.connections):
+                return True
         if need.kind == "attribute" and need.subject in single.parts:
             # 同一器件的型号或料号可能不可见，可展示查询结果，但仍缺证。
             return True
@@ -508,16 +551,16 @@ def _related(card, needs, visible):
 
 def assess(question, selected, role_lookup=None):
     """聚合证明只使用选中且相关的卡。缺证卡不进入正向事实索引。"""
-    needs = list(_requirements(question))
-    visible = _Visible([c for c in selected if c.status == "OK"], role_lookup)
-    related = [c for c in selected if _related(c, needs, visible)]
+    visible = _Visible([c for c in selected if c.status == "OK"])
     if _NONSTATIC.search(question):
-        return "NOT_PROVABLE_FROM_SNAPSHOT", [], needs
+        return "NOT_PROVABLE_FROM_SNAPSHOT", [], []
+    needs = list(dict.fromkeys(_requirements(question, role_lookup)))
+    related = [c for c in selected if _related(c, needs, visible)]
     if not needs:
         return "QUESTION_UNCLEAR", [], needs
     if any(c.status != "OK" for c in related):
         return "UNRESOLVED_OBJECT", related, needs
-    proof = _Visible(related, role_lookup)
+    proof = _Visible(related)
     for need in needs:
         gap = proof.gap(need)
         if gap:

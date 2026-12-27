@@ -88,6 +88,9 @@ def _describe(card, needs, *, focus):
                   "value": "标注值", "footprintName": "封装"}
         if card.limitations["mode"] == "LOCAL_ONLY":
             del labels["part"]
+        if (any(n.kind == "peer" and n.detail == f["ref"] for n in needs)
+                and not any(n.subject == f["ref"] and n.kind in ("part", "lookup", "attribute") for n in needs)):
+            labels = {}  # 仅证明目标器件身份，不附带型号、料号等无关属性。
         if focus:
             wanted = {n.detail for n in needs if n.kind == "attribute" and n.subject == f["ref"]}
             if wanted & {"resistance", "capacitance", "inductance"}:
@@ -144,14 +147,35 @@ _MISSING = {
     "EMPTY_NET": "网名为空，无法根据设计网名判断是否接地。",
     "ATTRIBUTE_NOT_COVERED": "没有查到该器件所需的属性，或标注无法证明所问参数。",
     "PIN_NOT_COVERED": "缺少指定器件和脚号对应的引脚或焊盘证据。",
-    "NET_NOT_COVERED": "缺少所问网络的端点清单。",
+    "NET_NOT_COVERED": "缺少所问网络的端点清单。仅凭本脚网名或焊盘数无法确认其他连接对象。",
+    "EMPTY_RELATION": "网名为空，无法据此确认其他连接对象或比较网络。",
+    "TARGET_ROLE_AMBIGUOUS": "无法确定所问名称是器件位号还是网名。请明确写出“器件”或“网络”。",
+    "PEER_NOT_COVERED": "还缺少指定器件的关联证据，不能据此判断该脚是否与它同网。",
     "TARGET_NOT_COVERED": "查询结果未覆盖指定器件。",
-    "TARGET_ROLE_AMBIGUOUS": "指定名称同时可能是器件或网名，无法确认连接对象。请明确说明器件或网络，并提供对应查询。",
-    "TARGET_NOT_CONNECTED": "完整端点清单中未发现指定器件，不能证明该脚连接到它。",
     "CONNECTIONS_NOT_COVERED": "缺少所问对象的连接关系。",
     "NOT_PROVABLE_FROM_SNAPSHOT": "已保存的静态快照无法证明这一结论。",
     "QUESTION_UNCLEAR": "无法可靠识别问题中的对象或所求信息，请明确位号、脚号、网名或属性。",
 }
+
+
+def _relations(cards, needs):
+    """只在完整覆盖后总结直接共网关系。判断范围与可见的网络清单一致。"""
+    lines = []
+    for need in needs:
+        if need.kind != "peer":
+            continue
+        ref, number = need.subject
+        target = need.detail
+        net = next(c for c in cards if c.tool == "net" and
+                   any((r["ref"], r["number"]) == need.subject for r in c.rows))
+        pins = [_show(r["number"]) for r in net.rows if r["ref"] == target]
+        origin = f"{_show(ref)} 的脚 {_show(number)}"
+        if pins:
+            text = f"{origin} 与器件 {_show(target)} 的脚 {'、'.join(pins)} 同属网络 {_show(net.query['name'])}"
+        else:
+            text = f"{origin} 所在网络 {_show(net.query['name'])} 的完整端点清单中没有器件 {_show(target)}"
+        lines.append(f"在已关联的有名网络范围内，{text}。这不代表实际电气导通情况。")
+    return lines
 
 
 def answer(question, raw, cards, role_lookup=None):
@@ -175,6 +199,8 @@ def answer(question, raw, cards, role_lookup=None):
         return Answer("INSUFFICIENT_EVIDENCE", "UNKNOWN_VALUE", "仅查询结果。\n" + text)
     points = tuple(p for p in points if p.id in shown)
     if any(c.truncated for c in selected):
+        if any(n.kind == "peer" for n in needs):
+            text = "查询结果有省略，不能根据缺失的行否定连接。\n" + text
         return Answer("PARTIAL", "TRUNCATED", text, points)
     require(not any(c.truncated for c in cited), "INVALID_CITATION")
-    return Answer("COMPLETED", "QUERIES_RETURNED", text, points)
+    return Answer("COMPLETED", "QUERIES_RETURNED", "\n".join([*_relations(selected, needs), text]), points)
