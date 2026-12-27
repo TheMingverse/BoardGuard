@@ -97,6 +97,7 @@ class _Task:
         self.rounds = self.calls = self.size = 0
         self.ids, self.requests = set(), set()
         self.cards, self.evidence, self.handles = {}, {}, {}
+        self.role_cache = {}
         self.messages = [dict(role="system", content=PROMPT), dict(role="user", content=question)]
 
     def _check(self):
@@ -163,6 +164,18 @@ class _Task:
         require(self.size <= 16 * 1024, "RESULT_LIMIT")
         return dict(role="tool", tool_call_id=call.call_id, content=payload)
 
+    def _role_lookup(self, name):
+        """只用于解释显式名称的角色，不把未引用的查询当作回答证据。"""
+        if name in self.role_cache:
+            return self.role_cache[name]
+        self._check()
+        part = self.context.graph.query(dict(op="part", ref=name), current_scope=self.context.scope)
+        net = self.context.graph.query(dict(op="net", name=name), current_scope=self.context.scope)
+        self._check()
+        role = (part.get("status") == "OK", net.get("status") == "OK")
+        self.role_cache[name] = role
+        return role
+
     def _publish(self, result: Answer):
         # 未命中时采用该次实际返回的 UNKNOWN，不用成功统计的身份替代。
         cited = {p.id for p in result.points}
@@ -180,7 +193,7 @@ class _Task:
             calls, content = self._ask()
             if not calls:
                 self._check()
-                result = answer(self.question, content, self.cards)
+                result = answer(self.question, content, self.cards, self._role_lookup)
                 return self._publish(result)
             batch = self._prepare(calls)
             require(self.rounds < self.limit, "ROUND_LIMIT")

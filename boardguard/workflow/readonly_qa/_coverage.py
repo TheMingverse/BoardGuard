@@ -237,13 +237,20 @@ def _requirements(question):
             pending.extend(names)
             continue
 
-        if number is not None and len(names) == 2 and kinds <= {"link", "net"}:
+        if number is not None and len(names) == 2 and kinds <= {"link", "net"} and "net" in kinds:
             # “某脚接 N 吗”中的 N 是待验证的猜想。不能忽略独立子句中的网名。
             boundary = next((i for i, w in enumerate(words) if w in ("predicate", "link")), None)
             if boundary is not None and any(w.startswith("@") for w in words[:boundary]):
                 if names[1] == "GND":
                     kinds.add("ground")
                 names = names[:1]
+        if (number is not None and len(names) == 2 and "predicate" in words
+                and "link" not in kinds and "net" not in kinds):
+            # “某脚是 CLK 吗”是网名比较。没有连接对象词时，保留
+            # 单脚网名查询的既有语义，实际网名仍由引脚卡返回。
+            if names[1] == "GND":
+                kinds.add("ground")
+            names = names[:1]
         # 并列脚号可省去前面的“脚”，例如“U5 的 1、2 脚”。
         if number is not None and not names and len(pending) > 1 and all(n.isdecimal() for n in pending[1:]):
             for n in pending[1:]:
@@ -258,13 +265,34 @@ def _requirements(question):
             if not targets or kinds - {"pins", "link", "net", "count", "pads", "reverse", "objects", "ground"}:
                 yield Need("unknown")
                 return
+            # “某脚接到 R78 吗”中的第二个名称不能在没有端点证据时
+            # 默认为网名。只有明确写出“网络/网名”时才按网名比较，
+            # 其他显式目标都保留为需要核实的连接对象。
+            explicit_target = None
+            if (len(names) == 2 and len(targets) == 2
+                    and ("link" in kinds or names[1] == "GND")
+                    and "net" not in kinds):
+                source, candidate = targets
+                names = [source]
+                targets = [source]
+                explicit_target = (source, candidate)
+                if candidate == "GND":
+                    kinds.add("ground")
             last_pin = (targets[0], number) if len(targets) == 1 else None
             for ref in targets:
                 yield Need("ground" if "ground" in kinds else "pin", ref, number)
                 if "objects" in kinds and "link" in kinds:
                     yield Need("pinNet", ref, number)
-                if pad is not None:
-                    yield Need("pad", (ref, number), pad)
+            if explicit_target and "ground" not in kinds:
+                yield Need("explicitPart" if "objects" in kinds else "explicitTarget",
+                           explicit_target, number)
+            elif (not explicit_target and "link" in kinds and "pins" in kinds
+                  and "net" not in kinds and "objects" not in kinds):
+                # “哪些引脚/管脚”同样要求该脚所在网络的端点清单。
+                # 单脚卡只能证明网名和焊盘数量，不能证明对端。
+                yield Need("pinNet", targets[0], number)
+            if pad is not None:
+                yield Need("pad", (ref, number), pad)
             previous = targets
             continue
         if not names and last_pin and kinds & {"pads", "net"} and kinds <= {"pads", "net", "count"}:
@@ -307,7 +335,8 @@ def _has_attribute(fields, name):
 class _Visible:
     """仅索引会随引用展示的卡。一个引脚、完整网络和相邻清单具有不同的证明范围。"""
 
-    def __init__(self, cards):
+    def __init__(self, cards, role_lookup=None):
+        self.role_lookup = role_lookup
         self.tools = {c.tool for c in cards}
         self.returned_handles = {c.query["handle"] for c in cards if c.reason == "PCB_PAD"}
         self.handles = {}
@@ -374,7 +403,7 @@ class _Visible:
             return "PIN_NOT_COVERED"
         if kind in ("pinList", "pinCount") and name in self.nets:
             return None
-        if name and name not in self.refs:
+        if kind not in ("explicitTarget", "explicitPart") and name and name not in self.refs:
             return "TARGET_NOT_COVERED"
         if kind in ("part", "mapping"):
             return None if name in self.parts else "TARGET_NOT_COVERED"
@@ -387,7 +416,35 @@ class _Visible:
         if kind in ("pin", "ground"):
             return None if self.endpoints.get((name, detail)) is not None else "PIN_NOT_COVERED"
         if kind == "pinNet":
-            return None if self.endpoints.get((name, detail)) in self.nets else "NET_NOT_COVERED"
+            net = self.endpoints.get((name, detail))
+            card = self.nets.get(net)
+            if card is None or card.truncated:
+                return "NET_NOT_COVERED"
+            if not any(row["ref"] == name and row["number"] == detail for row in card.rows):
+                return "NET_NOT_COVERED"
+            return None
+        if kind in ("explicitTarget", "explicitPart"):
+            source, target = name
+            if kind == "explicitTarget" and self.role_lookup is not None:
+                role = self.role_lookup(target)
+                if role == (False, True):
+                    # 已知是网络名时，脚卡的实际网名足以回答网络比较。
+                    return None
+                if role == (False, False):
+                    # 未在快照中识别为器件或网络时，不把名称强行当作
+                    # 对端器件。此类比较仍只发布引脚的实际网名。
+                    return None
+                if role != (True, False):
+                    return "TARGET_ROLE_AMBIGUOUS"
+            net = self.endpoints.get((source, detail))
+            card = self.nets.get(net)
+            if card is None or card.truncated:
+                return "NET_NOT_COVERED"
+            if not any(row["ref"] == source and row["number"] == detail for row in card.rows):
+                return "NET_NOT_COVERED"
+            if target == source:
+                return "TARGET_NOT_CONNECTED"
+            return None if any(row["ref"] == target for row in card.rows) else "TARGET_NOT_CONNECTED"
         if kind == "pinCount" and name in self.parts:
             return None
         if kind in ("connections", "pinList", "pinCount"):
@@ -419,12 +476,17 @@ def _related(card, needs, visible):
             if card.tool == "net":
                 if need.kind in ("net", "linked", "lookup") and need.subject == q["name"]:
                     return True
+                if need.kind in ("pinNet", "explicitTarget", "explicitPart"):
+                    endpoint = need.subject if need.kind == "pinNet" else need.subject[0]
+                    number = need.detail
+                    if any(row["ref"] == endpoint and row["number"] == number for row in card.rows):
+                        return True
             elif (need.subject == q["ref"] and need.kind != "net"
                   and ("number" not in q or need.detail == q["number"])):
                 return True
         return False
 
-    single = _Visible([card])
+    single = _Visible([card], visible.role_lookup)
     for need in needs:
         if single.gap(need) in (None, "EMPTY_NET"):
             return True
@@ -444,10 +506,10 @@ def _related(card, needs, visible):
     return False
 
 
-def assess(question, selected):
+def assess(question, selected, role_lookup=None):
     """聚合证明只使用选中且相关的卡。缺证卡不进入正向事实索引。"""
     needs = list(_requirements(question))
-    visible = _Visible([c for c in selected if c.status == "OK"])
+    visible = _Visible([c for c in selected if c.status == "OK"], role_lookup)
     related = [c for c in selected if _related(c, needs, visible)]
     if _NONSTATIC.search(question):
         return "NOT_PROVABLE_FROM_SNAPSHOT", [], needs
@@ -455,7 +517,7 @@ def assess(question, selected):
         return "QUESTION_UNCLEAR", [], needs
     if any(c.status != "OK" for c in related):
         return "UNRESOLVED_OBJECT", related, needs
-    proof = _Visible(related)
+    proof = _Visible(related, role_lookup)
     for need in needs:
         gap = proof.gap(need)
         if gap:

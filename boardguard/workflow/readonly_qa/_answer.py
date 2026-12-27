@@ -146,19 +146,21 @@ _MISSING = {
     "PIN_NOT_COVERED": "缺少指定器件和脚号对应的引脚或焊盘证据。",
     "NET_NOT_COVERED": "缺少所问网络的端点清单。",
     "TARGET_NOT_COVERED": "查询结果未覆盖指定器件。",
+    "TARGET_ROLE_AMBIGUOUS": "指定名称同时可能是器件或网名，无法确认连接对象。请明确说明器件或网络，并提供对应查询。",
+    "TARGET_NOT_CONNECTED": "完整端点清单中未发现指定器件，不能证明该脚连接到它。",
     "CONNECTIONS_NOT_COVERED": "缺少所问对象的连接关系。",
     "NOT_PROVABLE_FROM_SNAPSHOT": "已保存的静态快照无法证明这一结论。",
     "QUESTION_UNCLEAR": "无法可靠识别问题中的对象或所求信息，请明确位号、脚号、网名或属性。",
 }
 
 
-def answer(question, raw, cards):
+def answer(question, raw, cards, role_lookup=None):
     if not cards:
         raise Stop("NO_EVIDENCE")
     obj = parse_object(raw, 4096, "INVALID_ANSWER")
     points = _references(obj, cards)
     cited = [cards[p.id] for p in points]
-    gap, selected, needs = assess(question, cited)
+    gap, selected, needs = assess(question, cited, role_lookup)
     text = "\n".join(_describe(c, needs, focus="cite" in obj) for c in selected)
     shown = {c.id for c in selected}
     if gap == "UNRESOLVED_OBJECT":
