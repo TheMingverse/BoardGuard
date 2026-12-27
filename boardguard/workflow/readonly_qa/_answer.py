@@ -1,8 +1,8 @@
 """模型选取证据、字段、解释及次序。准确的数值和中文事实句均由宿主重建。"""
 
 from dataclasses import dataclass
-import re
 
+from ._coverage import coverage_gap
 from ._protocol import Stop, encode, parse_object, require
 
 
@@ -92,48 +92,15 @@ def _describe(card):
     return "\n".join(lines)
 
 
-_DESIGNATOR = r"(?<![A-Za-z0-9_])[A-Za-z]+\d+[A-Za-z]?(?![A-Za-z0-9_])"
-_PIN = re.compile(rf"({_DESIGNATOR})\s*(?:的|[.·])?\s*(?:第|引脚|脚号|pin\s+)?\s*"
-                  r"([a-zA-Z0-9]+)\s*(?:号?引?脚|号管脚)", re.I)
-
-
-_PIN_PREFIX = re.compile(rf"({_DESIGNATOR})\s*(?:的?\s*(?:引脚|脚号|pin\b)|[.·])\s*([a-zA-Z0-9]+)", re.I)
-_NAMED_NET = re.compile(r"(?<![A-Za-z0-9_])([A-Z][A-Z0-9_+-]*)\s*(?:网络|网的|网上)")
-
-
-def _coverage_gap(question, selected):
-    """只判断明显缺证，不从自然语言构造查询。允许不同操作证明同一端点。"""
-    if re.search(r"导通|铜通|断路|悬空|短路|电气|信号方向|正常工作|未保存|实时状态", question):
-        return "NOT_PROVABLE_FROM_SNAPSHOT"
-    observed, endpoints, networks = set(), set(), set()
-    part_fields = []
-    for card in selected:
-        query, facts = card.query, card.facts
-        if card.tool == "part" or card.reason == "PCB_COMPONENT":
-            part_fields.append(facts)
-        for row in (query, facts, *card.rows):
-            observed.update(row.get(k) for k in ("ref", "name", "number", "net", "part", "manufacturerPart"))
-            observed.update(row.get("sharedNets", ()))
-            networks.update(row.get("sharedNets", ()))
-            networks.update([row.get("name"), row.get("net")])
-            if "number" in row:
-                endpoints.add((row.get("ref", query.get("ref")), row["number"]))
-    if set(re.findall(_DESIGNATOR, question)) - observed:
-        return "TARGET_NOT_COVERED"
-    if (set(_PIN.findall(question)) | set(_PIN_PREFIX.findall(question))) - endpoints:
-        return "PIN_NOT_COVERED"
-    count_only = all(c.tool == "stats" for c in selected) and re.search(r"多少|几个|统计|总数", question)
-    if not count_only and re.search(r"网络|网名|接到|连到|接哪|共网|相邻", question):
-        if not any(c.tool in {"net", "neighbors", "connections", "pin"}
-                   or c.reason == "PCB_PAD" for c in selected):
-            return "CONNECTIONS_NOT_COVERED"
-    if set(_NAMED_NET.findall(question)) - networks and not _PIN.search(question):
-        return "NET_NOT_COVERED"
-    for label, key in (("料号", "part"), ("封装", "footprintName"), ("标注值", "value"),
-                       ("型号", "manufacturerPart")):
-        if label in question and (not part_fields or any(not row.get(key) for row in part_fields)):
-            return "ATTRIBUTE_NOT_COVERED"
-    return None
+_MISSING = {
+    "ATTRIBUTE_NOT_COVERED": "没有查到该器件所需的属性，或标注无法证明所问参数。",
+    "PIN_NOT_COVERED": "缺少指定器件和脚号对应的引脚或焊盘证据。",
+    "NET_NOT_COVERED": "缺少所问网络的端点清单。",
+    "TARGET_NOT_COVERED": "查询结果未覆盖指定器件。",
+    "CONNECTIONS_NOT_COVERED": "缺少所问对象的连接关系。",
+    "NOT_PROVABLE_FROM_SNAPSHOT": "已保存的静态快照无法证明这一结论。",
+    "QUESTION_UNCLEAR": "无法可靠识别问题中的对象或所求信息，请明确位号、脚号、网名或属性。",
+}
 
 
 def answer(question, raw, cards):
@@ -150,9 +117,10 @@ def answer(question, raw, cards):
     text = "\n".join(map(_describe, selected))
     if any(c.status != "OK" for c in selected):
         return Answer("INSUFFICIENT_EVIDENCE", "UNRESOLVED_OBJECT", text, points)
-    gap = _coverage_gap(question, selected)
+    gap = coverage_gap(question, selected)
     if gap:
-        return Answer("INSUFFICIENT_EVIDENCE", gap, "以下查询不足以回答原问题。\n" + text)
+        explanation = _MISSING.get(gap, "缺少回答这个问题所需的查询。")
+        return Answer("INSUFFICIENT_EVIDENCE", gap, explanation + "以下仅为已查到的事实。\n" + text)
     if any(c.truncated for c in selected):
         return Answer("PARTIAL", "TRUNCATED", text, points)
     if any(p.value is None for p in points):
