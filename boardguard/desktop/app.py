@@ -176,6 +176,7 @@ class BoardGuardDesktopApp:
         settings_store=None,
         snapshot_reader=None,
         defer_model_credentials=None,
+        qa_client_factory=None,
     ):
         self.root = root
         self.cli = cli
@@ -294,7 +295,7 @@ class BoardGuardDesktopApp:
         self.plan_meta_var = tk.StringVar(value="-")
         self.evidence_dir_var = tk.StringVar(value="-")
 
-        self.overview = OverviewController(self, snapshot_reader)
+        self.overview = OverviewController(self, snapshot_reader, qa_client_factory)
         self._build_layout(initial_task=initial_task)
         # 默认按需加载。由外部宿主提供分地址凭据工厂时，保留其原有的启动恢复约定。
         if defer_model_credentials is None:
@@ -897,8 +898,9 @@ class BoardGuardDesktopApp:
         self.stage_badge.configure(bg=color)
         self.progress_detail_var.set(detail_text)
 
-    def _eda_busy(self):
-        return self._running or self.overview.capturing or self.overview.session_warning or self._is_review_running()
+    def _eda_busy(self, *, include_qa=True):
+        return (self._running or self.overview.capturing or self.overview.session_warning
+                or self._is_review_running() or (include_qa and self.overview.asking))
 
     def _sync_action_buttons(self):
         """根据当前是否忙碌、是否待确认与是否通过独立验收，精确同步各操作按钮状态。"""
@@ -912,6 +914,8 @@ class BoardGuardDesktopApp:
             notice = "请在概览查看会话提示"
         elif self.overview.capturing:
             notice = "正在读取工程"
+        elif self.overview.asking:
+            notice = "只读问答中"
         self.overview_notice.configure(text=notice)
         self.overview.sync_buttons()
         if self._running:
@@ -1355,6 +1359,7 @@ class BoardGuardDesktopApp:
         self._saved_api_key = None
         self._saved_custom_endpoint = None
         self._model_feedback = "已移除当前配置在本机保存的密钥。"
+        self.overview.model_changed()
         self._sync_model_controls()
         return True
 

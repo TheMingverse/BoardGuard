@@ -36,9 +36,12 @@ def _run(work, results):
 class OverviewController:
     """与主窗共用事件轮询。关闭子窗只撤销显示资格，不能提前释放正在执行的采集。"""
 
-    def __init__(self, app, reader):
+    def __init__(self, app, reader, qa_client_factory=None):
         self.app = app
         self.reader = reader
+        self.qa_client_factory = qa_client_factory
+        self.generation = 0
+        self.qa_job = None
         self.dialog = None
         self._worker = None
         self._results = queue.SimpleQueue()
@@ -50,6 +53,14 @@ class OverviewController:
     @property
     def capturing(self):
         return self._action == "read"
+
+    @property
+    def asking(self):
+        return self.qa_job is not None and not self.qa_job.cancelled.is_set()
+
+    def model_changed(self, *_):
+        if self.dialog and self.dialog.qa:
+            self.dialog.qa.reset("模型设置已变化，请重新预览。")
 
     @property
     def busy(self):
@@ -69,7 +80,7 @@ class OverviewController:
             self.dialog.sync_buttons()
 
     def start(self, action, work):
-        if self.busy or (action == "read" and self.app._eda_busy()):
+        if self.busy or (action == "read" and self.app._eda_busy(include_qa=False)):
             return False
         self._action, self._token = action, self.dialog.token
         try:
@@ -88,7 +99,24 @@ class OverviewController:
 
     def poll(self):
         dialog = self.dialog
+        job = self.qa_job
+        if self.asking and job.worker.is_alive() and monotonic() >= job.deadline:
+            job.cancelled.set()
+            if dialog and dialog.qa:
+                dialog.qa.timed_out()
+        if job and job.cancelled.is_set() and self._action != "qa_check":
+            # 不在销毁窗口的回调里刷新其他控件。过期线程无法再发起下一轮或领取答案。
+            job = self.qa_job = None
+            self.app._sync_action_buttons()
         if not self.busy:
+            if job and not job.worker.is_alive():
+                job.worker.join()
+                # 问答结束至主窗消费之间也可能换图或改盘。再异步核对一次，仍不锁住界面。
+                if self.asking and dialog and dialog.view and dialog.qa:
+                    if self.start("qa_check", partial(dialog.view.check_current, dialog.path.get().strip())):
+                        return
+                self.qa_job = None
+                self.app._sync_action_buttons()
             if dialog and dialog.view and monotonic() >= self.next_check:
                 self.start("check", partial(dialog.view.check_current, dialog.path.get().strip()))
             return
@@ -112,8 +140,12 @@ class OverviewController:
                 dialog.loaded(result)
             elif action == "query":
                 dialog.show_query(*result)
+            elif action == "qa_check" and self.asking and dialog.qa:
+                dialog.qa.finish(self.qa_job)
         finally:
-            if action == "read":
+            if action == "qa_check":
+                self.qa_job = None
+            if action in ("read", "qa_check"):
                 self.app._sync_action_buttons()
             else:
                 self.sync_buttons()
@@ -122,6 +154,10 @@ class OverviewController:
 def _page(notebook, name):
     frame = tk.Frame(notebook, bg="white")
     notebook.add(frame, text=f"  {name}  ")
+    return _text_box(frame)
+
+
+def _text_box(frame):
     box = tk.Text(frame, wrap="char", bg="white", fg=_INK, font=(_FONT, 10), padx=16, pady=10,
                   relief="flat", width=1, height=1, spacing1=3, spacing2=3, spacing3=4,
                   state="disabled", cursor="arrow")
@@ -153,6 +189,7 @@ class OverviewDialog:
         win.title("BoardGuard · 工程概览与本地查询")
         win.configure(bg=_BG)
         self.view = None
+        self.qa = None
         self.path = tk.StringVar(win, self.main_path.get().strip())
         self.archive = tk.StringVar(win)
         self.key = tk.StringVar(win)
@@ -178,8 +215,10 @@ class OverviewDialog:
         top = tk.Frame(body, bg=_BG)
         top.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         tk.Label(top, text="工程概览", font=(_FONT, 15, "bold"), fg=_INK, bg=_BG).pack(side="left")
-        tk.Label(top, text="本地只读   /   无需密钥", fg=_ACCENT, bg=_BG,
+        tk.Label(top, text="本地查询无需密钥", fg=_ACCENT, bg=_BG,
                  font=(_FONT, 10)).pack(side="left", padx=12)
+        self.qa_btn = ttk.Button(top, text="AI 工程问答…", command=self.open_qa)
+        self.qa_btn.pack(side="right", padx=(8, 0))
         self.activity = tk.Label(top, bg=_BG, fg=_WARN, font=(_FONT, 9))
         self.activity.pack(side="right")
 
@@ -242,9 +281,23 @@ class OverviewDialog:
 
     def _discard(self):
         self.token = object()
+        self.controller.generation += 1
+        if self.qa:
+            self.qa.window.destroy()
         if self.view:
             self.view.snapshot.invalidate()
             self.view = None
+
+    def open_qa(self):
+        from boardguard.desktop.qa_dialog import QuestionDialog
+        if not self.view:
+            return None
+        if not self.qa:
+            self.qa = QuestionDialog(self)
+        self.qa.window.deiconify()
+        self.qa.window.lift()
+        self.qa.entry.focus_set()
+        return self.qa
 
     def _show_filename(self):
         if self.window.focus_get() != self.entry:
@@ -281,12 +334,15 @@ class OverviewDialog:
 
     def sync_buttons(self):
         owner = self.controller
-        blocked = owner.app._eda_busy()
+        blocked = owner.app._eda_busy(include_qa=False)
         available = not blocked and not owner.busy and self.path.get().strip()
         self.read_btn.configure(state="normal" if available else "disabled")
         self.main_btn.configure(state="normal" if self.main_path.get().strip() else "disabled")
         self.search_entry.configure(state="normal" if self.view else "disabled")
         self.query_btn.configure(state="normal" if self.view and not owner.busy else "disabled")
+        self.qa_btn.configure(state="normal" if self.view else "disabled")
+        if self.qa:
+            self.qa.sync_buttons()
         notice = ""
         if owner.session_warning:
             notice = "会话未核实，请检查嘉立创后重启工作台"
@@ -300,7 +356,7 @@ class OverviewDialog:
 
     def read(self):
         path = self.path.get().strip()
-        if not path or self.controller.app._eda_busy() or self.controller.busy:
+        if not path or self.controller.app._eda_busy(include_qa=False) or self.controller.busy:
             return False
         self._reset()
         self.entry.xview_moveto(1)
@@ -362,7 +418,8 @@ class OverviewDialog:
         self._reset()
         if archive:
             self.archive.set(str(archive))
-        if code in ("STALE_SNAPSHOT", "INPUT_CHANGED", "MANIFEST_MISMATCH"):
+        if code in ("STALE_SNAPSHOT", "INPUT_CHANGED", "MANIFEST_MISMATCH", "CONTEXT_UNAVAILABLE",
+                    "CONTEXT_CHANGED", "NO_CONTEXT"):
             title, hint = "数据已过期", "工程已变化或无法复核。请确认已保存，再重新读取。"
         elif code in ("CLI_FAILED", "CLI_NOT_FOUND", "SNAPSHOT_READ_FAILED", "READ_ERROR", "THREAD_ERROR"):
             title, hint = "读取失败", "请检查工程路径、文件权限和本机嘉立创专业版命令行工具，再重试。"
