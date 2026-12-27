@@ -1,6 +1,7 @@
 """B 阶段桌面端多轮工具调用计划编排器（仅查询与提议计划，不执行确认与写入）。"""
 
 from datetime import datetime, timezone
+from hashlib import sha256
 import inspect
 import json
 import math
@@ -235,6 +236,12 @@ ALLOWED_APPEND_TOOL_NAMES = frozenset({"find_component", "get_attribute", "propo
 ALLOWED_REPLACE_TOOL_NAMES = frozenset({"find_component", "get_attribute", "propose_description"})
 ALLOWED_TOOL_NAMES = ALLOWED_APPEND_TOOL_NAMES
 
+# 四项工具均只允许必填的字符串字段。固定本地字段集合，不从模型响应推断参数。
+_TOOL_ARGUMENT_KEYS = {
+    tool["function"]["name"]: frozenset(tool["function"]["parameters"]["required"])
+    for tool in (*_BASE_READONLY_TOOLS, _PROPOSE_APPEND_TOOL, _PROPOSE_REPLACE_TOOL)
+}
+
 
 def get_planner_tools(edit_mode=EDIT_MODE_APPEND):
     mode = normalize_edit_mode(edit_mode)
@@ -268,28 +275,58 @@ def resolve_project_directory(project_input):
     raise BoardGuardError("PROJECT_NOT_FOUND", f"所选工程路径不存在：{target}", exit_code=2)
 
 
+def _requested_tool_call(call):
+    """先记调用标识和原文指纹，只有校验通过才将参数正文写入往返记录。"""
+    function = call["function"]
+    raw = function.get("arguments")
+    record = {"id": call["id"], "name": function["name"], "arguments_raw": None}
+    if isinstance(raw, str):
+        record["arguments_raw_sha256"] = sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return record
+
+
 def _parse_tool_arguments(tool_name, raw_args):
-    def unique_append_args(pairs):
-        # JSON 默认取最后出现的同名参数，不能把两份不同的 suffix 当成唯一提议。
+    """在记录参数和调用业务工具前，一次性校验内层 JSON，不改写合法字符串。"""
+    def invalid(reason):
+        return BoardGuardError("INVALID_TOOL_ARGUMENTS", reason, details={"tool_name": tool_name})
+
+    def unique_object(pairs):
+        # 每层对象的键已展开 Unicode 转义。同名时即使值相同也拒绝。
         obj = dict(pairs)
         if len(obj) != len(pairs):
-            raise BoardGuardError("INVALID_TOOL_ARGUMENTS", "追加提议中存在重复参数，无法确定唯一的追加正文")
+            raise invalid("工具参数中存在重复字段，无法确定唯一的参数")
         return obj
 
-    hook = unique_append_args if tool_name == "propose_description_append" else None
+    def reject_number(_token):
+        # 无数值型参数，在转换前拒绝超长整数、指数溢出及 NaN、Infinity 等常量。
+        raise invalid("工具参数只允许字符串，不能传入数值")
+
+    if not isinstance(tool_name, str) or tool_name not in _TOOL_ARGUMENT_KEYS:
+        raise BoardGuardError("UNEXPECTED_TOOL_NAME", "未开放的规划工具")
+    required = _TOOL_ARGUMENT_KEYS[tool_name]
+    if not isinstance(raw_args, str):
+        raise invalid("工具参数必须是 JSON 文本")
     try:
-        parsed = json.loads(raw_args, object_pairs_hook=hook) if raw_args.strip() else {}
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(
+            raw_args, object_pairs_hook=unique_object,
+            parse_int=reject_number, parse_float=reject_number, parse_constant=reject_number,
+        )
+        if not isinstance(parsed, dict) or parsed.keys() != required:
+            raise invalid(f"工具参数必须是 JSON 对象，且必须恰好包含 {', '.join(sorted(required))}")
+        for key, value in parsed.items():
+            if not isinstance(value, str) or not value or value.isspace():
+                raise invalid("工具参数必须是非空白字符串")
+            # JSON 转义可能产生孤立代理码，不能等到记录日志或发送下一轮时才报错。
+            value.encode("utf-8")
+            if key in ("designator", "component_id") and value != value.strip():
+                raise invalid("器件位号和内部编号不能包含首尾空白")
+    except (ValueError, OverflowError, RecursionError):
+        raise invalid("工具参数的 JSON 格式、字符编码或嵌套深度异常") from None
+    if tool_name == "get_attribute" and parsed["field"] != "Description":
         raise BoardGuardError(
-            "INVALID_TOOL_ARGUMENTS",
-            f"模型传给工具 {tool_name} 的参数不是有效 JSON：{exc}",
-            details={"tool_name": tool_name},
-        ) from exc
-    if not isinstance(parsed, dict):
-        raise BoardGuardError(
-            "INVALID_TOOL_ARGUMENTS",
-            f"模型传给工具 {tool_name} 的参数必须是 JSON 对象",
-            details={"tool_name": tool_name},
+            "UNSUPPORTED_QUERY_FIELD",
+            "本轮桌面规划仅允许读取 Description 字段",
+            details={"allowed_field": "Description"},
         )
     return parsed
 
@@ -922,14 +959,7 @@ def run_desktop_planning(
                 "finish_reason": response.get("finish_reason"),
                 "usage": response.get("usage"),
                 "assistant_content": assistant_content,
-                "requested_tool_calls": [
-                    {
-                        "id": tc["id"],
-                        "name": tc["function"]["name"],
-                        "arguments_raw": tc["function"]["arguments"],
-                    }
-                    for tc in tool_calls
-                ],
+                "requested_tool_calls": [_requested_tool_call(tc) for tc in tool_calls],
                 "executed_tool": None,
             }
             rounds.append(round_record)
@@ -1054,7 +1084,7 @@ def run_desktop_planning(
             call = tool_calls[0]
             call_id = call["id"]
             tool_name = call["function"]["name"]
-            raw_args = call["function"]["arguments"]
+            raw_args = call["function"].get("arguments")
 
             if tool_name not in allowed_tool_names:
                 if mode == EDIT_MODE_APPEND and tool_name == "propose_description":
@@ -1076,7 +1106,7 @@ def run_desktop_planning(
                 )
 
             parsed_args = _parse_tool_arguments(tool_name, raw_args)
-            round_record["requested_tool_calls"][0]["arguments"] = parsed_args
+            round_record["requested_tool_calls"][0].update(arguments_raw=raw_args, arguments=parsed_args)
 
             if tool_name == "find_component":
                 if stage != "NEED_FIND":
@@ -1085,15 +1115,7 @@ def run_desktop_planning(
                         "当前阶段已完成器件查找，不允许乱序重复调用 find_component",
                         details={"stage": stage, "tool_name": tool_name},
                     )
-                extra_keys = sorted(set(parsed_args) - {"designator"})
-                designator = parsed_args.get("designator")
-                if extra_keys or not isinstance(designator, str) or not designator.strip():
-                    raise BoardGuardError(
-                        "INVALID_TOOL_ARGUMENTS",
-                        "find_component 必须且仅需传入非空字符串参数 designator",
-                        details={"arguments": parsed_args},
-                    )
-                requested_ref = designator.strip()
+                requested_ref = parsed_args["designator"]
                 queried_designator = requested_ref
                 access = evaluate_designator_access(
                     user_requirement,
@@ -1162,26 +1184,11 @@ def run_desktop_planning(
                 continue
 
             if tool_name == "get_attribute":
-                extra_keys = sorted(set(parsed_args) - {"component_id", "field"})
-                component_id = parsed_args.get("component_id")
-                field = parsed_args.get("field")
-                if extra_keys or not isinstance(component_id, str) or not isinstance(field, str):
-                    raise BoardGuardError(
-                        "INVALID_TOOL_ARGUMENTS",
-                        "get_attribute 必须且仅需传入字符串参数 component_id 和 field",
-                        details={"arguments": parsed_args},
-                    )
                 if stage == "NEED_PROPOSE":
                     raise BoardGuardError(
                         "TOOL_ORDER_VIOLATION",
                         "已读取目标说明，当前应提交计划而非重复调用 get_attribute",
                         details={"stage": stage, "tool_name": tool_name},
-                    )
-                if stage == "NEED_ATTR" and field.strip() != "Description":
-                    raise BoardGuardError(
-                        "UNSUPPORTED_QUERY_FIELD",
-                        f"本轮桌面规划仅允许读取 Description 字段，模型请求了 {field}",
-                        details={"requested_field": field, "allowed_field": "Description"},
                     )
                 if stage == "NEED_ATTR":
                     _notify(on_progress, "reading_attribute", "读取说明（嘉立创EDA原生核对中）...")
@@ -1189,8 +1196,8 @@ def run_desktop_planning(
                 # A 阶段的 get_attribute_step 会在读取属性和调用嘉立创之前直接拒绝并记入 tool_calls.json。
                 step_out = get_attribute_step(
                     task_root,
-                    component_id=component_id.strip(),
-                    field=field.strip(),
+                    component_id=parsed_args["component_id"],
+                    field=parsed_args["field"],
                     cli=cli,
                     use_eda_probe=use_eda_probe,
                 )
@@ -1207,7 +1214,7 @@ def run_desktop_planning(
                 }
                 round_record["executed_tool"] = {
                     "name": tool_name,
-                    "arguments": {"component_id": component_id.strip(), "field": field.strip()},
+                    "arguments": parsed_args,
                     "ok": True,
                     "result_sent_to_model": tool_payload,
                 }
@@ -1240,34 +1247,8 @@ def run_desktop_planning(
                 )
                 if retrying_append and not single_proposal:
                     raise BoardGuardError("MODEL_RESPONSE_INVALID", "追加纠偏只接受单独的追加工具提议，已停止规划")
-                if is_append_tool:
-                    extra_keys = sorted(set(parsed_args) - {"suffix"})
-                    suffix = parsed_args.get("suffix")
-                    if extra_keys:
-                        raise BoardGuardError(
-                            "INVALID_TOOL_ARGUMENTS",
-                            f"propose_description_append 仅允许传入 suffix 参数，禁止夹带其他参数：{', '.join(extra_keys)}",
-                            details={"arguments": parsed_args, "extra_keys": extra_keys, "edit_mode": mode},
-                        )
-                    if not isinstance(suffix, str) or not suffix.strip():
-                        raise BoardGuardError(
-                            "INVALID_TOOL_ARGUMENTS",
-                            "propose_description_append 必须传入包含有效字符的非空白字符串参数 suffix",
-                            details={"arguments": parsed_args, "edit_mode": mode},
-                        )
-                    new_value = None
-                    logged_args = {"suffix": suffix}
-                else:
-                    extra_keys = sorted(set(parsed_args) - {"new_value"})
-                    new_value = parsed_args.get("new_value")
-                    if extra_keys or not isinstance(new_value, str) or not new_value.strip():
-                        raise BoardGuardError(
-                            "INVALID_TOOL_ARGUMENTS",
-                            "propose_description 必须且仅需传入非空字符串参数 new_value",
-                            details={"arguments": parsed_args, "edit_mode": mode},
-                        )
-                    suffix = None
-                    logged_args = {"new_value": new_value}
+                suffix = parsed_args.get("suffix")
+                new_value = parsed_args.get("new_value")
 
                 # 第一层统一校验（直接提议与纠正后提议共用同一入口）：
                 # 若尚未完成前两步查询，跳过此处交由 create_plan_step 以 MISSING_PREREQUISITE 拒绝并记入调用日志。
@@ -1299,7 +1280,7 @@ def run_desktop_planning(
                         )
                         round_record["executed_tool"] = {
                             "name": tool_name,
-                            "arguments": logged_args,
+                            "arguments": parsed_args,
                             "ok": False,
                             "blocked_by_guard": stop_reason,
                             "detail": proposal_check["detail"],
@@ -1390,7 +1371,7 @@ def run_desktop_planning(
                     }
                 round_record["executed_tool"] = {
                     "name": tool_name,
-                    "arguments": logged_args,
+                    "arguments": parsed_args,
                     "ok": True,
                     "local_result": local_result,
                 }
