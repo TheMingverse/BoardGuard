@@ -822,6 +822,22 @@ def extract_http_error_message(raw_body, secret):
     return sanitized_raw.strip()[:300]
 
 
+def _malformed_args_echo(raw, secret):
+    # 即使整体不是 JSON（例如有尾随文本），也不能漏掉可独立解码的字符串中的转义回显。
+    decoder = json.JSONDecoder()
+    start = raw.find('"')
+    while start >= 0:
+        try:
+            value, end = decoder.raw_decode(raw, start)
+        except json.JSONDecodeError:
+            end = start + 1
+        else:
+            if _contains_secret_text(value, secret):
+                return True
+        start = raw.find('"', end)
+    return False
+
+
 def _raise_if_credential_echoed(secret, *, raw_body=None, parsed_data=None, tool_calls=None):
     """检查模型成功响应（原始正文、全部元数据与普通文本、以及二次解析后的工具参数）是否回显当前请求密钥。"""
     if not secret:
@@ -840,12 +856,19 @@ def _raise_if_credential_echoed(secret, *, raw_body=None, parsed_data=None, tool
                     echoed = True
                     break
                 try:
-                    parsed_args = json.loads(raw_args)
+                    # 只扫描凭据，不以字典合并同名参数，避免前面的转义回显被后值覆盖。
+                    parsed_args = json.loads(raw_args, object_pairs_hook=list)
+                    if _tree_contains_secret(parsed_args, secret):
+                        echoed = True
+                        break
                 except json.JSONDecodeError:
-                    parsed_args = None
-                if parsed_args is not None and _tree_contains_secret(parsed_args, secret):
-                    echoed = True
-                    break
+                    if _malformed_args_echo(raw_args, secret):
+                        echoed = True
+                        break
+                except (ValueError, OverflowError, RecursionError):
+                    raise BoardGuardError(
+                        "MODEL_RESPONSE_INVALID", "工具参数过深或数值过长，无法安全检查", exit_code=2,
+                    ) from None
     if echoed:
         raise BoardGuardError(
             "MODEL_RESPONSE_CONTAINS_CREDENTIAL",
@@ -865,94 +888,177 @@ def _looks_like_tools_unsupported(status, detail_msg, tools_sent):
     )
 
 
-def parse_chat_completion_response(raw_body, request_model, secret, *, provider_label="模型服务"):
-    # 先在原始响应正文层面拦截密钥回显，确保任何明文回显都不会进入界面、日志或后续解析。
+def _unique_object(pairs):
+    # JSON 解码器已展开字段名里的 Unicode 转义，任意层级、同值重名也不能覆盖。
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError
+    return obj
+
+
+def _finite_float(token):
+    # 同时用于 parse_constant 和 parse_float，后者还会收到 1e999 等溢出值。
+    number = float(token)
+    if not math.isfinite(number):
+        raise ValueError
+    return number
+
+
+def _invalid_response(label, reason):
+    # 只使用本地固定说明。禁止把解析异常、重复字段名或原始响应插入日志。
+    return BoardGuardError("MODEL_RESPONSE_INVALID", f"{label}响应无效，{reason}", exit_code=2)
+
+
+def _decode_chat_response(raw_body, secret, label):
+    if not isinstance(raw_body, str):
+        raise _invalid_response(label, "需要 JSON 文本")
     _raise_if_credential_echoed(secret, raw_body=raw_body)
-
     try:
-        data = json.loads(raw_body)
-    except json.JSONDecodeError as exc:
-        raise BoardGuardError(
-            "MODEL_RESPONSE_INVALID",
-            f"{provider_label}返回非 JSON 响应: {sanitize_secret(exc, secret)}",
-            exit_code=2,
-        ) from exc
+        data = json.loads(raw_body, object_pairs_hook=_unique_object,
+                          parse_constant=_finite_float, parse_float=_finite_float)
+        # JSON 转义能产生 UTF-8 无法表示的孤立代理码。日志和下一轮请求都必须能编码。
+        stack = [data]
+        while stack:
+            value = stack.pop()
+            if isinstance(value, dict):
+                stack.extend(value.keys())
+                stack.extend(value.values())
+            elif isinstance(value, list):
+                stack.extend(value)
+            elif isinstance(value, str):
+                value.encode("utf-8")
+        _raise_if_credential_echoed(secret, parsed_data=data)
+    except (ValueError, OverflowError, RecursionError):
+        raise _invalid_response(label, "JSON 格式、字段唯一性、数值或嵌套深度异常") from None
+    return data
 
-    # 对 JSON 解码后的整棵对象树（覆盖普通文本、响应元数据及转义后的字符串）再次检查密钥回显。
-    _raise_if_credential_echoed(secret, parsed_data=data)
 
+def _identifier(value):
+    return isinstance(value, str) and bool(value) and value.isprintable() and not any(c.isspace() for c in value)
+
+
+def _nonnegative_int(value):
+    return type(value) is int and value >= 0
+
+
+def _validate_chat_metadata(data, label):
+    for key in ("id", "model", "system_fingerprint", "service_tier"):
+        if data.get(key) is not None and (not isinstance(data[key], str) or not data[key].strip()):
+            raise _invalid_response(label, "响应标识或模型信息异常")
+    if data.get("object", "chat.completion") != "chat.completion":
+        raise _invalid_response(label, "需要非流式聊天响应")
+    if "created" in data and not _nonnegative_int(data["created"]):
+        raise _invalid_response(label, "创建时间异常")
+    usage = data.get("usage")
+    if usage is not None:
+        if not isinstance(usage, dict):
+            raise _invalid_response(label, "用量必须是对象")
+        for key, value in usage.items():
+            if key.endswith("_tokens") and not _nonnegative_int(value):
+                raise _invalid_response(label, "用量计数异常")
+            if key.endswith("_tokens_details") and value is not None:
+                if not isinstance(value, dict) or any(
+                    k.endswith("_tokens") and v is not None and not _nonnegative_int(v) for k, v in value.items()
+                ):
+                    raise _invalid_response(label, "用量明细异常")
+
+
+def _normalize_tool_calls(calls, label):
+    normalized = []
+    seen = set()
+    for position, item in enumerate(calls):
+        if (not isinstance(item, dict) or item.keys() - {"id", "type", "function", "index"}
+                or item.get("type", "function") != "function"):
+            raise _invalid_response(label, "工具调用字段或类型异常")
+        # 部分兼容服务在非流式响应中也带序号。只允许与实际顺序完全一致的冗余信息。
+        index = item.get("index", position)
+        if type(index) is not int or index != position:
+            raise _invalid_response(label, "工具调用序号异常")
+        call_id = item.get("id")
+        if not _identifier(call_id) or call_id in seen:
+            raise _invalid_response(label, "工具调用标识无效或重复")
+        seen.add(call_id)
+        function = item.get("function")
+        if (not isinstance(function, dict) or function.keys() != {"name", "arguments"}
+                or not _identifier(function["name"]) or not isinstance(function["arguments"], str)):
+            raise _invalid_response(label, "函数名、参数或附加字段异常")
+        normalized.append({"id": call_id, "type": "function", "function": function})
+    return normalized
+
+
+def parse_chat_completion_response(raw_body, request_model, secret, *, provider_label="模型服务"):
+    """校验完整非流式响应后才构造业务消息。参数字符串只检查凭据，不重写。"""
+    data = _decode_chat_response(raw_body, secret, provider_label)
     if not isinstance(data, dict):
-        raise BoardGuardError("MODEL_RESPONSE_INVALID", f"{provider_label}响应顶层不是 JSON 对象", exit_code=2)
+        raise _invalid_response(provider_label, "顶层必须是对象")
+    _validate_chat_metadata(data, provider_label)
 
+    # 当前请求只要一个答案，不能任选第一项或把多项拼成一批调用。
     choices = data.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise BoardGuardError("MODEL_RESPONSE_INVALID", f"{provider_label}响应缺少有效的 choices[0]", exit_code=2)
-
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        raise _invalid_response(provider_label, "需要唯一的 choices 项")
     choice = choices[0]
+    if choice.get("logprobs") is not None and not isinstance(choice["logprobs"], dict):
+        raise _invalid_response(provider_label, "候选概率信息异常")
+    index = choice.get("index", 0)
+    if type(index) is not int or index != 0:
+        raise _invalid_response(provider_label, "候选序号异常")
     message = choice.get("message")
     if not isinstance(message, dict):
-        raise BoardGuardError("MODEL_RESPONSE_INVALID", f"{provider_label}响应缺少有效的 choices[0].message", exit_code=2)
+        raise _invalid_response(provider_label, "缺少有效的 message")
 
-    raw_tool_calls = message.get("tool_calls")
-    if raw_tool_calls is None:
-        normalized_calls = []
-    elif isinstance(raw_tool_calls, list):
-        normalized_calls = []
-        for item in raw_tool_calls:
-            if not isinstance(item, dict) or not isinstance(item.get("function"), dict):
-                raise BoardGuardError("MODEL_RESPONSE_INVALID", f"{provider_label}返回的 tool_calls 项格式无效", exit_code=2)
-            call_id = item.get("id")
-            func = item["function"]
-            func_name = func.get("name")
-            func_args = func.get("arguments")
-            if not isinstance(call_id, str) or not call_id.strip():
-                raise BoardGuardError("MODEL_RESPONSE_INVALID", f"{provider_label}返回的 tool_call 缺少有效 id", exit_code=2)
-            if not isinstance(func_name, str) or not func_name.strip():
-                raise BoardGuardError("MODEL_RESPONSE_INVALID", f"{provider_label}返回的 tool_call 缺少函数名", exit_code=2)
-            if not isinstance(func_args, str):
-                raise BoardGuardError("MODEL_RESPONSE_INVALID", f"{provider_label}返回的 tool_call 参数不是字符串", exit_code=2)
-            normalized_calls.append(
-                {
-                    "id": call_id,
-                    "type": item.get("type", "function"),
-                    "function": {"name": func_name, "arguments": func_args},
-                }
-            )
-    else:
-        raise BoardGuardError("MODEL_RESPONSE_INVALID", f"{provider_label}响应中的 tool_calls 不是列表", exit_code=2)
+    # 服务商可增加外围元数据，不接受同一响应中另一个消息、错误或调用通道。
+    misplaced = {"delta", "text", "content", "role", "function_call", "tool_calls", "tool_call",
+                 "function", "arguments", "refusal", "output", "actions"}
+    if ("message" in data or "choices" in choice or "finish_reason" in data
+            or data.get("error") is not None or choice.get("error") is not None
+            or misplaced.intersection(data) or misplaced.intersection(choice)):
+        raise _invalid_response(provider_label, "存在冲突的响应字段")
+    if message.keys() - {"role", "content", "tool_calls", "function_call", "refusal",
+                         "reasoning_content", "reasoning", "annotations", "audio"}:
+        raise _invalid_response(provider_label, "存在不支持的消息字段")
+    if message.get("role", "assistant") != "assistant":
+        raise _invalid_response(provider_label, "消息角色异常")
+    if any(message.get(k) is not None and not isinstance(message[k], str)
+           for k in ("content", "reasoning_content", "reasoning")):
+        raise _invalid_response(provider_label, "正文或推理字段格式异常")
+    if (message.get("refusal") not in (None, "") or message.get("audio") is not None
+            or message.get("annotations") not in (None, [])):
+        raise _invalid_response(provider_label, "存在拒答或不支持的附加内容")
 
+    # 仅缺失或 null 表示没有旧调用。新调用还允许空数组，不用真假值吞掉 false、0、{} 等。
+    calls = message.get("tool_calls")
+    if calls is None:
+        calls = []
+    if not isinstance(calls, list):
+        raise _invalid_response(provider_label, "tool_calls 必须是列表")
     finish_reason = choice.get("finish_reason")
-    if message.get("function_call") is not None and not normalized_calls:
+    content = message.get("content")
+    if message.get("function_call") is not None:
+        if calls or finish_reason == "tool_calls":
+            raise _invalid_response(provider_label, "不能混用两种工具调用协议")
         raise BoardGuardError(
             "MODEL_TOOLS_UNSUPPORTED",
-            f"{provider_label}返回了旧版 function_call 而非标准 OpenAI tool_calls，当前不支持该工具协议",
+            f"{provider_label}返回了旧版 function_call，当前仅支持标准 OpenAI tool_calls",
             exit_code=2,
         )
-    if finish_reason == "tool_calls" and not normalized_calls:
-        raise BoardGuardError(
-            "MODEL_RESPONSE_INVALID",
-            f"{provider_label}声明 finish_reason=tool_calls，但未返回有效的 tool_calls",
-            exit_code=2,
-        )
+    if calls:
+        if finish_reason != "tool_calls" or content not in (None, ""):
+            raise _invalid_response(provider_label, "工具调用与结束原因或正文冲突")
+    elif finish_reason not in (None, "stop", "length", "content_filter"):
+        raise _invalid_response(provider_label, "结束原因与文本响应不符")
+    elif finish_reason in (None, "stop") and not (content and content.strip()):
+        raise _invalid_response(provider_label, "未返回有效正文或工具调用")
 
-    content = message.get("content")
-    if content is not None and not isinstance(content, str):
-        raise BoardGuardError("MODEL_RESPONSE_INVALID", f"{provider_label}响应中的 message.content 格式无效", exit_code=2)
-
-    # 再对解析后的 tool_calls.function.arguments JSON 内部字符串检查密钥回显（防二次转义逃逸）。
+    normalized_calls = _normalize_tool_calls(calls, provider_label)
     _raise_if_credential_echoed(secret, tool_calls=normalized_calls)
-
     return {
         "request_model": request_model,
         "response_model": data.get("model"),
         "response_id": data.get("id"),
         "finish_reason": finish_reason,
-        "usage": data.get("usage") if isinstance(data.get("usage"), dict) else None,
-        "message": {
-            "role": message.get("role", "assistant"),
-            "content": content,
-            "tool_calls": normalized_calls,
-        },
+        "usage": data.get("usage"),
+        "message": {"role": "assistant", "content": content, "tool_calls": normalized_calls},
     }
 
 
@@ -999,12 +1105,22 @@ def _read_model_response(request, *, api_key, provider_label, timeout, urlopen_f
                 exc.close()
             except Exception:
                 pass
-        detail_msg = extract_http_error_message(err_body, api_key)
         status = exc.code
+        # 聊天错误体可能截断、重复字段或多次转义。仅用于分类，不回传正文、跳转地址及原始异常。
+        chat = request.get_method() == "POST"
+        cause = None if chat else exc
+        if chat:
+            try:
+                hint = extract_http_error_message(err_body, api_key) if tools_sent else ""
+            except (ValueError, OverflowError, RecursionError):
+                hint = ""
+            detail_msg = ""
+        else:
+            detail_msg = hint = extract_http_error_message(err_body, api_key)
         if 300 <= status < 400:
             location = ""
             try:
-                location = exc.headers.get("Location", "") if exc.headers else ""
+                location = exc.headers.get("Location", "") if not chat and exc.headers else ""
             except Exception:
                 location = ""
             raise BoardGuardError(
@@ -1012,7 +1128,7 @@ def _read_model_response(request, *, api_key, provider_label, timeout, urlopen_f
                 f"{provider_label}返回了重定向（HTTP {status}），出于安全保护已停止请求，请核对服务地址是否正确",
                 details={"http_status": status, "location": sanitize_secret(location, api_key)},
                 exit_code=2,
-            ) from exc
+            ) from cause
         if status in (401, 403):
             raise BoardGuardError(
                 "MODEL_AUTH_FAILED",
@@ -1020,7 +1136,7 @@ def _read_model_response(request, *, api_key, provider_label, timeout, urlopen_f
                 + (f"：{detail_msg}" if detail_msg else ""),
                 details={"http_status": status},
                 exit_code=2,
-            ) from exc
+            ) from cause
         if status == 429:
             raise BoardGuardError(
                 "MODEL_RATE_LIMITED",
@@ -1028,15 +1144,15 @@ def _read_model_response(request, *, api_key, provider_label, timeout, urlopen_f
                 + (f"：{detail_msg}" if detail_msg else ""),
                 details={"http_status": status},
                 exit_code=2,
-            ) from exc
-        if _looks_like_tools_unsupported(status, detail_msg, tools_sent):
+            ) from cause
+        if _looks_like_tools_unsupported(status, hint, tools_sent):
             raise BoardGuardError(
                 "MODEL_TOOLS_UNSUPPORTED",
                 f"当前模型或服务不支持 OpenAI 工具调用协议（HTTP {status}），无法完成受控查询与规划"
                 + (f"：{detail_msg}" if detail_msg else ""),
                 details={"http_status": status},
                 exit_code=2,
-            ) from exc
+            ) from cause
         if status >= 500:
             raise BoardGuardError(
                 "MODEL_SERVICE_ERROR",
@@ -1044,13 +1160,13 @@ def _read_model_response(request, *, api_key, provider_label, timeout, urlopen_f
                 + (f"：{detail_msg}" if detail_msg else ""),
                 details={"http_status": status},
                 exit_code=2,
-            ) from exc
+            ) from cause
         raise BoardGuardError(
             "MODEL_HTTP_ERROR",
             f"{provider_label}接口请求失败（HTTP {status}）" + (f"：{detail_msg}" if detail_msg else ""),
             details={"http_status": status},
             exit_code=2,
-        ) from exc
+        ) from cause
     except (TimeoutError, socket.timeout) as exc:
         raise _build_timeout_error(provider_label, total_timeout) from exc
     except URLError as exc:
