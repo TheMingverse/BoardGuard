@@ -21,6 +21,7 @@ class CoverageTests(Base):
             if package:
                 details["footprintName"] = package
             data["schematic"][-1]["details"] = details
+        self.design = data
         self.selected = sample(self.root, data, 3)
 
     def check(self, question, *queries, ok=False):
@@ -62,7 +63,12 @@ class CoverageTests(Base):
         self.check("R18 的阻值和 R42 的料号", ("pin", "R18", "1"), ("part", "R42"))
         self.check("R18 和 R42 的阻值", ("part", "R42"), ("net", "CLK"))
         self.check("R18 和 R42 的阻值", ("part", "R42"), ("part", "R18"), ok=True)
-        self.check("C8 的型号和封装", ("part", "C8"))
+        # 正式采集要求已绑定器件有封装。用超长标题触发原有裁剪，保证型号可见但封装证据缺失。
+        self.design["schematic"][2]["details"]["footprintName"] = "封装" * 70
+        self.selected = sample(self.root, self.design, 4)
+        missing = self.check("C8 的型号和封装", ("part", "C8"))
+        self.assertEqual(missing.cards[0].facts["manufacturerPart"], "PN-C8")
+        self.assertIsNone(missing.cards[0].facts["footprintName"])
         self.check("R42 的型号和封装", ("part", "R42"), ok=True)
 
     def test_actual_selected_card_only(self):

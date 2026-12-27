@@ -150,10 +150,10 @@ class PrivacyTests(Base):
     def test_no_full_engineering_private_fields_or_raw_exception(self):
         data = _sensor()
         marker = "sk-" + "synthetic-example"
-        data["evidence"] = ["private-archive/test.log"]
-        data["schematic"][0]["details"].update(supplier="HIDDEN", value=marker,
+        # 正式来源由采集器产生。把隐私哨兵置于真实的原始属性而非手写来源。
+        data["schematic"][0]["details"].update(supplier="HIDDEN private-archive/test.log", value=marker,
                                                deviceName="D:/private/folder")
-        data["pcb"][0]["details"]["supplier"] = "HIDDEN"
+        data["pcb"][0]["details"]["supplier"] = "HIDDEN private-archive/test.log"
         self.selected = sample(self.root, data, 3)
         out = self.ask("X7 是什么", response(call("x", "part", ref="X7")), final("part"))
         self.assertEqual(out.status, "PARTIAL")
@@ -163,7 +163,12 @@ class PrivacyTests(Base):
                      "HIDDEN", marker, "D:/private", "capture-7", "bench/tree", "raw.json", "AMP8"):
             self.assertNotIn(text, payload)
             self.assertNotIn(text, out.text)
-        self.assertEqual(out.evidence[out.cards[0].id].sources, ("private-archive/test.log",))
+        self.assertEqual(out.evidence[out.cards[0].id].sources, ("calls.json", "raw.json", "source.json"))
+        raw = (self.selected.snapshot.archive / "raw.json").read_text("utf8")
+        self.assertIn("private-archive/test.log", raw)
+        for source in out.evidence[out.cards[0].id].sources:
+            self.assertNotIn(source, payload)
+            self.assertTrue((self.selected.snapshot.archive / source).is_file())
         for exc in (BoardGuardError("MODEL_AUTH_FAILED", marker, {"raw": "private.log"}), RuntimeError(marker)):
             error = self.ask("统计", exc)
             self.stopped(error, "MODEL_ERROR")

@@ -15,6 +15,7 @@ from boardguard.adapters.engineering_snapshot import EngineeringSnapshot
 from boardguard.core.errors import BoardGuardError
 
 from ._answer import Answer, Point, answer
+from ._source import snapshot_limits, source_notice
 from ._facts import Evidence, FactCard, make_card
 from ._protocol import (MAX_CALLS, MAX_ROUNDS, NOTICE, PROMPT, Stop, check_question,
                         parse_response, require, tool_definitions)
@@ -44,6 +45,7 @@ class QAResult:
     notice: str = NOTICE
     live: bool = False
     write: bool = False
+    limitations: dict | None = None
 
 
 class _Context:
@@ -53,6 +55,8 @@ class _Context:
             selected = current()
             self.path, self.snapshot, self.generation = selected.path, selected.snapshot, selected.generation
             self.scope = self.snapshot.scope.copy()
+            self.graph = self.snapshot.graph
+            self.limits = None
             require(isinstance(self.path, Path) and self.path.is_absolute()
                     and type(self.generation) is int and self.generation >= 0
                     and self.scope.keys() == {"project", "board", "schematic", "page", "pcb", "snapshot"}
@@ -62,7 +66,7 @@ class _Context:
 
     def _compare(self):
         now = self.current()
-        require(now.snapshot is self.snapshot and now.path == self.path
+        require(now.snapshot is self.snapshot and now.path == self.path and self.snapshot.graph is self.graph
                 and type(now.generation) is int and now.generation == self.generation
                 and self.snapshot.scope == self.scope, "CONTEXT_CHANGED")
 
@@ -71,6 +75,12 @@ class _Context:
             self._compare()
             require(self.snapshot.recheck(self.path) is True, "STALE_SNAPSHOT")
             self._compare()  # 磁盘复核期间也可能已切换
+            limits = snapshot_limits(self.snapshot, self.scope)
+            if self.limits is None:
+                self.limits = limits
+            else:
+                require(limits == self.limits, "SOURCE_LIMITS")
+            self._compare()
         except Stop:
             raise
         except Exception:
@@ -98,6 +108,8 @@ class _Task:
     def _ask(self):
         remaining = self._check()
         require(remaining >= 0.05, "TIMEOUT")
+        if not self.rounds:
+            self.messages[0]["content"] += "\n" + source_notice(self.context.limits)
         self.rounds += 1
         try:
             response = self.client.chat_completions(
@@ -152,8 +164,14 @@ class _Task:
         return dict(role="tool", tool_call_id=call.call_id, content=payload)
 
     def _publish(self, result: Answer):
-        output = QAResult(result.status, result.reason, self.rounds, self.calls, result.text,
-                          tuple(self.cards.values()), result.points, self.evidence)
+        # 未命中时采用该次实际返回的 UNKNOWN，不用成功统计的身份替代。
+        cited = {p.id for p in result.points}
+        limits = next((c.limitations for c in self.cards.values()
+                       if c.status != "OK" and (not cited or c.id in cited)), self.context.limits).copy()
+        notice = source_notice(limits)
+        output = QAResult(result.status, result.reason, self.rounds, self.calls, result.text + "\n" + notice,
+                          tuple(self.cards.values()), result.points, self.evidence,
+                          notice=NOTICE + notice, limitations=limits)
         self._check()
         return output
 
@@ -191,6 +209,8 @@ def run_readonly_qa(question: str, *, current: Callable[[], Selection | None], m
         status, text = "STOPPED", "只读问答已停止，未发布查询结果。"
         if reason in ("NO_CONTEXT", "CONTEXT_CHANGED", "STALE_SNAPSHOT", "CONTEXT_UNAVAILABLE"):
             status, text = "INVALIDATED", "无法确认当前工程及快照，请重新选择并读取工程。"
+        elif reason in ("UNVERIFIED_SNAPSHOT", "SOURCE_LIMITS"):
+            status, text = "INVALIDATED", "无法核实正式采集来源或只读限制，请重新读取工程。"
         elif reason in ("NO_EVIDENCE", "MODEL_INSUFFICIENT", "INVALID_CITATION", "CONTRADICTION",
                         "INVALID_ANSWER", "UNSUPPORTED_EXPLANATION", "MISSING_EVIDENCE"):
             status, text = "INSUFFICIENT_EVIDENCE", "证据不足或回答与证据不一致，无法给出可靠结论。"

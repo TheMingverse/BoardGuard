@@ -57,8 +57,10 @@ def _describe(card):
                 f"空网名焊盘 {f['emptyNetPads']} 个，未绑定原理图对象 {f['schUnbound']} 个、"
                 f"PCB 对象 {f['pcbUnbound']} 个")
     elif card.tool == "part" or card.reason == "PCB_COMPONENT":
-        labels = {"deviceName": "器件名", "manufacturerPart": "型号", "part": "采购料号",
+        labels = {"deviceName": "器件名", "manufacturerPart": "型号", "part": "工程记录料号",
                   "value": "标注值", "footprintName": "封装"}
+        if card.limitations["mode"] == "LOCAL_ONLY":
+            del labels["part"]
         fields = [label + " " + _show(f[k]) for k, label in labels.items() if k in f]
         text = f"{ref} 有 {f['pinCount']} 个逻辑脚，" + "，".join(fields)
     elif card.tool == "pin" or card.reason == "PCB_PAD":

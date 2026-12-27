@@ -4,14 +4,13 @@ from dataclasses import asdict, dataclass, field
 from secrets import token_hex
 
 from ._protocol import MAX_TEXT, encode, private, require
+from ._source import check_objects, check_source
 
 
 MAX_ROWS = 10
 MAX_BYTES = 4096
 _MAX_PADS = 4
 _MAX_NETS = 5
-_BASIS = "STATIC_EPRJ3_SNAPSHOT"
-_COVERAGE = "LINKED_NAMED_NETS_ONLY"
 
 
 @dataclass(frozen=True)
@@ -26,8 +25,9 @@ class Evidence:
     sources: tuple[str, ...]
     derived_from: str | None  # 反查句柄的签发卡
     locations: dict[str, tuple[str, ...]]  # 展示行对应的源位置，未展开部分用 request 重查
-    basis: str = _BASIS
-    coverage: str = _COVERAGE
+    basis: str
+    coverage: str
+    limitations: dict
 
 
 @dataclass(frozen=True)
@@ -45,6 +45,7 @@ class FactCard:
     query: dict
     status: str
     reason: str
+    limitations: dict
     facts: dict = field(default_factory=dict)
     rows: list = field(default_factory=list)
     total: int = 0
@@ -95,10 +96,16 @@ def _endpoint(card, end):
 def _part(card, part):
     card.facts = dict(ref=card.label(part["ref"]), part=card.label(part["part"]),
                       pinCount=len(part["connections"]))
-    for key in ("deviceName", "footprintName", "manufacturerPart", "value"):
+    local = card.limitations["mode"] == "LOCAL_ONLY"
+    keys = ("footprintName", "value") if local else ("deviceName", "footprintName", "manufacturerPart", "value")
+    for key in keys:
         if key in part["details"]:
             card.facts[key] = card.label(part["details"][key])
-    card.notes = ("器件标注来自快照，不能据此确认实际装配情况。", "采购料号不代表有库存或可直接替换。")
+    card.notes = ("器件标注来自快照，不能据此确认实际装配情况。",)
+    if local:
+        card.notes += ("仅核实本地关系，外部库来源与采购身份未知。",)
+    else:
+        card.notes += ("工程记录的料号不代表有库存或可直接替换。",)
 
 
 def _neighbors(card, data):
@@ -254,15 +261,17 @@ def _locations(card, data):
 
 
 def make_card(call, request, reply, context, handles, index, round_number):
-    require(reply["scope"] == context.scope and reply["write"] is False and reply["live"] is False
-            and reply["basis"] == _BASIS and reply["coverage"] == _COVERAGE, "INVALID_RESULT")
+    limits = check_source(reply, context.scope, context.limits["mode"])
+    check_objects(call.tool, reply, limits)
     sources = reply["evidence"]
     require(type(sources) is list and sources and all(type(s) is str and s.strip() for s in sources),
             "MISSING_EVIDENCE")
-    card = FactCard(f"E{index}-{token_hex(6)}", call.tool, call.args.copy(), reply["status"], reply["reason"])
+    card = FactCard(f"E{index}-{token_hex(6)}", call.tool, call.args.copy(), reply["status"], reply["reason"],
+                    limits)
     _project(card, reply["data"], handles)
     require(card.fits(), "RESULT_LIMIT")
     parent = handles[call.args["handle"]].issuer if call.tool == "reverse" else None
     trace = Evidence(context.scope.copy(), context.generation, round_number, call.call_id,
-                     request.copy(), tuple(sources), parent, _locations(card, reply["data"]))
+                     request.copy(), tuple(sources), parent, _locations(card, reply["data"]),
+                     reply["basis"], reply["coverage"], limits.copy())
     return card, trace

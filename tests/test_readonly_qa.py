@@ -1,7 +1,6 @@
 """G-3.2b 离线问答。替换模型，不替换 EngineeringSnapshot、磁盘复核或图查询。"""
 
 from copy import deepcopy
-from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,6 +14,7 @@ from boardguard.workflow.overview import read_overview
 from boardguard.workflow.readonly_qa import Selection, run_readonly_qa, tool_definitions
 from tests.test_engineering_graph import _heater, _pair, _sensor
 from tests.test_engineering_snapshot import make_fixture
+from tests.test_readonly_qa_fixture import sample
 
 
 def call(cid, tool, raw=None, **args):
@@ -58,19 +58,6 @@ class Model:
         if isinstance(step, Exception):
             raise step
         return step(messages) if callable(step) else step
-
-
-def sample(root, data, generation=1):
-    folder = root / f"临时工程{generation}"
-    folder.mkdir()
-    index = folder / "合成.eprj3"
-    raw = b'{"format":"folder"}'
-    index.write_bytes(raw)
-    st = index.stat()
-    manifest = {index.name: dict(sha256=sha256(raw).hexdigest(), size=len(raw), mtime_ns=st.st_mtime_ns,
-                                 inode=st.st_ino, device=st.st_dev)}
-    snap = EngineeringSnapshot(index, root, manifest, data)
-    return Selection(index, snap, generation)
 
 
 class Base(unittest.TestCase):
@@ -151,11 +138,19 @@ class WorkflowTests(Base):
             self.assertEqual(entry.call_id, self.model.requests[i]["messages"][-1]["tool_call_id"])
         entry = out.evidence[out.cards[0].id]
         self.assertEqual(entry.request, dict(op="pin", ref="X7", number="A"))
-        self.assertEqual(entry.locations["facts.pin"], ("symbol/symbol-a:A",))
-        self.assertEqual(entry.locations["facts.pads.1"], ("land/right",))
+        # 复核正式采集的网表指针、文件行号、实际原生焊盘及相邻双方的独立端点。
+        self.assertIn("raw.json#schematic/netlist/components/u-0/pinInfoMap/A", entry.locations["facts.pin"])
+        self.assertTrue(any(".esch2#L" in s for s in entry.locations["facts.pin"]))
+        pad = entry.locations["facts.pads.1"]
+        self.assertIn("raw.json#pcb/0/pads/1", pad)
+        self.assertTrue(any(".epcb2#L" in s for s in pad))
+        raw = json.loads((self.selected.snapshot.archive / "raw.json").read_bytes())
+        self.assertEqual(raw["pcb"][0]["pads"][1]["id"], "chip-aright")
         peer = out.evidence[out.cards[2].id].locations
-        self.assertEqual(peer["rows.0.sharedNets.0.source"], ("symbol/symbol-b:out",))
-        self.assertEqual(peer["rows.0.sharedNets.0.peer"], ("symbol/symbol-c:x",))
+        self.assertIn("raw.json#schematic/netlist/components/u-1/pinInfoMap/out",
+                      peer["rows.0.sharedNets.0.source"])
+        self.assertIn("raw.json#schematic/netlist/components/u-2/pinInfoMap/x",
+                      peer["rows.0.sharedNets.0.peer"])
 
     def test_formal_overview_to_qa_with_mocked_capture_only(self):
         path, mock_cli = make_fixture(self.root / "多文档工程")
@@ -245,7 +240,7 @@ class WorkflowTests(Base):
         out = self.ask("反查 X7 和 A 脚的第二个焊盘", response(call("x", "part", ref="X7"),
                        call("a", "pin", ref="X7", number="A")), reverse, final("part", "padCount", "ref", "net"))
         self.assertEqual((out.status, out.calls), ("COMPLETED", 4))
-        for i, pcb_id in enumerate(("chip-a", "right")):
+        for i, pcb_id in enumerate(("chip-a", "chip-aright")):
             back = out.evidence[out.cards[i + 2].id]
             self.assertEqual(back.derived_from, out.cards[i].id)
             self.assertEqual(back.request, {"op": "reverse", "pcbId": pcb_id})
